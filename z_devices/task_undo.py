@@ -229,7 +229,13 @@ def _delete_repeat_copy(copy_id: int) -> None:
     copy = Task.objects.select_for_update().filter(pk=copy_id).first()
     if copy is None:
         return
-    untouched = copy.status == Task.Status.SENT and not copy.activity.exclude(action="created").exists()
+    from .models import Message
+
+    untouched = (
+        copy.status == Task.Status.SENT
+        and not copy.activity.exclude(action="created").exists()
+        and not Message.objects.filter(about_task=copy).exists()  # a chat line in the copy's thread counts as started
+    )
     if not untouched:
         raise UndoRefused("undo_conflict", "The next copy has already started.")
     from z_chat.models import ChatMessage
@@ -251,6 +257,8 @@ def _restore(task: Task, before: dict[str, Any]) -> None:
     for key, fields in (before.get("people") or {}).items():
         person = people.get(key)
         if person is None:  # taken off by an any-mode take in the same action: put them back
+            if not Member.objects.filter(pk=int(key), owner_id=task.owner_id, is_active=True).exists():
+                raise UndoRefused("undo_conflict", "A person on this task is no longer on the team.")
             position += 1
             person = TaskPerson(task=task, member_id=int(key), position=position)
         for k, v in fields.items():

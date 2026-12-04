@@ -771,6 +771,8 @@ def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list
         if me.seen_at is None:
             me.seen_at = now
             me.save(update_fields=["seen_at"])
+            if task.status != S.SENT:
+                task.save(update_fields=["updated_at"])  # people[].seen_at is in the Task JSON: rev +1
         if task.status != S.SENT:
             return ""
         _move(task, S.SEEN, BY_MEMBER, now)
@@ -783,9 +785,12 @@ def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list
         return "seen"
 
     if action == "accept":
+        first_seen = me.seen_at is None
         _touch(me, now, start=False)
         me.save(update_fields=["seen_at"])
         if task.status == S.ACCEPTED:
+            if first_seen:
+                task.save(update_fields=["updated_at"])  # people[].seen_at changed: rev +1
             return ""
         if task.status not in (S.SENT, S.SEEN):
             raise TaskRefused("This task is closed." if closed else "That can't be done to this task now.")

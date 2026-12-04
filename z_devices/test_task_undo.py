@@ -6,10 +6,16 @@ from datetime import datetime, timedelta
 from typing import Any, Iterator
 from unittest import mock
 
+import threading
+from unittest import skipUnless
+
 from django.db import connection
+from django.test import TransactionTestCase
 from django.db.models import NOT_PROVIDED
 from django.utils import timezone
 from rest_framework import status
+from rest_framework.authtoken.models import Token
+from rest_framework.test import APIClient
 
 from z_auth.models import User
 
@@ -18,9 +24,9 @@ from .owner_feed import feed
 from .task_undo import TASK_KEYS, UNDO_WINDOW
 from .test_member_todos import todo_url
 from .test_plan_limits import PlanTestCase
-from .test_tasks import TASKS_URL, action_url
+from .test_tasks import TASKS_URL, TaskTestCase, action_url
 from .test_team_tasks import TeamTaskCase
-from .tests import MEMBERS_URL
+from .tests import MEMBERS_URL, DeviceTestCase
 
 
 @contextmanager
@@ -442,6 +448,88 @@ class FeedRevAndShapeTests(UndoCase):
             )
         row = TaskActivity.objects.get(task=old)
         self.assertEqual((row.undo_until, row.undone_at, row.before, row.after), (None, None, None, None))
+
+
+class ReviewFixesTests(UndoCase):
+    def test_message_list_cards_show_my_undo_for_the_member_not_the_owner(self) -> None:
+        task = self.make()
+        self.member_act(task["id"], "done")
+        self.owner_act(task["id"], "approve")  # the owner's undo is now open too
+        self.as_device(self.token)
+        cards = [m["task"] for m in self.client.get("/api/devices/messages/").json() if m.get("task")]
+        self.assertTrue(cards)
+        for card in cards:
+            self.assertEqual((card["my_undo"] or {}).get("action"), "done")
+
+    def test_chat_line_in_the_copys_thread_keeps_the_copy(self) -> None:
+        body = self.team(member_ids=[self.karan.id], steps=[], repeat="week")
+        self.owner_act(body["id"], "approve")
+        copy = Task.objects.get(repeat_of_id=body["id"])
+        Message.objects.create(owner=self.owner, member=self.karan, sender=Message.Sender.MEMBER, body="hi", about_task=copy)
+        self.assert_refused(self.undo_owner(body["id"]), "undo_conflict")
+        self.assertTrue(Task.objects.filter(pk=copy.pk).exists())
+
+    def test_first_seen_by_a_second_person_bumps_rev(self) -> None:
+        body = self.team(member_ids=[self.karan.id], steps=[])
+        self.member_act(body["id"], "seen")  # status leaves "sent"
+        before = Task.objects.get(pk=body["id"]).rev
+        self.device_act(self.karan_token, body["id"], "seen")
+        self.assertGreater(Task.objects.get(pk=body["id"]).rev, before)
+
+    def test_undo_will_not_put_back_a_deactivated_member(self) -> None:
+        body = self.team(mode="any", in_order=False, steps=[{"title": "x", "owner_id": None}])
+        self.device_act(self.emily_token, body["id"], "tick", step_id=body["steps"][0]["id"])
+        Member.objects.filter(pk=self.karan.pk).update(is_active=False)
+        r = self.assert_refused(self.undo_member(body["id"], token=self.emily_token), "undo_conflict")
+        self.assertEqual(Task.objects.get(pk=body["id"]).status, "review")
+
+
+@skipUnless(connection.vendor == "postgresql", "select_for_update only locks on PostgreSQL")
+class UndoRaceTests(TransactionTestCase):
+    """Contract 9.4 T2: a member's undo racing the owner's approve on the same task. One wins, the other is refused."""
+
+    client_class = APIClient
+    setUp = TaskTestCase.setUp
+    enroll = DeviceTestCase.enroll
+    make = TaskTestCase.make
+    create = TaskTestCase.create
+    as_owner = DeviceTestCase.as_owner
+    as_device = DeviceTestCase.as_device
+    owner_act = TaskTestCase.owner_act
+    member_act = TaskTestCase.member_act
+
+    def test_undo_and_approve_race(self) -> None:
+        task = self.make()
+        self.member_act(task["id"], "done")
+        owner_token = Token.objects.get(user=self.owner).key
+        results: dict[str, Any] = {}
+        barrier = threading.Barrier(2)
+
+        def run(name: str, auth: str) -> None:
+            try:
+                c = APIClient()
+                c.credentials(HTTP_AUTHORIZATION=auth)
+                barrier.wait(timeout=10)
+                r = c.post(action_url(task["id"]), {"action": "undo" if name == "member" else "approve"}, format="json")
+                results[name] = (r.status_code, r.json().get("code"))
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=run, args=("member", f"Device {self.token}")),
+                   threading.Thread(target=run, args=("owner", f"Token {owner_token}"))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        codes = sorted(v[0] for v in results.values())
+        final = Task.objects.get(pk=task["id"]).status
+        if final == "approved":  # approve first: the undo found the state changed
+            self.assertEqual(results["member"], (409, "undo_conflict"), results)
+        else:  # undo first: back to progress/sent, and the approve was refused (it needs "review")
+            self.assertIn(final, ("progress", "sent", "seen", "accepted"), results)
+            self.assertEqual(results["member"][0], 200, results)
+            self.assertEqual(results["owner"][0], 400, results)
+        self.assertEqual(len(codes), 2, results)
 
 
 class UndoPlanGateTests(PlanTestCase):

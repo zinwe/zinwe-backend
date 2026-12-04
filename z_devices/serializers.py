@@ -1072,6 +1072,9 @@ class TaskSerializer(serializers.Serializer):
         from .task_undo import my_undo
 
         device = self.context.get("device")
+        if device is None:  # e.g. a task card inside GET /api/devices/messages/: the caller is the request's device
+            auth = getattr(self.context.get("request"), "auth", None)
+            device = auth if isinstance(auth, Device) else None
         return my_undo(obj, device.member_id if device is not None else None)
 
     def get_chat(self, obj: Any) -> dict[str, Any]:
