@@ -104,6 +104,12 @@ class MemberTokenAuthenticationTests(TestCase):
         self.assertEqual(self.call(self.c.device_token, keyword="Device").status_code, 401)
         self.assertEqual(self.call(self.c.owner_token, keyword="Token").status_code, 401)
 
+    def test_keyword_is_case_insensitive(self) -> None:
+        # As DRF's TokenAuthentication: `member zm_...` is still this class, so it gets the coded answers too.
+        self.assertEqual(self.call(self.c.member_token, keyword="member").status_code, 200)
+        MemberSession.objects.filter(pk=self.session.pk).update(revoked_at=timezone.now(), revoke_reason="signed_out")
+        self.assert_refused(self.call(self.c.member_token, keyword="MEMBER"), "session_revoked")
+
     def test_unknown_malformed_and_unprefixed_tokens(self) -> None:
         self.assert_refused(self.call(new_member_token()), "session_revoked")
         self.assert_refused(self.call(self.c.member_token[len(TOKEN_PREFIX):]), "session_revoked")

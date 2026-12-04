@@ -101,7 +101,9 @@ class MemberTokenAuthentication(authentication.BaseAuthentication):
 
     def authenticate(self, request: Request):  # type: ignore[no-untyped-def]
         parts = authentication.get_authorization_header(request).split()
-        if not parts or parts[0].decode("latin-1") != self.keyword:
+        # The keyword is matched case-insensitively, as DRF's TokenAuthentication does, so `member zm_...` gets the
+        # coded 401s below rather than a bare anonymous 401.
+        if not parts or parts[0].decode("latin-1").lower() != self.keyword.lower():
             return None
         if len(parts) != 2:
             raise MemberAuthFailed("session_revoked", "Invalid member token header.")

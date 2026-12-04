@@ -2,7 +2,9 @@
 Test-only views and URLconf for the member auth tests (not a test module, never mounted in `config/urls.py`).
 
 They stand in for the member routes K2 and later lanes add, using exactly the class sets of `member-api.md` §2.1:
-`M` = MemberTokenAuthentication + IsMemberApp; `T·D·M` = Token + Device + Member with `IsOwner | IsMemberActor`.
+`M` = MemberTokenAuthentication + IsMemberApp; `T·D·M` = Token + Device + Member with `IsOwner | IsMemberActor`;
+`T·M` = Token + Member with `IsOwner | IsMemberApp`. Kept as an underscore module like `z_auth/_testing.py`; if it were
+ever mounted, the real-URLconf sweep would flag its member views as unlisted openings.
 """
 from __future__ import annotations
 
@@ -36,6 +38,15 @@ class MemberProbe(APIView):
             raise Http404
         return Response({"kind": who.kind, "member_id": who.member_id, "owner_id": who.owner.pk})
 
+    def delete(self, request: Request, item_id: int | None = None) -> Response:
+        """A write on an id route: the object is looked up for this member first, so another company gets 404."""
+        who = actor(request)
+        if item_id is None or item_id != who.member_id:
+            from django.http import Http404
+
+            raise Http404
+        return Response(status=204)
+
 
 class MixedProbe(APIView):
     """`T·D·M`: owner token, a PC with a member, or a member session; one arm per kind (member-api §2.2 rule 1)."""
@@ -61,6 +72,21 @@ class MixedProbe(APIView):
         raise PermissionDenied
 
 
+class OwnerOrMemberProbe(APIView):
+    """`T·M`: owner token or a member session (push routes X1-X2); a PC token is never taken."""
+
+    authentication_classes = [TokenAuthentication, MemberTokenAuthentication]
+    permission_classes = [IsOwner | IsMemberApp]
+    throttle_scope = "device_tasks"
+
+    def get_throttles(self):  # type: ignore[no-untyped-def]
+        return [MemberScopedThrottle()] if actor(self.request).kind == "member" else []
+
+    def get(self, request: Request) -> Response:
+        who = actor(request)
+        return Response({"kind": who.kind, "owner_id": who.owner.pk})
+
+
 class OwnerProbe(APIView):
     """An owner-only view with the default auth classes."""
 
@@ -78,6 +104,7 @@ urlpatterns = [
     path("api/member/probe/", MemberProbe.as_view()),
     path("api/member/probe/<int:item_id>/", MemberProbe.as_view()),
     path("api/tasks/probe/", MixedProbe.as_view()),
+    path("api/push/probe/", OwnerOrMemberProbe.as_view()),
     path("api/devices/owner-probe/", OwnerProbe.as_view()),
 ]
 
