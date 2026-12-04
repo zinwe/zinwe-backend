@@ -20,6 +20,9 @@ People (v1.4): every assignee is a TaskPerson (the legacy `Task.member` is the f
 - v1.6 (TASK-03, task_undo.py): the member's done / finish (and the tick that settles a task) and the owner's approve,
   reopen and cancel can be undone by the same person for 5 minutes (`undo`). A member's old way back from review
   (start / untick on a review task, Zinwe windows older than 1.6) works only inside that same window.
+- v1.7 (BE-02): the one task service (task_service.py) is the entry point for every caller; it uses the rules here.
+  The legacy readers below (`tasks_for_*`, `task_for_*`) see assigned tasks only: a personal task never reaches an old
+  Windows agent's task list or the old owner paths (contract tasks 9.3).
 """
 from __future__ import annotations
 
@@ -35,7 +38,7 @@ from django.utils import timezone
 from z_analytics.services import track
 from z_auth.models import User
 
-from . import task_undo, web_push
+from . import task_due, task_undo, web_push
 from .models import Device, Member, Message, Task, TaskActivity, TaskChatRead, TaskPerson, TaskStep
 from .owner_feed import TASK_ACTIONS
 
@@ -43,7 +46,8 @@ S = Task.Status
 BY_OWNER = Task.By.OWNER
 BY_MEMBER = Task.By.MEMBER
 
-MAX_STEPS = 20
+# v1.7 (P4): 20 -> 50, the to-dos' limit (the legacy serializers still take at most 20).
+MAX_STEPS = 50
 MAX_PEOPLE = 50
 # The member's window keeps approved tasks this long, then they drop off its list.
 DEVICE_APPROVED_DAYS = 7
@@ -107,9 +111,14 @@ def _for_member(member_id: int) -> Q:
     return Q(member_id=member_id) | Q(pk__in=TaskPerson.objects.filter(member_id=member_id).values("task_id"))
 
 
+def assigned() -> QuerySet:
+    """Tasks the owner handed out (v1.7: never a personal task). What every legacy path reads."""
+    return Task.objects.filter(kind=Task.Kind.ASSIGNED)
+
+
 def tasks_for_owner(owner: User, status: str = "open", member_id: int | None = None) -> QuerySet:
     """GET tasks/ (owner): open = not approved/cancelled, done = approved or cancelled, all. Newest activity first."""
-    qs = Task.objects.filter(owner=owner)
+    qs = assigned().filter(owner=owner)
     if status == "open":
         qs = qs.exclude(status__in=Task.CLOSED)
     elif status == "done":
@@ -125,14 +134,14 @@ def tasks_for_device(device: Device, now: Any = None) -> QuerySet:
         return Task.objects.none()
     now = now or timezone.now()
     recent = Q(status=S.APPROVED, status_changed_at__gte=now - timedelta(days=DEVICE_APPROVED_DAYS))
-    qs = Task.objects.filter(owner_id=device.owner_id).filter(_for_member(device.member_id)).filter(
+    qs = assigned().filter(owner_id=device.owner_id).filter(_for_member(device.member_id)).filter(
         ~Q(status__in=Task.CLOSED) | recent
     )
     return with_details(qs.order_by("-updated_at", "-id"))
 
 
 def task_for_owner(owner: User, task_id: int) -> Task | None:
-    return with_details(Task.objects.filter(owner=owner, pk=task_id)).first()
+    return with_details(assigned().filter(owner=owner, pk=task_id)).first()
 
 
 def task_for_device(device: Device, task_id: int) -> Task | None:
@@ -140,13 +149,13 @@ def task_for_device(device: Device, task_id: int) -> Task | None:
     if device.member_id is None:
         return None
     return with_details(
-        Task.objects.filter(pk=task_id, owner_id=device.owner_id).filter(_for_member(device.member_id))
+        assigned().filter(pk=task_id, owner_id=device.owner_id).filter(_for_member(device.member_id))
     ).first()
 
 
 def owner_needs_count(owner: User) -> int:
     """Open tasks waiting on the owner: help asked, can't do it, or finished and waiting for the OK."""
-    return Task.objects.filter(owner=owner, status__in=(S.HELP, S.CANTDO, S.REVIEW)).count()
+    return assigned().filter(owner=owner, status__in=(S.HELP, S.CANTDO, S.REVIEW)).count()
 
 
 # --- People and steps (computed) ------------------------------------------------
@@ -328,11 +337,14 @@ def create_team_task(
     group: Any = None,
     post_in_group: bool = True,
     repeat_of: Task | None = None,
+    fields: dict[str, Any] | None = None,
 ) -> Task:
     """
     POST tasks/ (v1.4) and POST members/<id>/tasks/: the task, its people, steps (title + owner), the task line in the
     first person's chat (kind "task", so a Zinwe window older than 1.3.1 shows it as an ordinary message) and, when
     picked, its card in the group chat.
+    v1.7: `fields` = more Task columns from the task service (created_via, source, client_id, due_date / due_time). The
+    due pair is derived from `due_at` unless `fields` gives it.
     """
     seen_ids: set[int] = set()
     people: list[Member] = []
@@ -376,11 +388,16 @@ def create_team_task(
         kind=Message.Kind.TASK, title=title, body=note, severity=Message.Severity.INFO, read_by_owner=True,
     )
     now = timezone.now()
+    extra = dict(fields or {})
+    if "due_date" not in extra:
+        extra["due_date"], extra["due_time"] = task_due.derive(due_at, owner)
+    if repeat_of is not None:
+        extra.setdefault("created_via", Task.Via.REPEAT)
     task = Task.objects.create(
         owner=owner, member=first, message=message, title=title, note=note, due_at=due_at,
         priority=priority, status=S.SENT, status_changed_at=now, status_changed_by=BY_OWNER,
         mode=mode, in_order=bool(in_order), repeat=repeat or "", next_on=_next_on(due_at, repeat or "", now),
-        group=group if (group is not None and post_in_group) else None, repeat_of=repeat_of,
+        group=group if (group is not None and post_in_group) else None, repeat_of=repeat_of, **extra,
     )
     TaskPerson.objects.bulk_create([TaskPerson(task=task, member=m, position=i) for i, m in enumerate(people)])
     TaskStep.objects.bulk_create(
@@ -466,15 +483,32 @@ def _replace_steps(task: Task, raw: list[Any], people_ids: set[int]) -> None:
 
 @transaction.atomic
 def edit_task(owner: User, task: Task, data: dict[str, Any]) -> Task:
-    """PATCH tasks/<id>/: title, note, due date, priority, repeat, in order, steps. A cancelled task must be restored first."""
+    """
+    PATCH tasks/<id>/: title, note, due date, priority, repeat, in order, steps. A cancelled task must be restored first.
+    v1.7 (task service): `due` = (date, time) or None instead of `due_at`, and `mode` (fixes P2: it was dropped).
+    """
     task = Task.objects.select_for_update().get(pk=task.pk)
     if task.status == S.CANCELLED:
         raise TaskRefused("This task is cancelled. Reopen it to change it.", field="status")
     fields: list[str] = []
     for name in ("title", "note", "due_at", "priority", "repeat", "in_order"):
-        if name in data and getattr(task, name) != data[name]:
+        if name == "due_at":  # the order of the "edited" note stays as before 1.7
+            if "due_at" in data and task.due_at != data["due_at"]:
+                task_due.set_due_at(task, data["due_at"])
+                fields.append("due_at")
+            elif "due" in data:
+                day, at = data["due"] or (None, None)
+                old = (task.due_at, task.due_date, task.due_time)
+                task_due.set_pair(task, day, at)
+                if (task.due_at, task.due_date, task.due_time) != old:
+                    fields.append("due_at")
+        elif name in data and getattr(task, name) != data[name]:
             setattr(task, name, data[name])
             fields.append(name)
+    if "mode" in data and task.mode != data["mode"]:
+        if data["mode"] == Task.Mode.ALL or TaskPerson.objects.filter(task=task).count() > 1:
+            task.mode = data["mode"]  # one person: always "all" (as on create)
+            fields.append("mode")
     if {"repeat", "due_at"} & set(fields):
         task.next_on = _next_on(task.due_at, task.repeat, timezone.now())
     if "steps" in data:
@@ -527,7 +561,7 @@ def owner_action(owner: User, task: Task, action: str, note: str = "", member_id
             raise TaskRefused("This task is closed.")
         if due_at is None:
             raise TaskRefused("Pick the new due date.", field="due_at")
-        task.due_at = due_at
+        task_due.set_due_at(task, due_at)
         if task.repeat:
             task.next_on = _next_on(due_at, task.repeat, now)
         task.save()
@@ -675,8 +709,8 @@ def _repeat_copy(owner: User, task: Task, people: list[TaskPerson], steps: list[
         mode=task.mode, in_order=task.in_order, repeat=task.repeat, group=task.group,
         post_in_group=task.group_id is not None, repeat_of=task,
     )
-    if due is None:
-        Task.objects.filter(repeat_of=task).update(next_on=_next_on(now, task.repeat, now))
+    if due is None:  # F-16: a queryset update bumps rev itself
+        Task.objects.filter(repeat_of=task).update(next_on=_next_on(now, task.repeat, now), rev=F("rev") + 1)
 
 
 # --- Member actions -------------------------------------------------------------------
@@ -724,7 +758,6 @@ def _announce(task: Task, activity: TaskActivity) -> None:
         web_push.announce(task.owner_id, "task", [activity.pk])
 
 
-@transaction.atomic
 def member_action(
     device: Device,
     task: Task,
@@ -735,10 +768,27 @@ def member_action(
     undo_of: int | None = None,
 ) -> Task:
     """POST tasks/<id>/action/ (device): seen, accept, start, tick, untick, help, cantdo, finish, done, note, or undo."""
+    act_as_member(device.member, task, action, note, step_id, step_done, undo_of)
+    return task_for_device(device, task.pk)  # type: ignore[return-value]
+
+
+@transaction.atomic
+def act_as_member(
+    member: Member,
+    task: Task,
+    action: str,
+    note: str = "",
+    step_id: int | None = None,
+    step_done: bool | None = None,
+    undo_of: int | None = None,
+) -> None:
+    """
+    A member's action on an assigned task they are on, from any of their devices or apps (v1.7: the task service calls
+    this for `Device` and `Member` callers alike). The caller reloads the task for its own view.
+    """
     task = Task.objects.select_for_update().get(pk=task.pk)
     now = timezone.now()
     note = (note or "").strip()
-    member = device.member
     people = _ensure_people(task)
     me = next((p for p in people if p.member_id == member.pk), None)
     if me is None:
@@ -748,7 +798,7 @@ def member_action(
         undone = task_undo.undo(task, BY_MEMBER, member, undo_of, now)
         transaction.on_commit(lambda: track("task.undone", {"by": "member", "action": undone.action},
                                             actor_email=member_email, ref=task))
-        return task_for_device(device, task.pk)  # type: ignore[return-value]
+        return
     steps = list(task.steps.select_for_update().order_by("position", "id"))
     undoable = action in _MAY_FINISH
     if undoable:
@@ -760,7 +810,6 @@ def member_action(
         task_undo.mark_undoable(task, since_id, BY_MEMBER, member, before, now)
     if result:
         transaction.on_commit(lambda: track(f"task.{result}", {"by": "member"}, actor_email=member_email, ref=task))
-    return task_for_device(device, task.pk)  # type: ignore[return-value]
 
 
 def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list[TaskStep], member: Member,

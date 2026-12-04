@@ -104,9 +104,9 @@ def _task_rows(owner: User, prefs: NotificationPrefs, ent: Entitlements) -> Quer
     if not (prefs.tasks and ent.has(plan.TEAM_CHAT)):
         return TaskActivity.objects.none()
     # FR-20: a member asked for help on a task, or finished one (it now waits for the owner's OK). v1.6: not one they
-    # undid (TASK-03).
+    # undid (TASK-03). v1.7 (X-20): assigned tasks only; a personal task has no owner OK to wait for.
     return TaskActivity.objects.filter(
-        task__owner=owner, by="member", action__in=TASK_ACTIONS, undone_at__isnull=True
+        task__owner=owner, task__kind="assigned", by="member", action__in=TASK_ACTIONS, undone_at__isnull=True
     ).select_related(
         "task__member", "member"
     )

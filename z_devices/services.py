@@ -362,7 +362,11 @@ def reply_from_member(
     if about_task_id:
         from .work_tasks import _for_member
 
-        about_task = Task.objects.filter(pk=about_task_id, owner_id=member.owner_id).filter(_for_member(member.pk)).first()
+        # v1.7 (L7): never a private personal task (its thread line would sit in the owner's admin chat).
+        about_task = (
+            Task.objects.filter(pk=about_task_id, owner_id=member.owner_id).filter(_for_member(member.pk))
+            .exclude(kind=Task.Kind.PERSONAL, visibility=Task.Visibility.PRIVATE).first()
+        )
     about_todo = MemberTodo.objects.filter(pk=about_todo_id, member=member).first() if about_todo_id else None
     message = Message.objects.create(
         owner_id=member.owner_id, member=member, sender=Message.Sender.MEMBER,

@@ -1,0 +1,828 @@
+"""
+BE-02 (v1.7): the one task service. Contract _v2/contracts/tasks.md sections 2, 5-7, 9.2-9.3 (frozen v1).
+
+Every task caller goes through here: the v1.7 `/api/tasks/` views (be-data D3), and the legacy views
+(`/api/devices/tasks/...`, `members/<id>/tasks/`), which call it with `legacy=True` and keep their exact v1.6 shapes,
+so Windows agents 1.3-1.5 and v1.6 web tabs keep working. The status machine stays in work_tasks.py (assigned tasks)
+and task_undo.py (undo); this module adds who may do what, personal tasks (TASK-06), create idempotency (`client_id`),
+`source`, `if_rev`, the canonical order (TD8) and `changed_since` syncs.
+
+Who (contract 2): an `Actor` is the owner (Token) or one member (a PC's `Device` token, or later a `Member` session,
+be-core K1). A member actor is never the owner.
+- Owner: every assigned task of the account; a personal task only when `visibility = owner_can_read` (D3), read-only.
+  Creates assigned tasks only; edits and acts on assigned tasks only.
+- Member: assigned tasks they are on, and their own personal tasks. Creates personal tasks only (`who.me`; anyone else
+  -> 403 assign_not_allowed, owner question Q2). Edits only their personal tasks.
+Legacy (contract 9.3): the old paths see assigned tasks only, never a personal one, never `todo` / `done` statuses.
+
+Not here yet: live events (D7, after be-core K3), attachments (D5), the day board (D6), the to-do move (D4).
+"""
+from __future__ import annotations
+
+import base64
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, time
+from typing import Any
+
+from django.db import IntegrityError, transaction
+from django.db.models import Case, DateTimeField, F, IntegerField, OuterRef, Q, QuerySet, Subquery, Value, When
+from django.db.models.functions import Coalesce
+from django.utils import timezone
+
+from z_analytics.services import track
+from z_auth.models import User
+
+from . import task_due, task_undo, work_tasks
+from .models import Device, Member, Message, Task, TaskPerson, TaskStep
+from .work_tasks import TaskRefused
+
+S = Task.Status
+K = Task.Kind
+V = Task.Visibility
+BY_OWNER = Task.By.OWNER
+BY_MEMBER = Task.By.MEMBER
+
+TITLE_MAX = 200
+NOTE_MAX = 1000
+CHECKLIST_MAX = 50
+LIST_LIMIT_DEFAULT = 100
+LIST_LIMIT_MAX = 300
+CLIENT_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
+ORDERS = ("newest", "due", "updated")
+SCOPES = ("all", "assigned", "personal")
+STATUSES = ("open", "done", "all")
+SOURCE_KINDS = ("chat_line", "admin_line", "page", "voice", "share")
+# Done for the viewer (contract 6.1 rule 1). A member also counts their own `done_at` on a team task.
+OWNER_DONE = (S.APPROVED, S.CANCELLED, S.DONE)
+MEMBER_DONE = (S.REVIEW, S.APPROVED, S.CANCELLED, S.DONE)
+PERSONAL_ACTIONS = ("tick", "untick", "done", "reopen", "note", "undo")
+
+
+class TaskForbidden(Exception):
+    """A 403 {detail} (+ `code` when the contract names one, e.g. assign_not_allowed)."""
+
+    def __init__(self, detail: str, code: str = "") -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.code = code
+
+
+class TaskNotFound(Exception):
+    """A 404: the task doesn't exist for this caller (same answer as a wrong id, so nothing leaks)."""
+
+
+class TaskConflict(Exception):
+    """A 409 {code, detail, task}: `if_rev` didn't match the task's `rev` (code `conflict`)."""
+
+    def __init__(self, detail: str, code: str = "conflict") -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.code = code
+
+
+# --- Who --------------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Actor:
+    """
+    Who is calling. `kind` is "owner" or "member"; a member actor carries the member (None only for a PC that isn't
+    linked to a member yet, which sees nothing) and, for a PC, its device.
+    """
+
+    kind: str
+    owner: User
+    member: Member | None = None
+    device: Device | None = None
+
+    @classmethod
+    def for_owner(cls, user: User) -> "Actor":
+        return cls("owner", user)
+
+    @classmethod
+    def for_device(cls, device: Device) -> "Actor":
+        return cls("member", device.owner, device.member if device.member_id else None, device)
+
+    @classmethod
+    def for_member(cls, member: Member) -> "Actor":
+        """A member signed in on a phone or the member web (be-core K1 `MemberPrincipal` resolves to this)."""
+        return cls("member", member.owner, member)
+
+    @property
+    def is_owner(self) -> bool:
+        return self.kind == "owner"
+
+    @property
+    def by(self) -> str:
+        return BY_OWNER if self.is_owner else BY_MEMBER
+
+    @property
+    def member_id(self) -> int | None:
+        return None if self.is_owner or self.member is None else self.member.pk
+
+    def default_via(self) -> str:
+        if self.is_owner:
+            return Task.Via.DASHBOARD
+        return Task.Via.WINDOWS if self.device is not None else Task.Via.LEGACY
+
+
+# --- Reading ----------------------------------------------------------------------------------------------------
+
+
+def owner_visible(owner: User) -> QuerySet:
+    """Every task the owner may see: assigned, or personal with `owner_can_read` (D3). Deleted personal ones left out."""
+    return Task.objects.filter(owner=owner).filter(
+        Q(kind=K.ASSIGNED) | Q(kind=K.PERSONAL, visibility=V.OWNER_CAN_READ, deleted_at__isnull=True)
+    )
+
+
+def member_visible(member: Member) -> QuerySet:
+    """Assigned tasks the member is on, and their own personal tasks (not deleted)."""
+    return Task.objects.filter(owner_id=member.owner_id).filter(
+        (Q(kind=K.ASSIGNED) & work_tasks._for_member(member.pk))
+        | Q(kind=K.PERSONAL, member_id=member.pk, deleted_at__isnull=True)
+    )
+
+
+def visible(actor: Actor, tombstones: bool = False) -> QuerySet:
+    """The caller's visible set. `tombstones`: + their own deleted personal tasks (the owner's readable ones too)."""
+    if actor.is_owner:
+        qs = owner_visible(actor.owner)
+        if tombstones:
+            qs = qs | Task.objects.filter(owner=actor.owner, kind=K.PERSONAL, visibility=V.OWNER_CAN_READ,
+                                          deleted_at__isnull=False)
+        return qs
+    if actor.member is None:
+        return Task.objects.none()
+    qs = member_visible(actor.member)
+    if tombstones:
+        qs = qs | Task.objects.filter(owner_id=actor.member.owner_id, kind=K.PERSONAL, member_id=actor.member.pk,
+                                      deleted_at__isnull=False)
+    return qs
+
+
+def _legacy_task(actor: Actor, task_id: int) -> Task | None:
+    if actor.is_owner:
+        return work_tasks.task_for_owner(actor.owner, task_id)
+    if actor.device is None:
+        return None
+    return work_tasks.task_for_device(actor.device, task_id)
+
+
+def get_task(actor: Actor, task_id: int, legacy: bool = False) -> Task | None:
+    """One task for this caller, with everything the Task JSON needs (None = not found for them)."""
+    if legacy:
+        return _legacy_task(actor, task_id)
+    return work_tasks.with_details(visible(actor).filter(pk=task_id)).first()
+
+
+def _require(actor: Actor, task_id: int, legacy: bool) -> Task:
+    task = get_task(actor, task_id, legacy)
+    if task is None:
+        raise TaskNotFound()
+    return task
+
+
+def _encode_cursor(offset: int) -> str:
+    return base64.urlsafe_b64encode(f"o:{offset}".encode()).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str | None) -> int:
+    if not cursor:
+        return 0
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
+        kind, value = raw.split(":", 1)
+        offset = int(value)
+    except (ValueError, UnicodeDecodeError):
+        raise TaskRefused("That cursor isn't valid.", field="cursor") from None
+    if kind != "o" or offset < 0:
+        raise TaskRefused("That cursor isn't valid.", field="cursor")
+    return offset
+
+
+def _ordered(actor: Actor, qs: QuerySet, status: str, order: str) -> QuerySet:
+    """Filter by open / done for the viewer and sort (contract 6.1). Annotations: `_done` 0/1, `_sort` time."""
+    if actor.is_owner:
+        qs = qs.alias(_done=Case(When(status__in=OWNER_DONE, then=Value(1)), default=Value(0),
+                                 output_field=IntegerField()))
+        done_time: Any = F("status_changed_at")
+    else:
+        mine = TaskPerson.objects.filter(task=OuterRef("pk"), member_id=actor.member_id).values("done_at")[:1]
+        qs = qs.alias(_my_done=Subquery(mine, output_field=DateTimeField())).alias(
+            _done=Case(When(Q(status__in=MEMBER_DONE) | Q(_my_done__isnull=False), then=Value(1)), default=Value(0),
+                       output_field=IntegerField())
+        )
+        done_time = Coalesce(F("_my_done"), F("status_changed_at"))
+    if status == "open":
+        qs = qs.filter(_done=0)
+    elif status == "done":
+        qs = qs.filter(_done=1)
+    if order == "updated":
+        return qs.order_by("-updated_at", "-id")
+    if order == "due":
+        return qs.order_by(F("due_at").asc(nulls_last=True), "-created_at", "-id")
+    qs = qs.alias(_sort=Case(When(_done=1, then=done_time), default=F("created_at"), output_field=DateTimeField()))
+    return qs.order_by("_done", "-_sort", "-id")
+
+
+def list_tasks(
+    actor: Actor,
+    *,
+    legacy: bool = False,
+    scope: str = "all",
+    status: str = "open",
+    member_id: int | None = None,
+    group_id: int | None = None,
+    order: str = "newest",
+    changed_since: datetime | None = None,
+    cursor: str | None = None,
+    limit: int = LIST_LIMIT_DEFAULT,
+) -> dict[str, Any]:
+    """
+    GET tasks. Legacy: the v1.6 lists as they were (owner `status` + `member`, newest activity first, max 300; device:
+    open + approved 7 days) -> {"results": [Task]}. v1.7: {"results", "next_cursor", "server_time"} (contract 7):
+    `scope` all / assigned / personal, `status` open / done / all for the viewer, `order` newest / due / updated,
+    `changed_since` (updated at or after it; adds tombstones: deleted personal tasks), `cursor`, `limit` <= 300.
+    `server_time` is read before the query: the value a client sends back as its next `changed_since`.
+    """
+    if legacy:
+        if actor.is_owner:
+            return {"results": list(work_tasks.tasks_for_owner(actor.owner, status, member_id))}
+        if actor.device is None:
+            return {"results": []}
+        return {"results": list(work_tasks.tasks_for_device(actor.device))}
+    if scope not in SCOPES:
+        raise TaskRefused("Pick all, assigned or personal.", field="scope")
+    if status not in STATUSES:
+        raise TaskRefused("Pick open, done or all.", field="status")
+    if order not in ORDERS:
+        raise TaskRefused("Pick newest, due or updated.", field="order")
+    limit = max(1, min(int(limit or LIST_LIMIT_DEFAULT), LIST_LIMIT_MAX))
+    offset = _decode_cursor(cursor)
+    server_time = timezone.now()
+
+    qs = visible(actor, tombstones=changed_since is not None)
+    if scope != "all":
+        qs = qs.filter(kind=scope)
+    if member_id is not None:
+        qs = qs.filter(work_tasks._for_member(member_id))
+    if group_id is not None:
+        qs = qs.filter(group_id=group_id)
+    if changed_since is not None:
+        qs = qs.filter(updated_at__gte=changed_since)
+    ids = list(_ordered(actor, qs, status, order).values_list("pk", flat=True)[offset:offset + limit + 1])
+    more = len(ids) > limit
+    ids = ids[:limit]
+    found = {t.pk: t for t in work_tasks.with_details(Task.objects.filter(pk__in=ids))}
+    return {
+        "results": [found[i] for i in ids if i in found],
+        "next_cursor": _encode_cursor(offset + limit) if more else None,
+        "server_time": server_time,
+    }
+
+
+# --- Creating ---------------------------------------------------------------------------------------------------
+
+
+def _clean_title(value: Any, limit: int = TITLE_MAX) -> str:
+    title = " ".join(str(value or "").split())
+    if not title:
+        raise TaskRefused("Give the task a title.", field="title")
+    if len(title) > limit:
+        raise TaskRefused(f"Keep the title to {limit} characters.", field="title")
+    return title
+
+
+def _clean_note(value: Any) -> str:
+    note = str(value or "").strip()
+    if len(note) > NOTE_MAX:
+        raise TaskRefused(f"Keep the details to {NOTE_MAX} characters.", field="note")
+    return note
+
+
+def _clean_due(value: Any) -> tuple[date | None, time | None]:
+    """`due` = None or {"date": date, "time": time | None} (already parsed by the view's serializer)."""
+    if not value:
+        return None, None
+    day = value.get("date") if isinstance(value, dict) else None
+    at = value.get("time") if isinstance(value, dict) else None
+    if not isinstance(day, date) or isinstance(day, datetime):
+        raise TaskRefused("Pick a due date.", field="due")
+    if at is not None and not isinstance(at, time):
+        raise TaskRefused("Pick a due time, or none.", field="due")
+    return day, at
+
+
+def _clean_checklist(items: Any, personal: bool) -> list[Any]:
+    items = list(items or [])
+    if len(items) > CHECKLIST_MAX:
+        raise TaskRefused(f"A task has at most {CHECKLIST_MAX} steps.", field="checklist")
+    for item in items:
+        if isinstance(item, dict) and personal and item.get("owner_id") is not None:
+            raise TaskRefused("Steps of your own task have no person.", field="checklist")
+    return items
+
+
+def _check_source(actor: Actor, source: Any) -> dict[str, Any]:
+    """`source` = {kind, id?, url?}: Make task from a line checks the caller can see that line (400 otherwise)."""
+    if not source:
+        return {}
+    kind = str(source.get("kind") or "")
+    if kind not in SOURCE_KINDS:
+        raise TaskRefused("Pick what the task was made from.", field="source")
+    line_id = source.get("id")
+    url = str(source.get("url") or "")
+    if len(url) > 2000:
+        raise TaskRefused("That link is too long.", field="source")
+    if kind in ("chat_line", "admin_line"):
+        if not isinstance(line_id, int) or isinstance(line_id, bool) or not _can_see_line(actor, kind, line_id):
+            raise TaskRefused("That message wasn't found.", field="source")
+    elif kind == "page" and not url:
+        raise TaskRefused("Give the page's link.", field="source")
+    return {"source_kind": kind, "source_id": line_id if isinstance(line_id, int) else None, "source_url": url}
+
+
+def _can_see_line(actor: Actor, kind: str, line_id: int) -> bool:
+    if kind == "admin_line":
+        qs = Message.objects.filter(pk=line_id, owner=actor.owner)
+        if not actor.is_owner:
+            if actor.member is None:
+                return False
+            qs = qs.filter(member=actor.member)
+        return qs.exists()
+    from z_chat import services as chat
+    from z_chat.models import ChatMessage
+
+    line = ChatMessage.objects.filter(pk=line_id, deleted_at__isnull=True).select_related("conversation").first()
+    if line is None or line.conversation.owner_id != actor.owner.pk:
+        return False
+    if actor.is_owner:  # groups only: the owner never reaches a direct chat
+        conv = chat.group_for_owner(actor.owner, line.conversation_id)
+        row = None
+    else:
+        if actor.member is None:
+            return False
+        found = chat.conversation_for_member(actor.member, line.conversation_id)
+        if found is None:
+            return False
+        conv, row = found
+    return conv is not None and chat.visible_lines(conv, row).filter(pk=line_id).exists()
+
+
+def _clean_via(actor: Actor, via: Any) -> str:
+    if not via:
+        return actor.default_via()
+    if via not in Task.Via.values or via in (Task.Via.REPEAT, Task.Via.LEGACY):
+        raise TaskRefused("Say which app made the task.", field="created_via")
+    return str(via)
+
+
+def _clean_client_id(client_id: Any) -> str | None:
+    if client_id in (None, ""):
+        return None
+    if not isinstance(client_id, str) or not CLIENT_ID.fullmatch(client_id):
+        raise TaskRefused("Not a task id.", field="client_id")
+    return client_id
+
+
+def _same_create(actor: Actor, client_id: str | None) -> Task | None:
+    """The task this creator already made with this `client_id` (a retry), if any."""
+    if client_id is None:
+        return None
+    if actor.is_owner:
+        qs = Task.objects.filter(owner=actor.owner, created_by=BY_OWNER, client_id=client_id)
+    else:
+        qs = Task.objects.filter(owner=actor.owner, member=actor.member, created_by=BY_MEMBER,
+                                 created_by_member=actor.member, client_id=client_id)
+    return qs.order_by("id").first()
+
+
+def _resolve_people(actor: Actor, who: Any) -> tuple[list[Member], Any]:
+    """Owner `who`: {member_ids, group_id}: the people (group's current people when no ids) and the group."""
+    from z_chat.models import Conversation
+
+    who = who or {}
+    if who.get("me"):
+        raise TaskRefused("Pick people from your team.", field="member_ids")
+    group = None
+    if who.get("group_id"):
+        group = Conversation.objects.filter(owner=actor.owner, kind="group", pk=who["group_id"]).first()
+        if group is None:
+            raise TaskRefused("That group wasn't found.", field="group_id")
+    ids = list(dict.fromkeys(who.get("member_ids") or []))
+    if not ids and group is not None:
+        ids = list(group.people.filter(left_at__isnull=True, member__is_active=True)
+                   .order_by("joined_at", "id").values_list("member_id", flat=True))
+    found = {m.pk: m for m in Member.objects.filter(owner=actor.owner, pk__in=ids)}
+    if len(found) != len(ids) or not ids:
+        raise TaskRefused("Pick people from your team.", field="member_ids")
+    return [found[i] for i in ids], group
+
+
+def create(
+    actor: Actor,
+    *,
+    legacy: bool = False,
+    title: Any,
+    who: dict[str, Any] | None = None,
+    note: Any = "",
+    due: Any = None,
+    due_at: datetime | None = None,
+    priority: str = Task.Priority.NORMAL,
+    checklist: Any = None,
+    mode: str | None = None,
+    in_order: bool = False,
+    repeat: str | None = None,
+    post_in_group: bool = True,
+    source: Any = None,
+    created_via: Any = None,
+    client_id: Any = None,
+) -> tuple[Task, bool]:
+    """
+    POST tasks (contract 6.5). Returns (task, created); a repeated `client_id` from the same creator returns the task
+    it already made, created = False, nothing new. Owner: an assigned task to `who.member_ids` and/or `who.group_id`.
+    Member: `who.me` only -> a personal task (`private`, D3). Legacy (owner, the v1.4 / FR-20 POSTs): `due_at`, the
+    legacy limits checked by their serializers, created_via "legacy", no client_id or source.
+    """
+    if not actor.is_owner:
+        if legacy:
+            raise TaskForbidden("Only the owner sends tasks.")
+        return _create_personal(actor, title=title, who=who, note=note, due=due, priority=priority,
+                                checklist=checklist, mode=mode, in_order=in_order, repeat=repeat, source=source,
+                                created_via=created_via, client_id=client_id)
+    if legacy:
+        members, group = _resolve_people(actor, who)
+        task = work_tasks.create_team_task(
+            actor.owner, members, title, note, due_at, priority, checklist or [], mode=mode or Task.Mode.ALL,
+            in_order=in_order, repeat=repeat or "", group=group, post_in_group=post_in_group,
+        )
+        return task, True
+
+    client_id = _clean_client_id(client_id)
+    again = _same_create(actor, client_id)
+    if again is not None:
+        return get_task(actor, again.pk) or again, False
+    title = _clean_title(title)
+    note = _clean_note(note)
+    day, at = _clean_due(due)
+    steps = _clean_checklist(checklist, personal=False)
+    fields = {**_check_source(actor, source), "created_via": _clean_via(actor, created_via), "client_id": client_id}
+    members, group = _resolve_people(actor, who)
+    if priority not in Task.Priority.values:
+        raise TaskRefused("Pick normal or high.", field="priority")
+    if mode is not None and mode not in Task.Mode.values:
+        raise TaskRefused("Pick everyone or any one of them.", field="mode")
+    if repeat and repeat not in Task.Repeat.values:
+        raise TaskRefused("Pick how it repeats.", field="repeat")
+    if client_id is not None and Task.objects.filter(member=members[0], client_id=client_id).exists():
+        raise TaskRefused("That task id is already used.", field="client_id")
+    probe = Task(owner=actor.owner)
+    task_due.set_pair(probe, day, at)
+    fields.update(due_date=probe.due_date, due_time=probe.due_time)
+    try:
+        with transaction.atomic():
+            task = work_tasks.create_team_task(
+                actor.owner, members, title, note, probe.due_at, priority, steps, mode=mode or Task.Mode.ALL,
+                in_order=bool(in_order), repeat=repeat or "", group=group, post_in_group=post_in_group, fields=fields,
+            )
+    except IntegrityError:
+        again = _same_create(actor, client_id)  # two retries raced: the other one made it
+        if again is None:
+            raise
+        return get_task(actor, again.pk) or again, False
+    return get_task(actor, task.pk) or task, True
+
+
+def _create_personal(actor: Actor, *, title: Any, who: Any, note: Any, due: Any, priority: str, checklist: Any,
+                     mode: Any, in_order: Any, repeat: Any, source: Any, created_via: Any,
+                     client_id: Any) -> tuple[Task, bool]:
+    member = actor.member
+    if member is None:
+        raise TaskForbidden("This PC isn't linked to a member.")
+    who = who or {}
+    others = [i for i in (who.get("member_ids") or []) if i != member.pk]
+    if others or who.get("group_id"):
+        raise TaskForbidden("You can add tasks for yourself only.", code="assign_not_allowed")
+    if not who.get("me") and not who.get("member_ids"):
+        raise TaskRefused("Say who the task is for.", field="who")
+    if mode not in (None, "", Task.Mode.ALL):
+        raise TaskRefused("Your own task has no team mode.", field="mode")
+    if repeat:
+        raise TaskRefused("Your own task doesn't repeat.", field="repeat")
+    client_id = _clean_client_id(client_id)
+    again = _same_create(actor, client_id)
+    if again is not None:
+        return (get_task(actor, again.pk) or again), False
+    title = _clean_title(title)
+    note = _clean_note(note)
+    day, at = _clean_due(due)
+    steps = _clean_checklist(checklist, personal=True)
+    if priority not in Task.Priority.values:
+        raise TaskRefused("Pick normal or high.", field="priority")
+    fields = {**_check_source(actor, source), "created_via": _clean_via(actor, created_via)}
+    if client_id is not None and Task.objects.filter(member=member, client_id=client_id).exists():
+        raise TaskRefused("That task id is already used.", field="client_id")
+    now = timezone.now()
+    try:
+        with transaction.atomic():
+            task = Task(
+                owner=actor.owner, member=member, title=title, note=note, priority=priority, status=S.TODO,
+                status_changed_at=now, status_changed_by=BY_MEMBER, in_order=bool(in_order),
+                kind=K.PERSONAL, visibility=V.PRIVATE, created_by=BY_MEMBER, created_by_member=member,
+                client_id=client_id, client_updated_at=now, **fields,
+            )
+            task_due.set_pair(task, day, at)
+            task.save()
+            TaskPerson.objects.create(task=task, member=member, position=0, seen_at=now)
+            rows = []
+            for item in steps:
+                step_title = work_tasks._clean_title(item.get("title") if isinstance(item, dict) else item)
+                if step_title:
+                    rows.append(TaskStep(task=task, title=step_title, position=len(rows)))
+            TaskStep.objects.bulk_create(rows)
+            work_tasks._log(task, BY_MEMBER, "created", at=now, member=member)
+    except IntegrityError:
+        again = _same_create(actor, client_id)
+        if again is None:
+            raise
+        return (get_task(actor, again.pk) or again), False
+    email = member.email
+    transaction.on_commit(lambda: track("task.created", {"kind": "personal", "steps": len(rows),
+                                                         "via": task.created_via}, actor_email=email, ref=task))
+    return get_task(actor, task.pk) or task, True
+
+
+# --- Editing ----------------------------------------------------------------------------------------------------
+
+
+def _check_rev(task_id: int, if_rev: int | None) -> Task:
+    """The task, locked; `if_rev` given and not the task's rev -> 409 conflict."""
+    locked = Task.objects.select_for_update().get(pk=task_id)
+    if if_rev is not None and locked.rev != if_rev:
+        raise TaskConflict("Someone changed this task. Here it is now.")
+    return locked
+
+
+def edit(actor: Actor, task_id: int, data: dict[str, Any], *, if_rev: int | None = None,
+         legacy: bool = False) -> Task:
+    """
+    PATCH a task (contract 7). Owner: assigned tasks, not when cancelled (as v1.6). Member: their own personal task.
+    v1.7 fields: title, note, due ({date, time} | None), priority, checklist, repeat, in_order, mode (P2), `if_rev`.
+    Legacy (owner only, v1.6 shape): title, note, due_at, priority, repeat, in_order, steps; `mode` is not read there.
+    """
+    task = _require(actor, task_id, legacy)
+    if legacy:
+        if not actor.is_owner:
+            raise TaskForbidden("Only the owner edits a task.")
+        work_tasks.edit_task(actor.owner, task, data)
+        return _require(actor, task_id, legacy)
+    if task.kind == K.ASSIGNED and not actor.is_owner:
+        raise TaskForbidden("Only the owner edits a task.")
+    if task.kind == K.PERSONAL and actor.is_owner:
+        raise TaskForbidden(f"Only {work_tasks.first_name(task.member.name)} edits their own task.")
+    changes: dict[str, Any] = {}
+    if "title" in data:
+        changes["title"] = _clean_title(data["title"])
+    if "note" in data:
+        changes["note"] = _clean_note(data["note"])
+    if "due" in data:
+        changes["due"] = _clean_due(data["due"]) if data["due"] else None
+    if "priority" in data:
+        if data["priority"] not in Task.Priority.values:
+            raise TaskRefused("Pick normal or high.", field="priority")
+        changes["priority"] = data["priority"]
+    if "in_order" in data:
+        changes["in_order"] = bool(data["in_order"])
+    if "checklist" in data:
+        changes["steps"] = _clean_checklist(data["checklist"], personal=task.kind == K.PERSONAL)
+    if task.kind == K.PERSONAL:
+        if data.get("mode") not in (None, Task.Mode.ALL) or data.get("repeat"):
+            raise TaskRefused("Your own task has no team mode or repeat.", field="mode" if data.get("mode") else "repeat")
+        with transaction.atomic():
+            _check_rev(task.pk, if_rev)
+            _edit_personal(actor, task.pk, changes)
+        return _require(actor, task_id, legacy)
+    if "repeat" in data:
+        if (data["repeat"] or "") not in Task.Repeat.values:
+            raise TaskRefused("Pick how it repeats.", field="repeat")
+        changes["repeat"] = data["repeat"] or ""
+    if "mode" in data:
+        if data["mode"] not in Task.Mode.values:
+            raise TaskRefused("Pick everyone or any one of them.", field="mode")
+        changes["mode"] = data["mode"]
+    with transaction.atomic():
+        _check_rev(task.pk, if_rev)
+        work_tasks.edit_task(actor.owner, task, changes)
+    return _require(actor, task_id, legacy)
+
+
+def _edit_personal(actor: Actor, task_id: int, changes: dict[str, Any]) -> None:
+    task = Task.objects.select_for_update().get(pk=task_id)
+    fields: list[str] = []
+    for name in ("title", "note", "priority", "in_order"):
+        if name in changes and getattr(task, name) != changes[name]:
+            setattr(task, name, changes[name])
+            fields.append(name)
+    if "due" in changes:
+        day, at = changes["due"] or (None, None)
+        old = (task.due_at, task.due_date, task.due_time)
+        task_due.set_pair(task, day, at)
+        if (task.due_at, task.due_date, task.due_time) != old:
+            fields.append("due_at")
+    if "steps" in changes:
+        before = [(s.title, s.done) for s in task.steps.all()]
+        work_tasks._replace_steps(task, changes["steps"], {task.member_id})
+        steps = list(task.steps.all())
+        if [(s.title, s.done) for s in steps] != before:
+            fields.append("steps")
+            if task.status != S.DONE:  # a checklist edit never finishes it; done is its own action
+                task.status = S.PROGRESS if any(s.done for s in steps) else S.TODO
+    if not fields:
+        return
+    task.client_updated_at = timezone.now()  # X-18: an old agent sees the change at its next to-do sync
+    task.save()
+    work_tasks._log(task, BY_MEMBER, "edited", ", ".join(fields), member=actor.member)
+
+
+# --- Actions ----------------------------------------------------------------------------------------------------
+
+
+def act(
+    actor: Actor,
+    task_id: int,
+    action: str,
+    *,
+    legacy: bool = False,
+    note: str = "",
+    step_id: int | None = None,
+    step_done: bool | None = None,
+    member_id: int | None = None,
+    from_member_id: int | None = None,
+    due_at: datetime | None = None,
+    undo_of: int | None = None,
+) -> Task:
+    """
+    POST tasks/<id>/action/. Owner: approve, reopen, cancel, restore, nudge, reply, reassign, move_due, undo (assigned
+    tasks). Member on an assigned task: seen, accept, start, tick, untick, help, cantdo, finish, done, note, undo. Member
+    on their personal task: tick, untick, done, reopen, note, undo. Raises TaskRefused (400), UndoRefused (409),
+    TaskForbidden (403), TaskNotFound (404). Returns the task as the caller sees it now.
+    """
+    task = _require(actor, task_id, legacy)
+    if actor.is_owner:
+        if task.kind == K.PERSONAL:
+            raise TaskForbidden(f"Only {work_tasks.first_name(task.member.name)} works on their own task.")
+        if action not in work_tasks.OWNER_ACTIONS:
+            raise TaskRefused("That isn't something you can do to a task.")
+        work_tasks.owner_action(actor.owner, task, action, note, member_id=member_id, due_at=due_at,
+                                from_member_id=from_member_id, undo_of=undo_of)
+    elif actor.member is None:
+        raise TaskNotFound()
+    elif task.kind == K.PERSONAL:
+        _personal_action(actor.member, task, action, note, step_id, step_done, undo_of)
+    else:
+        if action not in work_tasks.MEMBER_ACTIONS:
+            raise TaskRefused("That isn't something you can do to a task.")
+        work_tasks.act_as_member(actor.member, task, action, note, step_id, step_done, undo_of)
+    return _require(actor, task_id, legacy)
+
+
+@transaction.atomic
+def _personal_action(member: Member, task: Task, action: str, note: str, step_id: int | None,
+                     step_done: bool | None, undo_of: int | None) -> None:
+    """
+    A personal task (contract 6.4): todo -> (progress when a step is ticked) -> done. Done (and the tick of the last
+    step) is undoable for 5 minutes by the member; after that it is locked for good (D1, "own to-dos included").
+    """
+    if action not in PERSONAL_ACTIONS:
+        raise TaskRefused("That isn't something you can do to your own task.")
+    task = Task.objects.select_for_update().get(pk=task.pk)
+    now = timezone.now()
+    note = (note or "").strip()
+    email = member.email
+    task.client_updated_at = now  # X-18 (saved with the task by every write below)
+    if action == "undo":
+        undone = task_undo.undo(task, BY_MEMBER, member, undo_of, now)
+        transaction.on_commit(lambda: track("task.undone", {"by": "member", "action": undone.action, "kind": "personal"},
+                                            actor_email=email, ref=task))
+        return
+    people = work_tasks._ensure_people(task)
+    steps = list(task.steps.select_for_update().order_by("position", "id"))
+    if action == "reopen":
+        if task.status != S.DONE:
+            return  # before done: nothing to reopen
+        row = task_undo.open_finish(task, member, now)
+        if row is None:
+            raise TaskRefused("This task is done and locked.")
+        task_undo.undo(task, BY_MEMBER, member, row.pk, now)
+        return
+    if action == "note" and step_id is None:
+        if not note:
+            raise TaskRefused("Write a note or pick a step.", field="note")
+        work_tasks._log(task, BY_MEMBER, "note", note, at=now, member=member)
+        task.save()
+        return
+    since_id = task_undo.last_activity_id(task)
+    before = task_undo.snapshot(task, people, steps)
+    if action == "done":
+        if task.status == S.DONE:
+            return
+        _personal_done(task, people, member, note, now)
+    else:  # tick / untick / note on a step
+        step = next((s for s in steps if s.pk == step_id), None)
+        if step is None:
+            raise TaskRefused("That step isn't on this task." if step_id is not None else "Pick a step.",
+                              field="step_id")
+        done = {"tick": True, "untick": False}.get(action, (not step.done) if step_done is None else bool(step_done))
+        if step.done == done and not (action == "note" and note):
+            return  # asking for what the step already is: a no-op (an outbox may send it twice)
+        if step.done != done:
+            _personal_tick(task, people, steps, step, done, member, now)
+        if action == "note" and note:
+            work_tasks._log(task, BY_MEMBER, "note", note, at=now, member=member)
+    task.save()
+    if task_undo.mark_undoable(task, since_id, BY_MEMBER, member, before, now) is not None:
+        transaction.on_commit(lambda: track("task.done", {"by": "member", "kind": "personal"}, actor_email=email,
+                                            ref=task))
+
+
+def _personal_done(task: Task, people: list[TaskPerson], member: Member, note: str, now: datetime) -> None:
+    work_tasks._move(task, S.DONE, BY_MEMBER, now)
+    for p in people:
+        p.seen_at = p.seen_at or now
+        p.done_at = now
+        p.save(update_fields=["seen_at", "done_at"])
+    # No owner feed row and no push for a personal task (X-20): `_announce` is never called here.
+    work_tasks._log(task, BY_MEMBER, "done", note, at=now, member=member)
+
+
+def _personal_tick(task: Task, people: list[TaskPerson], steps: list[TaskStep], step: TaskStep, done: bool,
+                   member: Member, now: datetime) -> None:
+    index = steps.index(step)
+    if done:
+        if task.in_order:
+            first_open = next((i for i, s in enumerate(steps[:index]) if not s.done), None)
+            if first_open is not None:
+                raise TaskRefused(f"Step {first_open + 1} comes first.", field="step_id")
+        step.done, step.done_by, step.done_at = True, member, now
+    else:
+        if task.in_order and any(s.done for s in steps[index + 1:]):
+            raise TaskRefused("Untick the later steps first.", field="step_id")
+        if task.status == S.DONE:  # back from done: only inside the 5-min window of its done
+            row = task_undo.open_finish(task, member, now)
+            if row is None:
+                raise TaskRefused("This task is done and locked.")
+            row.undone_at = now
+            row.save(update_fields=["undone_at"])
+            for p in people:
+                p.done_at = None
+                p.save(update_fields=["done_at"])
+        step.done, step.done_by, step.done_at = False, None, None
+    step.save(update_fields=["done", "done_by", "done_at"])
+    work_tasks._log(task, BY_MEMBER, "step_done" if done else "step_undone", step.title, at=now, member=member)
+    if done and all(s.done for s in steps) and task.status != S.DONE:
+        _personal_done(task, people, member, "", now)
+    elif task.status != S.DONE or not done:
+        status = S.PROGRESS if any(s.done for s in steps) else S.TODO
+        if task.status != status:
+            work_tasks._move(task, status, BY_MEMBER, now)
+
+
+# --- Deleting ---------------------------------------------------------------------------------------------------
+
+
+@transaction.atomic
+def delete(actor: Actor, task_id: int) -> None:
+    """
+    DELETE a task (contract 7): a member's own personal task only (soft delete, the tombstone stays for syncs). Its words
+    go, as a to-do's do (member_todos.py): title, note, due and steps are erased. Assigned tasks: cancel instead (403).
+    """
+    task = _require(actor, task_id, legacy=False)
+    if task.kind == K.ASSIGNED:
+        raise TaskForbidden("Cancel it instead." if actor.is_owner else "Only the owner can remove this task.")
+    if actor.is_owner:
+        raise TaskForbidden(f"Only {work_tasks.first_name(task.member.name)} removes their own task.")
+    task = Task.objects.select_for_update().get(pk=task.pk)
+    now = timezone.now()
+    task.deleted_at = now
+    task.client_updated_at = now
+    task.title, task.note = "", ""
+    task_due.set_pair(task, None, None)
+    task.save()
+    TaskStep.objects.filter(task=task).delete()
+    work_tasks._log(task, BY_MEMBER, "deleted", at=now, member=actor.member)
+
+
+# --- Task JSON helpers (v2 fields; the serializer of D3 reads these) -------------------------------------------
+
+
+def due_json(task: Task) -> dict[str, str | None] | None:
+    return task_due.due_of(task)
+
+
+def source_json(task: Task) -> dict[str, Any] | None:
+    if not task.source_kind:
+        return None
+    return {"kind": task.source_kind, "id": task.source_id, "url": task.source_url}
+
