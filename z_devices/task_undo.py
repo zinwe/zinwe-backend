@@ -244,6 +244,8 @@ def undo(task: Task, by: str, member: Member | None, undo_of: int | None = None,
     if row.undone_at is not None:
         return row  # a repeat (the app's outbox may send it twice): nothing changes
     if now > row.undo_until:
+        if by == Task.By.MEMBER and task.kind == Task.Kind.PERSONAL:
+            raise UndoRefused("undo_locked", "This task is done and locked.")  # v1.7: nobody reopens an own task
         if by == Task.By.MEMBER:
             raise UndoRefused("undo_locked", f"This task is locked. Ask {owner_first_name(task.owner)} to reopen it.")
         raise UndoRefused("undo_locked", "Too late to undo. Use Reopen.")

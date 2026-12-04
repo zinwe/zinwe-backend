@@ -558,9 +558,10 @@ class MemberMessageView(APIView):
         about_task = about_todo = None
         if serializer.validated_data.get("about_task"):
             # v1.7 (X-23): the owner-visible set, so a private personal task's id answers as a wrong id does.
+            # P3 (contract tasks 10): any person on the task, not only its first one ("Copy to chat" on a team task).
             about_task = task_service.owner_visible(request.user).filter(
-                pk=serializer.validated_data["about_task"], member=member
-            ).first()
+                pk=serializer.validated_data["about_task"]
+            ).filter(work_tasks._for_member(member.pk)).first()
             if about_task is None:
                 return Response({"about_task": ["That task wasn't found."]}, status=status.HTTP_400_BAD_REQUEST)
         if serializer.validated_data.get("about_todo"):
@@ -1091,6 +1092,16 @@ def _refused(exc: "work_tasks.TaskRefused") -> Response:
     return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
 
 
+def _not_allowed(exc: Exception) -> Response:
+    """
+    BE-02: the task service's 404 / 403 on the legacy paths (the task went away or out of the caller's set between the
+    view's lookup and the service's reload, e.g. a repeat copy deleted by a concurrent undo): never a 500.
+    """
+    if isinstance(exc, task_service.TaskForbidden):
+        return Response({"detail": exc.detail}, status=status.HTTP_403_FORBIDDEN)
+    return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+
+
 def _actor(request: Request) -> "task_service.Actor":
     """BE-02: who calls the task service (the owner, or the PC's member)."""
     if _is_device(request):
@@ -1210,6 +1221,8 @@ class TaskDetailView(_TaskView):
             task = task_service.edit(_actor(request), task.pk, serializer.validated_data, legacy=True)
         except work_tasks.TaskRefused as exc:
             return _refused(exc)
+        except (task_service.TaskNotFound, task_service.TaskForbidden) as exc:
+            return _not_allowed(exc)
         return _task_response(request, task)
 
 
@@ -1241,6 +1254,8 @@ class TaskActionView(_TaskView):
             )
         except work_tasks.TaskRefused as exc:
             return _refused(exc)
+        except (task_service.TaskNotFound, task_service.TaskForbidden) as exc:
+            return _not_allowed(exc)
         except UndoRefused as exc:
             now = _task_for(request, task_id)
             caller = request.auth if device else None

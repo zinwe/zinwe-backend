@@ -266,6 +266,15 @@ def _clean_title(value: Any) -> str:
     return " ".join(str(value or "").split())[:200]
 
 
+def card_title(title: str) -> str:
+    """
+    A task title as its chat card line's `Message.title` (max 120, z_devices 0001). v1.7 task titles go to 200 (P4):
+    a longer one is cut to fit with "…", so PostgreSQL never refuses the line. The Task JSON keeps the full title.
+    """
+    limit = Message._meta.get_field("title").max_length
+    return title if len(title) <= limit else title[: limit - 1].rstrip() + "…"
+
+
 def _clean_titles(values: Iterable[Any]) -> list[str]:
     return [t for t in (_clean_title(v) for v in values) if t]
 
@@ -385,7 +394,7 @@ def create_team_task(
     first = people[0]
     message = Message.objects.create(
         owner=owner, member=first, sender=Message.Sender.OWNER, channel=Message.Channel.CHAT,
-        kind=Message.Kind.TASK, title=title, body=note, severity=Message.Severity.INFO, read_by_owner=True,
+        kind=Message.Kind.TASK, title=card_title(title), body=note, severity=Message.Severity.INFO, read_by_owner=True,
     )
     now = timezone.now()
     extra = dict(fields or {})
@@ -481,6 +490,20 @@ def _replace_steps(task: Task, raw: list[Any], people_ids: set[int]) -> None:
         step.save()
 
 
+def _work_begun(task: Task) -> bool:
+    """
+    v1.7 (P2 mode edit): an all-mode task some person has finished their part of, or more than one person has started
+    or ticked steps on. Switching it to "any" would let the next start / tick take it and erase the others' work.
+    """
+    people = list(TaskPerson.objects.filter(task=task).values_list("member_id", "started_at", "done_at"))
+    if any(done_at is not None for _, _, done_at in people):
+        return True
+    active = {member_id for member_id, started_at, _ in people if started_at is not None}
+    ticked = TaskStep.objects.filter(task=task, done=True, done_by__isnull=False).values_list("done_by_id", flat=True)
+    active |= set(ticked)
+    return len(active) > 1
+
+
 @transaction.atomic
 def edit_task(owner: User, task: Task, data: dict[str, Any]) -> Task:
     """
@@ -506,6 +529,9 @@ def edit_task(owner: User, task: Task, data: dict[str, Any]) -> Task:
             setattr(task, name, data[name])
             fields.append(name)
     if "mode" in data and task.mode != data["mode"]:
+        if data["mode"] == Task.Mode.ANY and _work_begun(task):
+            # The next start / tick would take the task (`_take`) and drop everyone else's work: refused instead.
+            raise TaskRefused("People have already worked on this task, so it stays for everyone.", field="mode")
         if data["mode"] == Task.Mode.ALL or TaskPerson.objects.filter(task=task).count() > 1:
             task.mode = data["mode"]  # one person: always "all" (as on create)
             fields.append("mode")
@@ -521,7 +547,7 @@ def edit_task(owner: User, task: Task, data: dict[str, Any]) -> Task:
         return task_for_owner(owner, task.pk)  # type: ignore[return-value]
     task.save()  # bumps updated_at even when only the steps changed
     if task.message_id and ({"title", "note"} & set(fields)):
-        Message.objects.filter(pk=task.message_id).update(title=task.title, body=task.note)
+        Message.objects.filter(pk=task.message_id).update(title=card_title(task.title), body=task.note)
     _log(task, BY_OWNER, "edited", ", ".join(fields))
     return task_for_owner(owner, task.pk)  # type: ignore[return-value]
 

@@ -213,11 +213,15 @@ def send_message(
     `member` must belong to `owner` (the view resolves it from the owner's own
     members, so this is a defensive re-check). On commit, track the send and email it.
     `about_task` / `about_todo` (v1.3.5, F-17): the line sits in that task's thread; they must be the member's own.
+    v1.7 (P3): a task counts as the member's when they are any person on it, as for their own replies.
     """
     if member.owner_id != owner.id:
         raise ValueError("Member does not belong to this owner.")
     if about_task is not None and about_task.member_id != member.id:
-        raise ValueError("That task is not this member's.")
+        from .work_tasks import _for_member
+
+        if not Task.objects.filter(pk=about_task.pk).filter(_for_member(member.pk)).exists():
+            raise ValueError("That task is not this member's.")
     if about_todo is not None and about_todo.member_id != member.id:
         raise ValueError("That to-do is not this member's.")
 

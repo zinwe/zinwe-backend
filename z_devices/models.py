@@ -555,10 +555,18 @@ class Task(models.Model):
         return f"{self.title} -> {self.member} ({self.status})"
 
     def save(self, *args: Any, **kwargs: Any) -> None:
-        """Every save of an existing task bumps `rev` in the database (F() + 1, so a stale copy can't move it down)."""
+        """
+        Every save of an existing task bumps `rev` in the database (F() + 1, so a stale copy can't move it down).
+        v1.7 (X-19): a save that writes `due_at` also saves the due pair re-derived from it when an older writer had
+        moved `due_at` alone (task_due.heal).
+        """
+        from .task_due import heal
+
+        update_fields = kwargs.get("update_fields")
+        if (update_fields is None or "due_at" in update_fields) and heal(self) and update_fields is not None:
+            kwargs["update_fields"] = update_fields = [*update_fields, "due_date", "due_time"]
         if self._state.adding:
             return super().save(*args, **kwargs)
-        update_fields = kwargs.get("update_fields")
         if update_fields is not None and "rev" not in update_fields:
             kwargs["update_fields"] = [*update_fields, "rev"]
         self.rev = models.F("rev") + 1

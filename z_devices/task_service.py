@@ -95,6 +95,7 @@ class Actor:
     owner: User
     member: Member | None = None
     device: Device | None = None
+    via: str | None = None
 
     @classmethod
     def for_owner(cls, user: User) -> "Actor":
@@ -105,9 +106,12 @@ class Actor:
         return cls("member", device.owner, device.member if device.member_id else None, device)
 
     @classmethod
-    def for_member(cls, member: Member) -> "Actor":
-        """A member signed in on a phone or the member web (be-core K1 `MemberPrincipal` resolves to this)."""
-        return cls("member", member.owner, member)
+    def for_member(cls, member: Member, via: str | None = None) -> "Actor":
+        """
+        A member signed in on a phone or the member web (be-core K1 `MemberPrincipal` resolves to this). `via`: the
+        `created_via` a create without one records (the D3 view picks it from the session; open question to the lead).
+        """
+        return cls("member", member.owner, member, via=via)
 
     @property
     def is_owner(self) -> bool:
@@ -122,6 +126,8 @@ class Actor:
         return None if self.is_owner or self.member is None else self.member.pk
 
     def default_via(self) -> str:
+        if self.via:
+            return self.via
         if self.is_owner:
             return Task.Via.DASHBOARD
         return Task.Via.WINDOWS if self.device is not None else Task.Via.LEGACY
@@ -215,10 +221,13 @@ def _ordered(actor: Actor, qs: QuerySet, status: str, order: str) -> QuerySet:
                        output_field=IntegerField())
         )
         done_time = Coalesce(F("_my_done"), F("status_changed_at"))
+    # A tombstone (only present with `changed_since`) is returned whatever its status: a client that held the task
+    # as done must still learn it was deleted.
+    gone = Q(deleted_at__isnull=False)
     if status == "open":
-        qs = qs.filter(_done=0)
+        qs = qs.filter(Q(_done=0) | gone)
     elif status == "done":
-        qs = qs.filter(_done=1)
+        qs = qs.filter(Q(_done=1) | gone)
     if order == "updated":
         return qs.order_by("-updated_at", "-id")
     if order == "due":
@@ -316,11 +325,29 @@ def _clean_due(value: Any) -> tuple[date | None, time | None]:
 
 
 def _clean_checklist(items: Any, personal: bool) -> list[Any]:
-    items = list(items or [])
+    """
+    `checklist` = [{"title", "id"?, "done"?, "owner_id"?}] (a plain string is a title). The shape is checked here as
+    well as by the D3 serializer, so no caller can hand the step writers something they can't read.
+    """
+    if items is None:
+        return []
+    if not isinstance(items, (list, tuple)):
+        raise TaskRefused("Send the steps as a list.", field="checklist")
+    items = list(items)
     if len(items) > CHECKLIST_MAX:
         raise TaskRefused(f"A task has at most {CHECKLIST_MAX} steps.", field="checklist")
     for item in items:
-        if isinstance(item, dict) and personal and item.get("owner_id") is not None:
+        if isinstance(item, str):
+            continue
+        if not isinstance(item, dict) or not isinstance(item.get("title"), str):
+            raise TaskRefused("Each step needs a title.", field="checklist")
+        for key in ("id", "owner_id"):
+            value = item.get(key)
+            if value is not None and (not isinstance(value, int) or isinstance(value, bool)):
+                raise TaskRefused("That step isn't valid.", field="checklist")
+        if item.get("done") is not None and not isinstance(item["done"], bool):
+            raise TaskRefused("That step isn't valid.", field="checklist")
+        if personal and item.get("owner_id") is not None:
             raise TaskRefused("Steps of your own task have no person.", field="checklist")
     return items
 
@@ -399,6 +426,14 @@ def _same_create(actor: Actor, client_id: str | None) -> Task | None:
     return qs.order_by("id").first()
 
 
+def _existing(actor: Actor, task: Task) -> Task:
+    """
+    A `client_id` retry's answer: the task as this caller sees it, loaded with its details. A personal task deleted
+    since comes back as its tombstone (`deleted_at` set) so the view can answer it as gone, not as a live create.
+    """
+    return work_tasks.with_details(visible(actor, tombstones=True).filter(pk=task.pk)).first() or task
+
+
 def _resolve_people(actor: Actor, who: Any) -> tuple[list[Member], Any]:
     """Owner `who`: {member_ids, group_id}: the people (group's current people when no ids) and the group."""
     from z_chat.models import Conversation
@@ -463,7 +498,7 @@ def create(
     client_id = _clean_client_id(client_id)
     again = _same_create(actor, client_id)
     if again is not None:
-        return get_task(actor, again.pk) or again, False
+        return _existing(actor, again), False
     title = _clean_title(title)
     note = _clean_note(note)
     day, at = _clean_due(due)
@@ -491,7 +526,7 @@ def create(
         again = _same_create(actor, client_id)  # two retries raced: the other one made it
         if again is None:
             raise
-        return get_task(actor, again.pk) or again, False
+        return _existing(actor, again), False
     return get_task(actor, task.pk) or task, True
 
 
@@ -514,7 +549,7 @@ def _create_personal(actor: Actor, *, title: Any, who: Any, note: Any, due: Any,
     client_id = _clean_client_id(client_id)
     again = _same_create(actor, client_id)
     if again is not None:
-        return (get_task(actor, again.pk) or again), False
+        return _existing(actor, again), False
     title = _clean_title(title)
     note = _clean_note(note)
     day, at = _clean_due(due)
@@ -547,7 +582,7 @@ def _create_personal(actor: Actor, *, title: Any, who: Any, note: Any, due: Any,
         again = _same_create(actor, client_id)
         if again is None:
             raise
-        return (get_task(actor, again.pk) or again), False
+        return _existing(actor, again), False
     email = member.email
     transaction.on_commit(lambda: track("task.created", {"kind": "personal", "steps": len(rows),
                                                          "via": task.created_via}, actor_email=email, ref=task))
@@ -598,8 +633,10 @@ def edit(actor: Actor, task_id: int, data: dict[str, Any], *, if_rev: int | None
     if "checklist" in data:
         changes["steps"] = _clean_checklist(data["checklist"], personal=task.kind == K.PERSONAL)
     if task.kind == K.PERSONAL:
-        if data.get("mode") not in (None, Task.Mode.ALL) or data.get("repeat"):
-            raise TaskRefused("Your own task has no team mode or repeat.", field="mode" if data.get("mode") else "repeat")
+        if data.get("mode") not in (None, Task.Mode.ALL):
+            raise TaskRefused("Your own task has no team mode.", field="mode")
+        if data.get("repeat"):
+            raise TaskRefused("Your own task doesn't repeat.", field="repeat")
         with transaction.atomic():
             _check_rev(task.pk, if_rev)
             _edit_personal(actor, task.pk, changes)
@@ -638,7 +675,9 @@ def _edit_personal(actor: Actor, task_id: int, changes: dict[str, Any]) -> None:
         if [(s.title, s.done) for s in steps] != before:
             fields.append("steps")
             if task.status != S.DONE:  # a checklist edit never finishes it; done is its own action
-                task.status = S.PROGRESS if any(s.done for s in steps) else S.TODO
+                moved = S.PROGRESS if any(s.done for s in steps) else S.TODO
+                if task.status != moved:
+                    work_tasks._move(task, moved, BY_MEMBER, timezone.now())
     if not fields:
         return
     task.client_updated_at = timezone.now()  # X-18: an old agent sees the change at its next to-do sync
@@ -737,6 +776,8 @@ def _personal_action(member: Member, task: Task, action: str, note: str, step_id
         done = {"tick": True, "untick": False}.get(action, (not step.done) if step_done is None else bool(step_done))
         if step.done == done and not (action == "note" and note):
             return  # asking for what the step already is: a no-op (an outbox may send it twice)
+        if task.status == S.DONE and task_undo.open_finish(task, member, now) is None:
+            raise TaskRefused("This task is done and locked.")  # D1: own tasks are locked for good after 5 min
         if step.done != done:
             _personal_tick(task, people, steps, step, done, member, now)
         if action == "note" and note:

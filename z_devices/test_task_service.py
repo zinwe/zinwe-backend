@@ -17,7 +17,7 @@ from rest_framework import status
 
 from z_chat import services as chat
 
-from . import task_due, task_service
+from . import task_due, task_service, work_tasks
 from .models import Device, Member, Message, Task, TaskActivity, TaskPerson, TaskStep
 from .owner_feed import feed
 from .serializers import TaskSerializer, task_context
@@ -664,3 +664,245 @@ class RevTests(ServiceCase):
         self.assertIsNotNone(copy.next_on)
         self.assertEqual(copy.created_via, "repeat")
         self.assertGreater(copy.rev, 1)
+
+
+# --- Review fixes (wave 2, lane be-tasks-d1d2) -------------------------------------------------------------------
+
+
+LONG = "Plan " + "the quarterly vendor review " * 7  # > 120 characters once spaces are squeezed
+
+
+class CardTitleTests(ServiceCase):
+    """A 200-character task title never overflows its chat card's Message.title (120): PostgreSQL would refuse it."""
+
+    def long_title(self, n: int = 200) -> str:
+        return " ".join(LONG.split())[:n]
+
+    def assert_card_fits(self, task: Task) -> Message:
+        msg = Message.objects.get(pk=task.message_id)
+        msg.full_clean()  # what PostgreSQL enforces and SQLite does not
+        self.assertLessEqual(len(msg.title), 120)
+        return msg
+
+    def test_create_edit_and_repeat_copy_cut_the_card_title(self) -> None:
+        title = self.long_title()
+        task = self.assigned(title=title, repeat="day", due={"date": date(2027, 1, 4), "time": time(10, 0)})
+        self.assertEqual(len(Task.objects.get(pk=task.pk).title), 200)  # the task keeps every character
+        msg = self.assert_card_fits(task)
+        self.assertTrue(msg.title.endswith("…"))
+        self.assertTrue(title.startswith(msg.title[:-1]))
+        edited = task_service.edit(self.boss, task.pk, {"title": self.long_title(180) + "!"})
+        self.assertEqual(len(edited.title), 181)
+        self.assert_card_fits(edited)
+        task_service.act(self.asha, task.pk, "done")
+        task_service.act(self.boss, task.pk, "approve")
+        copy = Task.objects.get(repeat_of=task)
+        self.assertEqual(copy.title, edited.title)
+        self.assert_card_fits(copy)
+
+    def test_short_titles_are_copied_as_they_are(self) -> None:
+        exactly = "x" * 120
+        task = self.assigned(title=exactly)
+        self.assertEqual(Message.objects.get(pk=task.message_id).title, exactly)
+        self.assertEqual(len(work_tasks.card_title("y" * 121)), 120)
+
+
+class PersonalLockTests(ServiceCase):
+    def test_a_locked_done_task_takes_no_tick_untick_or_step_note(self) -> None:
+        own = self.personal(checklist=["a", "b"])
+        a, b = list(own.steps.all())
+        task_service.act(self.asha, own.pk, "done")  # done with step b still open
+        later = timezone.now() + UNDO_WINDOW + timedelta(seconds=1)
+        with clock(later):
+            for action, extra in (("tick", {"step_id": b.pk}), ("note", {"step_id": b.pk, "note": "why"}),
+                                  ("note", {"step_id": a.pk, "step_done": True, "note": "x"})):
+                with self.subTest(action=action, extra=extra), self.assertRaises(TaskRefused) as ctx:
+                    task_service.act(self.asha, own.pk, action, **extra)
+                self.assertEqual(ctx.exception.message, "This task is done and locked.")
+            # Asking for what a step already is stays a quiet no-op (an outbox may resend after the lock).
+            self.assertEqual(task_service.act(self.asha, own.pk, "untick", step_id=b.pk).status, "done")
+            with self.assertRaises(UndoRefused) as undo:
+                task_service.act(self.asha, own.pk, "undo")
+        self.assertEqual(undo.exception.detail, "This task is done and locked.")  # nobody to ask: no owner reopen
+        self.assertEqual([s.done for s in TaskStep.objects.filter(task=own).order_by("position")], [False, False])
+        self.assertEqual(Task.objects.get(pk=own.pk).status, "done")
+
+    def test_inside_the_window_a_done_task_may_still_be_ticked(self) -> None:
+        own = self.personal(checklist=["a", "b"])
+        _, b = list(own.steps.all())
+        task_service.act(self.asha, own.pk, "done")
+        self.assertEqual(task_service.act(self.asha, own.pk, "tick", step_id=b.pk).status, "done")
+        self.assertTrue(TaskStep.objects.get(pk=b.pk).done)
+
+
+class DueHealTests(ServiceCase):
+    """X-19: a pair left stale by an older writer is saved again (re-derived from due_at) on the next v1.7 write."""
+
+    def moved_by_old_writer(self, task: Task) -> datetime:
+        moved = timezone.make_aware(datetime(2026, 12, 20, 11, 15))
+        Task.objects.filter(pk=task.pk).update(due_at=moved)  # a v1.6 process: due_at alone
+        return moved
+
+    def pair(self, task: Task) -> tuple[Any, Any]:
+        row = Task.objects.get(pk=task.pk)
+        return row.due_date, row.due_time
+
+    def test_owner_edit_saves_the_re_derived_pair(self) -> None:
+        task = self.assigned(due={"date": date(2026, 12, 12), "time": time(16, 0)})
+        moved = self.moved_by_old_writer(task)
+        task_service.edit(self.boss, task.pk, {"title": "Other words"})
+        self.assertEqual(self.pair(task), (date(2026, 12, 20), time(11, 15)))
+        self.assertEqual(Task.objects.get(pk=task.pk).due_at, moved)  # due_at itself never changes
+
+    def test_member_action_and_personal_writes_heal_too(self) -> None:
+        job = self.assigned(due={"date": date(2026, 12, 12), "time": None})
+        self.moved_by_old_writer(job)
+        task_service.act(self.asha, job.pk, "start")
+        self.assertEqual(self.pair(job), (date(2026, 12, 20), time(11, 15)))
+        own = self.personal(due={"date": date(2026, 12, 12), "time": None})
+        self.moved_by_old_writer(own)
+        task_service.act(self.asha, own.pk, "note", note="on it")
+        self.assertEqual(self.pair(own), (date(2026, 12, 20), time(11, 15)))
+        own2 = self.personal(title="Second", due={"date": date(2026, 12, 12), "time": None})
+        self.moved_by_old_writer(own2)
+        task_service.edit(self.asha, own2.pk, {"note": "more"})
+        self.assertEqual(self.pair(own2), (date(2026, 12, 20), time(11, 15)))
+
+    def test_cleared_due_at_clears_the_pair_and_a_partial_save_leaves_it(self) -> None:
+        task = self.assigned(due={"date": date(2026, 12, 12), "time": time(16, 0)})
+        Task.objects.filter(pk=task.pk).update(due_at=None)
+        row = Task.objects.get(pk=task.pk)
+        row.save(update_fields=["note"])  # a save that doesn't write due_at leaves the pair alone
+        self.assertEqual(self.pair(task), (date(2026, 12, 12), time(16, 0)))
+        row.save()
+        self.assertEqual(self.pair(task), (None, None))
+
+    def test_heal_is_a_no_op_on_a_consistent_or_already_derived_pair(self) -> None:
+        task = self.assigned(due={"date": date(2026, 12, 12), "time": time(16, 0)})
+        self.assertFalse(task_due.heal(Task.objects.get(pk=task.pk)))
+        midnight = timezone.make_aware(datetime(2026, 12, 20, 0, 0))
+        probe = Task(owner=self.owner)
+        task_due.set_due_at(probe, midnight)  # legacy writer: 00:00 never composes back, still "healed"
+        self.assertFalse(task_due.heal(probe))
+        self.assertEqual((probe.due_at, probe.due_date, probe.due_time), (midnight, date(2026, 12, 20), None))
+
+
+class EditFixTests(ServiceCase):
+    def test_personal_checklist_edit_moves_status_through_move(self) -> None:
+        own = self.personal(checklist=["a"])
+        before = Task.objects.get(pk=own.pk).status_changed_at
+        with clock(timezone.now() + timedelta(seconds=30)):
+            edited = task_service.edit(self.asha, own.pk, {"checklist": [{"title": "a", "done": True}]})
+        self.assertEqual(edited.status, "progress")
+        self.assertGreater(edited.status_changed_at, before)
+        self.assertEqual(edited.status_changed_by, "member")
+
+    def test_personal_edit_errors_name_the_right_field(self) -> None:
+        own = self.personal()
+        for body, field in (({"mode": ""}, "mode"), ({"mode": "any"}, "mode"), ({"repeat": "day"}, "repeat")):
+            with self.subTest(body=body), self.assertRaises(TaskRefused) as ctx:
+                task_service.edit(self.asha, own.pk, body)
+            self.assertEqual(ctx.exception.field, field)
+
+    def test_checklist_shape_is_checked(self) -> None:
+        for checklist in ("a, b", [{"x": 1}], [{"title": 5}], [{"title": "a", "owner_id": "3"}],
+                          [{"title": "a", "id": True}], [{"title": "a", "done": "yes"}], [7]):
+            with self.subTest(checklist=checklist), self.assertRaises(TaskRefused) as ctx:
+                task_service.create(self.boss, title="t", who={"member_ids": [self.member.pk]}, checklist=checklist)
+            self.assertEqual(ctx.exception.field, "checklist")
+        task = self.assigned(checklist=["plain", {"title": "dict", "owner_id": self.member.pk, "done": False}])
+        self.assertEqual([s.title for s in task.steps.all()], ["plain", "dict"])
+
+
+class ModeSwitchTests(ServiceCase):
+    """P2 mode edit: all -> any is refused once work began that a take would erase."""
+
+    def team(self) -> Task:
+        return self.assigned(who={"member_ids": [self.member.pk, self.karan.pk]},
+                             checklist=[{"title": "a"}, {"title": "b"}])
+
+    def test_two_people_working_blocks_the_switch_to_any(self) -> None:
+        task = self.team()
+        task_service.act(self.asha, task.pk, "start")
+        task_service.act(self.karan_a, task.pk, "start")
+        with self.assertRaises(TaskRefused) as ctx:
+            task_service.edit(self.boss, task.pk, {"mode": "any"})
+        self.assertEqual(ctx.exception.field, "mode")
+        self.assertEqual(Task.objects.get(pk=task.pk).mode, "all")
+        self.assertEqual(TaskPerson.objects.filter(task=task).count(), 2)
+
+    def test_ticks_by_two_people_count_as_work(self) -> None:
+        task = self.team()
+        a, b = list(task.steps.all())
+        task_service.act(self.asha, task.pk, "tick", step_id=a.pk)
+        TaskPerson.objects.filter(task=task).update(started_at=None)  # only the ticks say who worked
+        TaskStep.objects.filter(pk=b.pk).update(done=True, done_by=self.karan)
+        with self.assertRaises(TaskRefused):
+            task_service.edit(self.boss, task.pk, {"mode": "any"})
+
+    def test_a_finished_part_blocks_it_one_starter_does_not(self) -> None:
+        task = self.team()
+        task_service.act(self.asha, task.pk, "start")
+        self.assertEqual(task_service.edit(self.boss, task.pk, {"mode": "any"}).mode, "any")
+        task_service.edit(self.boss, task.pk, {"mode": "all"})  # back to all is always allowed
+        task_service.act(self.karan_a, task.pk, "done")
+        with self.assertRaises(TaskRefused):
+            task_service.edit(self.boss, task.pk, {"mode": "any"})
+
+
+class SyncAndRetryFixTests(ServiceCase):
+    def test_tombstone_of_a_done_task_comes_with_the_default_status(self) -> None:
+        own = self.personal()
+        task_service.act(self.asha, own.pk, "done")
+        mark = task_service.list_tasks(self.asha)["server_time"]
+        task_service.delete(self.asha, own.pk)
+        self.assertIn(own.pk, self.ids(self.asha, changed_since=mark))  # status=open by default
+        self.assertIn(own.pk, self.ids(self.asha, status="done", changed_since=mark))
+        self.assertNotIn(own.pk, self.ids(self.asha))
+
+    def test_retry_after_delete_answers_the_tombstone(self) -> None:
+        own = self.personal(client_id="todo-0009-zzzz")
+        task_service.delete(self.asha, own.pk)
+        again, created = task_service.create(self.asha, title="Call the bank", who={"me": True},
+                                             client_id="todo-0009-zzzz")
+        self.assertFalse(created)
+        self.assertEqual(again.pk, own.pk)
+        self.assertIsNotNone(again.deleted_at)
+        self.assertIn("people", getattr(again, "_prefetched_objects_cache", {}))  # loaded with its details
+
+    def test_member_session_records_the_via_it_is_given(self) -> None:
+        phone = Actor.for_member(self.member, via="android")
+        self.assertEqual(self.personal(phone).created_via, "android")
+        self.assertEqual(self.personal(title="Web").created_via, "legacy")  # no via given: unchanged (lead question)
+
+
+class LegacyViewErrorTests(ServiceCase):
+    """The service's 404 / 403 on the legacy views are answers, never a 500."""
+
+    def test_action_and_patch_map_not_found_and_forbidden(self) -> None:
+        task = self.assigned()
+        with mock.patch.object(task_service, "act", side_effect=TaskNotFound()):
+            response = self.member_act(task.pk, "seen")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        with mock.patch.object(task_service, "act", side_effect=TaskForbidden("Nope.")):
+            response = self.owner_act(task.pk, "nudge")
+        self.assertEqual((response.status_code, response.json()), (status.HTTP_403_FORBIDDEN, {"detail": "Nope."}))
+        self.as_owner()
+        with mock.patch.object(task_service, "edit", side_effect=TaskNotFound()):
+            response = self.client.patch(task_url(task.pk), {"title": "x"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
+class AboutTaskP3Tests(ServiceCase):
+    def test_copy_to_chat_reaches_every_person_on_the_task(self) -> None:
+        team = self.assigned(who={"member_ids": [self.member.pk, self.karan.pk]})
+        self.as_owner()
+        for member in (self.member, self.karan):
+            with self.subTest(member=member.name), self.captureOnCommitCallbacks(execute=True):
+                response = self.client.post(f"{MEMBERS_URL}{member.pk}/message/",
+                                            {"title": "About", "body": "see this", "about_task": team.pk},
+                                            format="json")
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.content)
+        response = self.client.post(f"{MEMBERS_URL}{self.emily.pk}/message/",
+                                    {"title": "About", "body": "x", "about_task": team.pk}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)  # not on the task

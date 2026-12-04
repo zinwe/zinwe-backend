@@ -7,7 +7,8 @@ and written on every save for old clients. Contract _v2/contracts/tasks.md 4.1.
 - Derive (an older writer gave only `due_at`): the date and time in the work zone; 00:00 or 23:59 and later = no time.
 - Detect (X-19): v1.7 code always writes the three together, so a stored `due_at` that differs from the value composed
   from the pair was changed by an older writer (a v1.6 process during a rolling deploy): `due_at` wins, the pair is
-  re-derived on read (`due_of`) and saved on the next write.
+  re-derived on read (`due_of`) and saved on the next write (`heal`, called by `Task.save` for every full save and
+  every save that writes `due_at`).
 """
 from __future__ import annotations
 
@@ -57,6 +58,31 @@ def set_due_at(task: Any, due_at: datetime | None) -> None:
     """Legacy writers (`due_at` only, kept exactly as given): the pair derived from it."""
     task.due_at = due_at
     task.due_date, task.due_time = derive(due_at, getattr(task, "owner", None))
+
+
+def _cached_owner(task: Any) -> Any:
+    """The task's owner only when already loaded (healing on save must not cost a query; the zone needs none today)."""
+    return task._state.fields_cache.get("owner") if hasattr(task, "_state") else getattr(task, "owner", None)
+
+
+def heal(task: Any) -> bool:
+    """
+    X-19 "saved on the next write": when the stored pair doesn't belong to `due_at` (an older writer moved `due_at`
+    alone), re-derive the pair from `due_at` in place. `due_at` itself never changes. True when the pair changed.
+    """
+    if task.due_at is None:
+        if task.due_date is None and task.due_time is None:
+            return False
+        task.due_date = task.due_time = None
+        return True
+    owner = _cached_owner(task)
+    if task.due_date is not None and compose(task.due_date, task.due_time, owner) == task.due_at:
+        return False
+    pair = derive(task.due_at, owner)
+    if (task.due_date, task.due_time) == pair:
+        return False  # already the derived pair (a due_at at 00:00 or with seconds never composes back exactly)
+    task.due_date, task.due_time = pair
+    return True
 
 
 def due_of(task: Any) -> dict[str, str | None] | None:
