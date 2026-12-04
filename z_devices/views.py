@@ -1061,16 +1061,29 @@ class MetricsTopView(APIView):
 
 
 class IsOwnerOrDevice(IsOwner):
-    """A logged-in owner, or an enrolled PC (each view then branches on which)."""
+    """A logged-in owner, or an enrolled PC (each view then branches on which). Never a member app session: the
+    hardened `IsOwner` refuses it and `IsDevice` wants a `Device` (BE-03)."""
 
     def has_permission(self, request: Request, view) -> bool:  # type: ignore[no-untyped-def]
         return IsDevice().has_permission(request, view) or super().has_permission(request, view)
 
 
 def _is_device(request: Request) -> bool:
-    from .models import Device
+    """
+    True for a PC, False for the owner, and PermissionDenied for anyone else (BE-03, member-api §2.2 E1/E2): these
+    legacy views serve exactly two kinds, so a member session (or any future caller) never falls through to the owner
+    arm, even if someone adds `MemberTokenAuthentication` to them by mistake.
+    """
+    from rest_framework.exceptions import PermissionDenied
 
-    return isinstance(request.auth, Device)
+    from z_apps.actor import actor
+
+    kind = actor(request).kind
+    if kind == "device":
+        return True
+    if kind == "owner":
+        return False
+    raise PermissionDenied("This route is for the owner or a PC.")
 
 
 # The Windows app's id for a to-do (a guid without dashes); anything else never reaches the database.

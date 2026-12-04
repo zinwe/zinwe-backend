@@ -1,0 +1,527 @@
+"""
+BE-03 auth sweep (contract `core.md` §10.1 "Auth sweep", `member-api.md` §6 T-AUTH).
+
+Walks every URL pattern of the real URLconf and calls every DRF view, for every method it defines, with each kind of
+caller: none, owner `Token`, owner session cookie only, staff `Token`, `Device` with a member, `Device` without one,
+`Member` valid, revoked, idle > 60 days, app access off, owner inactive, member removed, and a member of another
+company.
+
+How a call is judged: the view's own authentication + permission step runs (`perform_authentication` +
+`check_permissions`, no handler). A refused caller is then sent through the full view to read the real status code,
+which must be 401 or 403. Handlers never run for a caller the view refuses, so the sweep has no side effects.
+
+`ROUTE_KINDS` mirrors `member-api.md` §3: every route that takes a `Member` token, with its auth code (M, M0, T·D·M,
+T·M) and the public `Pub` routes under `/api/member/`. K1 opens no member route, so it is empty; each lane that opens
+one (K2 sign-in S1–S9, D3 `/api/tasks/` T1–T5, K3 live X3, K7 push X1–X2, K8 version X5, …) adds its rows here in the
+same PR. A view that takes `MemberTokenAuthentication` but is missing from `ROUTE_KINDS` fails the sweep (no silent
+openings).
+
+Rules for a member route (M, M0, T·D·M, T·M), each one failing the sweep when broken:
+- a route with path ids has a `ROUTE_IDS` row, and company B's member gets 404 on company A's ids for **every** method
+  (writes run inside a rolled-back savepoint, so a leaky handler can't change the fixtures);
+- its permissions include `IsMemberApp` or `IsMemberActor` (member-api §2.1);
+- no `SessionAuthentication` (cookies are never a member credential, member-api §2.1), here or anywhere under the
+  member prefixes;
+- a member call is throttled only by `MemberScopedThrottle`: DRF's `ScopedRateThrottle` / `UserRateThrottle` key on
+  `request.user.pk`, which is None for every `MemberPrincipal`, so all members of all companies would share one bucket;
+- on `T·D·M` a PC without a member is refused; on `T·M` every PC token is refused.
+"""
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Callable
+from unittest import mock
+
+from django.contrib.auth.models import AnonymousUser
+from django.db import transaction
+from django.test import TestCase
+from django.urls import URLPattern, URLResolver, get_resolver
+from django.urls.converters import IntConverter, UUIDConverter
+from rest_framework import exceptions
+from rest_framework.authentication import SessionAuthentication
+from rest_framework.authtoken.models import Token
+from rest_framework.test import APIRequestFactory
+from rest_framework.views import APIView
+
+from z_auth.models import User
+from z_devices.models import Device, Member
+
+from . import _probe
+from ._testing import Company, make_company, member_tokens_that_fail
+from .authentication import IsMemberActor, IsMemberApp, MemberPrincipal, MemberScopedThrottle, MemberTokenAuthentication
+from .models import MemberSession
+
+# member-api §3, route by route (path as Django prints the pattern) -> auth code (member-api §2.1).
+ROUTE_KINDS: dict[str, str] = {
+    # K1 opens no route. Rows land here with the lane that builds them, e.g.:
+    # "api/member/auth/code/": "Pub", "api/member/auth/logout/": "M0", "api/member/me/": "M",
+    # "api/tasks/": "T·D·M", "api/push/device/": "T·M", ...
+}
+# Path kwargs for a member route with ids: filled from company A, so company B's member must get 404 (T-AUTH).
+ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {}
+
+MEMBER_KINDS = {"M", "M0", "T·D·M", "T·M"}
+MEMBER_ONLY_KINDS = {"M", "M0"}
+DEVICE_KINDS = {"T·D·M"}
+# member-api M1: the prefix tells the token kind.
+MEMBER_PREFIXES = ("api/member/", "api/push/", "api/live/", "api/tasks/", "api/app/version/")
+# X5 `GET /api/app/version/` is AllowAny and takes no credential at all (member-api §3).
+NO_CREDENTIAL = ("api/app/version/",)
+NEVER_MEMBER = ("api/devices/", "api/chat/", "api/admin/", "api/auth/", "api/support/", "api/payments/",
+                "api/analytics/", "api/marketing/", "admin/")
+METHODS = ("get", "post", "put", "patch", "delete")
+
+
+@dataclass
+class Route:
+    path: str
+    callback: Any
+    cls: type[APIView] | None
+    names: dict[str, Any] = field(default_factory=dict)  # kwarg name -> converter (None for a regex group)
+
+    @property
+    def methods(self) -> list[str]:
+        return [m for m in METHODS if self.cls is not None and hasattr(self.cls, m)]
+
+    def kwargs(self, fill: dict[str, Any] | None = None) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for name, conv in self.names.items():
+            if isinstance(conv, IntConverter):
+                out[name] = 1
+            elif isinstance(conv, UUIDConverter):
+                out[name] = uuid.uuid4()
+            else:
+                out[name] = "x"
+        out.update(fill or {})
+        return out
+
+
+def walk(patterns: list[Any], prefix: str = "", names: dict[str, Any] | None = None) -> list[Route]:
+    out: list[Route] = []
+    for p in patterns:
+        here = dict(names or {})
+        converters = getattr(p.pattern, "converters", None)
+        if converters:
+            here.update(converters)
+        else:
+            regex = getattr(p.pattern, "regex", None)
+            for name in (regex.groupindex if regex is not None else {}):
+                here.setdefault(name, None)
+        if isinstance(p, URLResolver):
+            out += walk(p.url_patterns, prefix + str(p.pattern), here)
+        elif isinstance(p, URLPattern):
+            cls = getattr(p.callback, "cls", None)
+            out.append(Route(prefix + str(p.pattern), p.callback,
+                             cls if isinstance(cls, type) and issubclass(cls, APIView) else None, here))
+    return out
+
+
+@dataclass
+class Outcome:
+    admitted: bool
+    user: Any = None
+    auth: Any = None
+    error: Exception | None = None
+    view: Any = None  # the view instance that admitted the caller (its request is set)
+
+
+def permission_types(permissions: list[Any]) -> set[type]:
+    """The permission classes inside `IsOwner | IsMemberActor` style compositions (a NOT is not looked into)."""
+    out: set[type] = set()
+    stack = list(permissions)
+    while stack:
+        perm = stack.pop()
+        if hasattr(perm, "op1") and hasattr(perm, "op2"):  # DRF's AND / OR
+            stack += [perm.op1, perm.op2]
+        elif not hasattr(perm, "op1"):
+            out.add(type(perm))
+    return out
+
+
+class Sweep:
+    """The engine: run against the real URLconf by the tests below, and against `_probe` to prove it catches leaks."""
+
+    def __init__(self, routes: list[Route], kinds: dict[str, str], ids: dict[str, Callable[[Company], dict]],
+                 a: Company, b: Company, staff_token: str, failing: dict[str, tuple[str, str]]) -> None:
+        self.routes, self.kinds, self.ids = routes, kinds, ids
+        self.a, self.b, self.staff_token, self.failing = a, b, staff_token, failing
+        self.factory = APIRequestFactory()
+        self.problems: list[str] = []
+
+    # --- callers ------------------------------------------------------------------------------------------------
+
+    def creds(self) -> dict[str, tuple[str | None, Any]]:
+        """kind -> (Authorization header or None, session user or None)."""
+        a = self.a
+        out: dict[str, tuple[str | None, Any]] = {
+            "none": (None, None),
+            "owner_token": (f"Token {a.owner_token}", None),
+            "owner_session": (None, a.owner),
+            "staff_token": (f"Token {self.staff_token}", None),
+            "device": (f"Device {a.device_token}", None),
+            "bare_device": (f"Device {a.bare_device_token}", None),
+            "member": (f"Member {a.member_token}", None),
+            "member_other": (f"Member {self.b.member_token}", None),
+        }
+        for kind, (token, _code) in self.failing.items():
+            out[kind] = (f"Member {token}", None)
+        return out
+
+    def _request(self, method: str, route: Route, header: str | None, user: Any, kwargs: dict[str, Any]) -> Any:
+        extra = {"HTTP_AUTHORIZATION": header} if header else {}
+        body = {"data": "{}", "content_type": "application/json"} if method in ("post", "put", "patch") else {}
+        request = self.factory.generic(method.upper(), "/" + route.path, **body, **extra)
+        request.user = user or AnonymousUser()  # what AuthenticationMiddleware would set from a session cookie
+        return request
+
+    def admit(self, method: str, route: Route, header: str | None, user: Any, kwargs: dict[str, Any]) -> Outcome:
+        """The view's own authentication + permission step only; the handler never runs."""
+        assert route.cls is not None
+        view = route.cls(**getattr(route.callback, "view_initkwargs", {}))
+        view.args, view.kwargs, view.headers, view.format_kwarg = (), kwargs, {}, None
+        request = view.initialize_request(self._request(method, route, header, user, kwargs), **kwargs)
+        view.request = request
+        try:
+            view.perform_authentication(request)
+            view.check_permissions(request)
+        except (exceptions.NotAuthenticated, exceptions.AuthenticationFailed, exceptions.PermissionDenied) as exc:
+            return Outcome(False, error=exc)
+        return Outcome(True, request.user, request.auth, view=view)
+
+    def dispatch(self, method: str, route: Route, header: str | None, user: Any, kwargs: dict[str, Any]) -> Any:
+        return route.callback(self._request(method, route, header, user, kwargs), **kwargs)
+
+    def refused(self, label: str, method: str, route: Route, header: str | None, user: Any,
+                kwargs: dict[str, Any], code: str | None = None) -> None:
+        """The caller must be refused, and the full view must answer 401/403 (with `code` when given)."""
+        out = self.admit(method, route, header, user, kwargs)
+        if out.admitted:
+            self.problems.append(f"{label}: {method.upper()} {route.path} admitted ({out.user!r})")
+            return
+        response = self.dispatch(method, route, header, user, kwargs)
+        if response.status_code not in (401, 403):
+            self.problems.append(f"{label}: {method.upper()} {route.path} -> {response.status_code}, not 401/403")
+            return
+        if code is not None:
+            got = getattr(response, "data", {}) or {}
+            if response.status_code != 401 or got.get("code") != code:
+                self.problems.append(f"{label}: {method.upper()} {route.path} -> {response.status_code} {got!r}, "
+                                     f"wanted 401 code={code}")
+
+    def not_found(self, label: str, method: str, route: Route, header: str | None, user: Any,
+                  kwargs: dict[str, Any]) -> None:
+        """Another company's caller on this company's ids: 404 for every method. The call runs in a savepoint that is
+        always rolled back, so a handler that writes before checking ownership leaves the fixtures as they were."""
+        try:
+            with transaction.atomic():
+                try:
+                    response = self.dispatch(method, route, header, user, kwargs)
+                finally:
+                    transaction.set_rollback(True)
+        except Exception as exc:  # a handler that blows up is a problem too, not a crash of the whole sweep
+            self.problems.append(f"{label}: {method.upper()} {route.path} with company A's ids raised {exc!r}, "
+                                 f"wanted 404")
+            return
+        if response.status_code != 404:
+            self.problems.append(f"{label}: {method.upper()} {route.path} with company A's ids -> "
+                                 f"{response.status_code}, wanted 404")
+
+    def member_throttles(self, method: str, route: Route, out: Outcome) -> None:
+        """A member call is throttled per member only (member-api M4). DRF's user/scoped throttles key on
+        `request.user.pk`, None for every member: one bucket for all members of all companies."""
+        if not out.admitted or out.view is None:
+            return
+        for throttle in out.view.get_throttles():
+            if not isinstance(throttle, MemberScopedThrottle):
+                self.problems.append(f"member: {method.upper()} {route.path} is throttled by "
+                                     f"{type(throttle).__name__}, not MemberScopedThrottle (shared 'None' bucket)")
+
+    # --- the checks -----------------------------------------------------------------------------------------------
+
+    def static(self) -> None:
+        """Every view that takes a member token is listed, in a member place; listed rows exist; member routes are
+        DRF views (so this sweep sees them)."""
+        seen = set()
+        for route in self.routes:
+            seen.add(route.path)
+            if route.cls is None:
+                if route.path.startswith(MEMBER_PREFIXES):
+                    self.problems.append(f"{route.path}: a member-prefix route that is not a DRF view")
+                continue
+            view = route.cls(**getattr(route.callback, "view_initkwargs", {}))
+            takes_member = any(isinstance(a, MemberTokenAuthentication) for a in view.get_authenticators())
+            kind = self.kinds.get(route.path)
+            if takes_member and kind not in MEMBER_KINDS:
+                self.problems.append(f"{route.path}: takes a Member token but is not in ROUTE_KINDS "
+                                     f"as M/M0/T·D·M/T·M (silent opening)")
+            if takes_member and (route.path.startswith(NEVER_MEMBER) or not route.path.startswith(MEMBER_PREFIXES)):
+                self.problems.append(f"{route.path}: takes a Member token outside the member prefixes")
+            if kind in MEMBER_KINDS and not takes_member:
+                self.problems.append(f"{route.path}: listed as {kind} but has no MemberTokenAuthentication")
+            member_place = kind in MEMBER_KINDS or (route.path.startswith(MEMBER_PREFIXES)
+                                                    and not route.path.startswith(NO_CREDENTIAL))
+            if member_place and any(isinstance(a, SessionAuthentication) for a in view.get_authenticators()):
+                self.problems.append(f"{route.path}: has SessionAuthentication on a member route "
+                                     f"(a cookie would act as the owner)")
+            if kind in MEMBER_KINDS:
+                if route.names and route.path not in self.ids:
+                    self.problems.append(f"{route.path}: a {kind} route with path ids but no ROUTE_IDS row "
+                                         f"(the other company's 404 would go unchecked)")
+                if not permission_types(view.get_permissions()) & {IsMemberApp, IsMemberActor}:
+                    self.problems.append(f"{route.path}: a {kind} route without IsMemberApp or IsMemberActor "
+                                         f"in its permissions")
+        for path in self.kinds:
+            if path not in seen:
+                self.problems.append(f"ROUTE_KINDS lists {path}, which is not a route")
+
+    def dynamic(self) -> None:
+        creds = self.creds()
+        member_kinds = ["member", "member_other", *self.failing]
+        for route in self.routes:
+            if route.cls is None:
+                continue
+            kind = self.kinds.get(route.path)
+            fill = self.ids[route.path](self.a) if route.path in self.ids else None
+            kwargs = route.kwargs(fill)
+            for method in route.methods:
+                anon = self.admit(method, route, None, None, kwargs)
+                outcomes = {k: self.admit(method, route, *creds[k], kwargs) for k in creds}
+
+                # A member token is honoured only where ROUTE_KINDS says so.
+                if kind not in MEMBER_KINDS:
+                    for k in member_kinds:
+                        out = outcomes[k]
+                        if isinstance(out.auth, MemberSession) or isinstance(out.user, MemberPrincipal):
+                            self.problems.append(f"{k}: {method.upper()} {route.path} authenticated a member")
+                        elif out.admitted != anon.admitted:
+                            self.problems.append(f"{k}: {method.upper()} {route.path} admitted={out.admitted}, "
+                                                 f"anonymous={anon.admitted}")
+                    if not anon.admitted:
+                        for k in ("member", "member_other"):
+                            self.refused(k, method, route, *creds[k], kwargs)
+                else:
+                    if not outcomes["member"].admitted:
+                        self.problems.append(f"member: {method.upper()} {route.path} refused a valid member")
+                    for k, (_token, code) in self.failing.items():
+                        self.refused(k, method, route, *creds[k], kwargs, code=code)
+                    if fill:
+                        self.not_found("member_other", method, route, *creds["member_other"], kwargs)
+                    self.member_throttles(method, route, outcomes["member"])
+                    if kind == "T·D·M":
+                        self.refused("bare_device", method, route, *creds["bare_device"], kwargs)
+                    if kind == "T·M":
+                        for k in ("device", "bare_device"):
+                            self.refused(k, method, route, *creds[k], kwargs)
+
+                # Member-only routes refuse every other kind of caller (and Device / owner on /api/member/*).
+                if kind in MEMBER_ONLY_KINDS or (route.path.startswith("api/member/") and kind != "Pub"):
+                    for k in ("owner_token", "owner_session", "staff_token", "device", "bare_device"):
+                        self.refused(k, method, route, *creds[k], kwargs)
+
+                # A PC token is honoured only under /api/devices/ and on T·D·M routes (member-api M1).
+                if not route.path.startswith("api/devices/") and kind not in DEVICE_KINDS:
+                    for k in ("device", "bare_device"):
+                        if isinstance(outcomes[k].auth, Device):
+                            self.problems.append(f"{k}: {method.upper()} {route.path} authenticated a PC")
+
+                # An ordinary owner token gets nothing more than an anonymous caller on staff routes.
+                if route.path.startswith("api/admin/") and outcomes["owner_token"].admitted and not anon.admitted:
+                    self.problems.append(f"owner_token: {method.upper()} {route.path} admitted a non-staff owner")
+
+    def run(self) -> list[str]:
+        self.static()
+        self.dynamic()
+        return self.problems
+
+
+class _SweepCase(TestCase):
+    @classmethod
+    def setUpTestData(cls) -> None:
+        cls.a = make_company("acme")
+        cls.b = make_company("other")
+        staff = User.objects.create_user("staff@zinwe.io", "pw-12345678", is_staff=True)
+        cls.staff_token = Token.objects.create(user=staff).key
+        cls.failing = member_tokens_that_fail("sweep")
+
+    def sweep(self, routes: list[Route], kinds: dict[str, str], ids: dict[str, Callable] | None = None) -> Sweep:
+        return Sweep(routes, kinds, ids or {}, self.a, self.b, self.staff_token, self.failing)
+
+
+class AuthSweepTests(_SweepCase):
+    """The real URLconf."""
+
+    def test_every_route_refuses_callers_it_does_not_serve(self) -> None:
+        routes = walk(get_resolver().url_patterns)
+        self.assertGreater(len([r for r in routes if r.cls is not None]), 200)  # the walk really found the API
+        problems = self.sweep(routes, ROUTE_KINDS, ROUTE_IDS).run()
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_no_view_takes_a_member_token_unless_listed(self) -> None:
+        sweep = self.sweep(walk(get_resolver().url_patterns), ROUTE_KINDS, ROUTE_IDS)
+        sweep.static()
+        self.assertEqual(sweep.problems, [], "\n".join(sweep.problems))
+
+    def test_member_auth_is_never_a_default(self) -> None:
+        from django.conf import settings
+
+        defaults = settings.REST_FRAMEWORK["DEFAULT_AUTHENTICATION_CLASSES"]
+        self.assertNotIn("z_apps.authentication.MemberTokenAuthentication", defaults)
+        self.assertNotIn("z_devices.authentication.DeviceTokenAuthentication", defaults)
+
+
+class SweepEngineTests(_SweepCase):
+    """The engine itself, on test-only member views (`_probe`), so the sweep is proven to catch what it claims."""
+
+    KINDS = {"api/member/probe/": "M", "api/member/probe/<int:item_id>/": "M", "api/tasks/probe/": "T·D·M",
+             "api/push/probe/": "T·M"}
+    IDS = {"api/member/probe/<int:item_id>/": lambda c: {"item_id": c.member.pk}}
+
+    def test_probe_routes_pass(self) -> None:
+        problems = self.sweep(walk(_probe.urlpatterns), self.KINDS, self.IDS).run()
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_an_unlisted_member_view_is_flagged(self) -> None:
+        problems = self.sweep(walk(_probe.urlpatterns_with_leak), self.KINDS, self.IDS).run()
+        leak = [p for p in problems if p.startswith("api/devices/leaky/")]
+        self.assertTrue(any("not in ROUTE_KINDS" in p for p in leak), problems)
+        self.assertTrue(any("outside the member prefixes" in p for p in leak), problems)
+        self.assertTrue(any("member: GET api/devices/leaky/ authenticated a member" in p for p in problems), problems)
+
+    def test_a_member_route_missing_from_route_kinds_is_flagged(self) -> None:
+        kinds = {k: v for k, v in self.KINDS.items() if k != "api/tasks/probe/"}
+        problems = self.sweep(walk(_probe.urlpatterns), kinds, self.IDS).run()
+        self.assertTrue(any(p.startswith("api/tasks/probe/: takes a Member token") for p in problems), problems)
+
+    def test_a_stale_route_kinds_row_is_flagged(self) -> None:
+        problems = self.sweep(walk(_probe.urlpatterns), {**self.KINDS, "api/member/gone/": "M"}, self.IDS).run()
+        self.assertIn("ROUTE_KINDS lists api/member/gone/, which is not a route", problems)
+
+    def test_another_companys_member_gets_404_on_id_routes(self) -> None:
+        # Break the probe's ownership check: the sweep must notice company B reading company A's object.
+        from rest_framework.response import Response
+
+        def leaky_get(view: Any, request: Any, item_id: int | None = None) -> Any:
+            return Response({"item_id": item_id})
+
+        with mock.patch.object(_probe.MemberProbe, "get", leaky_get):
+            problems = self.sweep(walk(_probe.urlpatterns), self.KINDS, self.IDS).run()
+        self.assertIn("member_other: GET api/member/probe/<int:item_id>/ with company A's ids -> 200, wanted 404",
+                      problems)
+
+    def test_walk_fills_path_kwargs(self) -> None:
+        route = next(r for r in walk(_probe.urlpatterns) if r.path == "api/member/probe/<int:item_id>/")
+        self.assertEqual(route.kwargs(), {"item_id": 1})
+        self.assertEqual(route.methods, ["get", "delete"])
+
+    def test_a_leaky_write_on_an_id_route_is_caught_and_rolled_back(self) -> None:
+        # GET checks ownership, DELETE doesn't (and writes): the 404 rule holds for every method, and the leaky
+        # write is undone by the sweep's savepoint.
+        from rest_framework.response import Response
+
+        def leaky_delete(view: Any, request: Any, item_id: int | None = None) -> Any:
+            Member.objects.filter(pk=item_id).update(name="leaked")
+            return Response(status=204)
+
+        with mock.patch.object(_probe.MemberProbe, "delete", leaky_delete):
+            problems = self.sweep(walk(_probe.urlpatterns), self.KINDS, self.IDS).run()
+        self.assertIn("member_other: DELETE api/member/probe/<int:item_id>/ with company A's ids -> 204, wanted 404",
+                      problems)
+        self.assertFalse(any(p.startswith("member_other: GET") for p in problems), problems)
+        self.assertEqual(Member.objects.get(pk=self.a.member.pk).name, self.a.member.name)
+
+    def test_a_handler_that_raises_for_the_other_company_is_a_problem(self) -> None:
+        def broken_get(view: Any, request: Any, item_id: int | None = None) -> Any:
+            raise KeyError("boom")
+
+        with mock.patch.object(_probe.MemberProbe, "get", broken_get):
+            problems = self.sweep(walk(_probe.urlpatterns), self.KINDS, self.IDS).run()
+        self.assertTrue(any(p.startswith("member_other: GET api/member/probe/<int:item_id>/ with company A's ids "
+                                         "raised KeyError") for p in problems), problems)
+
+    def test_a_member_id_route_without_route_ids_is_flagged(self) -> None:
+        problems = self.sweep(walk(_probe.urlpatterns), self.KINDS, {}).run()
+        self.assertIn("api/member/probe/<int:item_id>/: a M route with path ids but no ROUTE_IDS row "
+                      "(the other company's 404 would go unchecked)", problems)
+
+    def test_a_tdm_route_that_admits_a_pc_without_a_member_is_flagged(self) -> None:
+        from rest_framework.permissions import IsAuthenticated
+
+        with mock.patch.object(_probe.MixedProbe, "permission_classes", [IsAuthenticated]):
+            problems = self.sweep(walk(_probe.urlpatterns), self.KINDS, self.IDS).run()
+        self.assertTrue(any(p.startswith("bare_device: GET api/tasks/probe/ admitted") for p in problems), problems)
+        self.assertIn("api/tasks/probe/: a T·D·M route without IsMemberApp or IsMemberActor in its permissions",
+                      problems)
+
+    def test_a_tm_route_that_takes_a_pc_token_is_flagged(self) -> None:
+        from z_devices.authentication import DeviceTokenAuthentication, IsOwner
+        from rest_framework.authentication import TokenAuthentication
+
+        with mock.patch.object(_probe.OwnerOrMemberProbe, "authentication_classes",
+                               [TokenAuthentication, DeviceTokenAuthentication, MemberTokenAuthentication]), \
+                mock.patch.object(_probe.OwnerOrMemberProbe, "permission_classes", [IsOwner | IsMemberActor]):
+            problems = self.sweep(walk(_probe.urlpatterns), self.KINDS, self.IDS).run()
+        self.assertTrue(any(p.startswith("device: GET api/push/probe/ admitted") for p in problems), problems)
+
+    def test_session_auth_on_a_member_route_is_flagged(self) -> None:
+        classes = [*_probe.MixedProbe.authentication_classes, SessionAuthentication]
+        with mock.patch.object(_probe.MixedProbe, "authentication_classes", classes):
+            problems = self.sweep(walk(_probe.urlpatterns), self.KINDS, self.IDS).run()
+        self.assertIn("api/tasks/probe/: has SessionAuthentication on a member route (a cookie would act as the owner)",
+                      problems)
+
+    def test_session_auth_anywhere_under_a_member_prefix_is_flagged(self) -> None:
+        # Not listed at all, and no member token: still a cookie route in a member place.
+        from rest_framework.permissions import AllowAny
+        from rest_framework.response import Response
+        from rest_framework.views import APIView as _APIView
+        from django.urls import path
+
+        class CookieView(_APIView):
+            authentication_classes = [SessionAuthentication]
+            permission_classes = [AllowAny]
+
+            def get(self, request: Any) -> Any:
+                return Response({})
+
+        routes = walk([path("api/member/cookie/", CookieView.as_view())])
+        problems = self.sweep(routes, {}, {}).run()
+        self.assertIn("api/member/cookie/: has SessionAuthentication on a member route "
+                      "(a cookie would act as the owner)", problems)
+
+    def test_a_member_route_with_a_user_keyed_throttle_is_flagged(self) -> None:
+        from rest_framework.throttling import ScopedRateThrottle
+
+        with mock.patch.object(_probe.MemberProbe, "throttle_classes", [ScopedRateThrottle]):
+            problems = self.sweep(walk(_probe.urlpatterns), self.KINDS, self.IDS).run()
+        self.assertIn("member: GET api/member/probe/ is throttled by ScopedRateThrottle, not MemberScopedThrottle "
+                      "(shared 'None' bucket)", problems)
+
+
+class MemberThrottleHazardTests(TestCase):
+    """Why the sweep insists on MemberScopedThrottle: DRF's scoped throttle keys on `request.user.pk`, which is None
+    for every `MemberPrincipal`, so members of different companies would share one bucket."""
+
+    def key(self, throttle: Any, token: str) -> str:
+        from types import SimpleNamespace
+
+        from rest_framework.request import Request
+
+        request = Request(APIRequestFactory().get("/api/member/probe/", HTTP_AUTHORIZATION=f"Member {token}"),
+                          authenticators=[MemberTokenAuthentication()])
+        throttle.scope = "device_tasks"
+        return throttle.get_cache_key(request, SimpleNamespace(throttle_scope="device_tasks"))
+
+    def test_scoped_rate_throttle_gives_every_member_the_same_none_bucket(self) -> None:
+        from rest_framework.throttling import ScopedRateThrottle
+
+        a, b = make_company("acme"), make_company("other")
+        key_a = self.key(ScopedRateThrottle(), a.member_token)
+        self.assertEqual(key_a, "throttle_device_tasks_None")
+        self.assertEqual(key_a, self.key(ScopedRateThrottle(), b.member_token))
+
+    def test_member_scoped_throttle_keys_per_member(self) -> None:
+        a, b = make_company("acme"), make_company("other")
+        self.assertEqual(self.key(MemberScopedThrottle(), a.member_token), f"throttle_device_tasks_member-{a.member.pk}")
+        self.assertNotEqual(self.key(MemberScopedThrottle(), a.member_token),
+                            self.key(MemberScopedThrottle(), b.member_token))

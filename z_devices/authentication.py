@@ -10,6 +10,10 @@ from rest_framework import authentication, exceptions, permissions
 from rest_framework.request import Request
 from rest_framework.throttling import ScopedRateThrottle
 
+from django.contrib.auth import get_user_model
+
+from z_apps.models import MemberSession
+
 from .models import Device, hash_device_token
 
 
@@ -50,14 +54,20 @@ class IsDevice(permissions.BasePermission):
 
 class IsOwner(permissions.IsAuthenticated):
     """
-    A logged-in account (Token/Session), never a PC.
+    A logged-in account (Token/Session), never a PC and never a member app session.
 
-    Owner views already leave DeviceTokenAuthentication out; this is a second lock
-    so a future change to the default auth classes can't let a device token in.
+    Owner views already leave DeviceTokenAuthentication and MemberTokenAuthentication out; this is a second lock
+    so a future change to the default auth classes can't let a device or member token in. BE-03 (core §4.2,
+    member-api §2.1): the user must be a real `User` (a member's `MemberPrincipal` is not one) and `request.auth`
+    neither a `Device` nor a `MemberSession`.
     """
 
     def has_permission(self, request: Request, view) -> bool:  # type: ignore[no-untyped-def]
-        return super().has_permission(request, view) and not isinstance(request.auth, Device)
+        return (
+            super().has_permission(request, view)
+            and isinstance(request.user, get_user_model())
+            and not isinstance(request.auth, (Device, MemberSession))
+        )
 
 
 

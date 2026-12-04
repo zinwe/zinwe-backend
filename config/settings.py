@@ -84,6 +84,7 @@ INSTALLED_APPS = [
     "z_marketing",
     "z_versions",
     "z_chat",
+    "z_apps",  # v1.7 BE-03 member sign-in (later BE-04 phone push, BE-07 app versions)
 ]
 
 MIDDLEWARE = [
