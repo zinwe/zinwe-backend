@@ -379,6 +379,9 @@ class Message(models.Model):
         "MemberTodo", null=True, blank=True, on_delete=models.SET_NULL, related_name="talk"
     )
     created_at = models.DateTimeField(auto_now_add=True)
+    # v1.7 (DECISIONS L10, core 3.7): when the line's text was last edited (null = never), so a client can tell which
+    # copy of a line is newer (REST vs live event). Set by the edit paths (be-core K5).
+    edited_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["-created_at", "-id"]
@@ -408,6 +411,46 @@ class Task(models.Model):
         REVIEW = "review", "Done, waiting for your OK"
         APPROVED = "approved", "Approved"
         CANCELLED = "cancelled", "Cancelled"
+        # v1.7 (TASK-06): personal tasks only (todo -> progress -> done); never sent on the legacy paths.
+        TODO = "todo", "To do"
+        DONE = "done", "Done"
+
+    class Kind(models.TextChoices):
+        """v1.7 (BE-02, TD1): a task the owner hands out, or a member's own (personal) task."""
+
+        ASSIGNED = "assigned", "Assigned"
+        PERSONAL = "personal", "Personal"
+
+    class Visibility(models.TextChoices):
+        """v1.7 (DECISIONS D3): assigned = team; new personal = private; to-dos moved from MemberTodo = owner_can_read."""
+
+        TEAM = "team", "Team"
+        PRIVATE = "private", "Private"
+        OWNER_CAN_READ = "owner_can_read", "The owner can read it"
+
+    class Via(models.TextChoices):
+        """v1.7: the client that made the task (analytics + support)."""
+
+        DASHBOARD = "dashboard", "Dashboard"
+        BUSINESS = "business", "Business app"
+        WINDOWS = "windows", "Windows app"
+        CHAT = "chat", "Chat"
+        VOICE = "voice", "Voice"
+        ANDROID = "android", "Android app"
+        EXTENSION = "extension", "Browser extension"
+        WHATSAPP = "whatsapp", "WhatsApp"
+        REPEAT = "repeat", "Repeat copy"
+        LEGACY = "legacy", "Older path"
+
+    class SourceKind(models.TextChoices):
+        """v1.7 (TASK-04, P7): what the task was made from."""
+
+        NONE = "", "Nothing"
+        CHAT_LINE = "chat_line", "Group or direct chat line"
+        ADMIN_LINE = "admin_line", "Admin chat line"
+        PAGE = "page", "Web page"
+        VOICE = "voice", "Voice"
+        SHARE = "share", "Shared from another app"
 
     class Priority(models.TextChoices):
         NORMAL = "normal", "Normal"
@@ -437,8 +480,10 @@ class Task(models.Model):
     message = models.OneToOneField(
         Message, null=True, blank=True, on_delete=models.SET_NULL, related_name="task"
     )
-    title = models.CharField(max_length=120)
+    # v1.7: 120 -> 200 (P4: to-dos and voice / link titles are longer). The legacy paths still take 120.
+    title = models.CharField(max_length=200)
     note = models.TextField(blank=True, max_length=1000)
+    # Kept and written on every save (old clients read it). v1.7 clients read `due_date` + `due_time` (task_service).
     due_at = models.DateTimeField(null=True, blank=True)
     priority = models.CharField(max_length=8, choices=Priority.choices, default=Priority.NORMAL)
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.SENT)
@@ -464,12 +509,46 @@ class Task(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
     # v1.6 (TASK-03): +1 on every save, never down. Clients drop an answer whose rev is not newer than the one they hold.
     rev = models.PositiveIntegerField(default=1, db_default=1)
+    # v1.7 (BE-02, contract tasks 4.1; migration 0034). All nullable or db_default, so the v1.6 release can still
+    # insert tasks while a deploy rolls; v1.6 rows read as assigned team tasks made through an older path.
+    kind = models.CharField(max_length=8, choices=Kind.choices, default=Kind.ASSIGNED, db_default=Kind.ASSIGNED)
+    visibility = models.CharField(
+        max_length=16, choices=Visibility.choices, default=Visibility.TEAM, db_default=Visibility.TEAM
+    )
+    created_by = models.CharField(max_length=8, choices=By.choices, default=By.OWNER, db_default=By.OWNER)
+    # The member who made a personal task.
+    created_by_member = models.ForeignKey(
+        Member, null=True, blank=True, on_delete=models.SET_NULL, related_name="tasks_made"
+    )
+    created_via = models.CharField(max_length=12, choices=Via.choices, default=Via.LEGACY, db_default=Via.LEGACY)
+    source_kind = models.CharField(
+        max_length=16, choices=SourceKind.choices, blank=True, default="", db_default=""
+    )
+    source_id = models.BigIntegerField(null=True, blank=True)
+    source_url = models.URLField(max_length=2000, blank=True, default="", db_default="")
+    # Create idempotency (same client_id from the same creator = the same task); personal tasks keep the Windows to-do
+    # id here. Unique per (member, client_id) when set.
+    client_id = models.CharField(max_length=64, null=True, blank=True)
+    # Last-write-wins clock of the legacy to-do path (the member's clock; every v1.7 write to a personal task moves it).
+    client_updated_at = models.DateTimeField(null=True, blank=True)
+    # Due in the work zone: the day, and the time (null = any time that day). `due_at` is derived from them.
+    due_date = models.DateField(null=True, blank=True)
+    due_time = models.TimeField(null=True, blank=True)
+    # Personal tasks: soft delete (the row stays as a tombstone for `changed_since` syncs and old agents).
+    deleted_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["-updated_at", "-id"]
         indexes = [
             models.Index(fields=["owner", "status"]),
             models.Index(fields=["member", "status"]),
+            models.Index(fields=["owner", "kind", "updated_at"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["member", "client_id"], condition=models.Q(client_id__isnull=False),
+                name="uniq_task_member_client_id",
+            ),
         ]
 
     def __str__(self) -> str:
@@ -489,6 +568,42 @@ class Task(models.Model):
     @property
     def is_open(self) -> bool:
         return self.status not in self.CLOSED
+
+    @property
+    def is_personal(self) -> bool:
+        return self.kind == self.Kind.PERSONAL
+
+
+class TaskPlacement(models.Model):
+    """
+    v1.7 (TASK-05, TD6): where one viewer put a task on their day board, for one day. `viewer_member` null = the owner.
+    `rank` is a fractional index from [0-9a-z] only, compared as a string in Python (never by the database collation,
+    contract tasks 9.4 T1). A placement whose `day` is not today is ignored.
+    """
+
+    class Lane(models.TextChoices):
+        TODAY = "today", "Today"
+        NEXT = "next", "Next"
+
+    task = models.ForeignKey(Task, on_delete=models.CASCADE, related_name="placements")
+    viewer_member = models.ForeignKey(
+        Member, null=True, blank=True, on_delete=models.CASCADE, related_name="task_placements"
+    )
+    lane = models.CharField(max_length=8, choices=Lane.choices)
+    rank = models.CharField(max_length=32)
+    day = models.DateField()
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["task", "viewer_member"], name="uniq_task_placement_member"),
+            models.UniqueConstraint(
+                fields=["task"], condition=models.Q(viewer_member__isnull=True), name="uniq_task_placement_owner"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"Task {self.task_id} on {self.viewer_member_id or 'owner'}'s {self.lane} ({self.day})"
 
 
 class TaskPerson(models.Model):
@@ -604,6 +719,10 @@ class MemberTodo(models.Model):
     # Soft delete: the row stays so every PC of the member learns of it, but the owner no longer sees it.
     deleted_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    # v1.7 (TASK-06): the personal task this to-do was moved into (migration 0035 / `move_todos`); null = not moved yet.
+    moved_to = models.ForeignKey(
+        Task, null=True, blank=True, on_delete=models.SET_NULL, related_name="moved_from_todos"
+    )
 
     class Meta:
         ordering = ["-updated_at", "-id"]

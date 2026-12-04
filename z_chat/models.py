@@ -182,6 +182,12 @@ class ChatFile(models.Model):
     member_message = models.OneToOneField(
         "z_devices.Message", null=True, blank=True, on_delete=models.CASCADE, related_name="chat_file"
     )
+    # v1.7 (TASK-07, contract tasks 4.5; migration 0005): a file attached to a task (the third attach target; a file
+    # sits on exactly one of chat_line, member_message, task), and who added it there ("owner" / "member").
+    task = models.ForeignKey(
+        "z_devices.Task", null=True, blank=True, on_delete=models.SET_NULL, related_name="files"
+    )
+    task_added_by = models.CharField(max_length=8, blank=True, default="", db_default="")
     created_at = models.DateTimeField(default=timezone.now)
     attached_at = models.DateTimeField(null=True, blank=True)
     # created_at + FILE_KEEP_DAYS: not downloadable after this.
