@@ -79,11 +79,8 @@ def check_session(session: MemberSession, now: Any = None) -> None:
     `MemberAuthFailed` with the contract's `code`.
     """
     now = now or timezone.now()
-    if session.revoked_at is not None:
-        raise MemberAuthFailed("session_revoked", "You were signed out. Sign in again.")
-    if session.idle_expired(now):
-        raise MemberAuthFailed("session_expired", "You were signed out because this app wasn't used for a while. "
-                                                  "Sign in again.")
+    # The company / member / app access checks come first, so a session revoked because the owner turned the app off
+    # (or removed the member) still says why (core §4.4 rows 4, 5); otherwise a revoked session is `session_revoked`.
     owner = session.owner
     member = session.member
     if not owner.is_active:
@@ -94,6 +91,11 @@ def check_session(session: MemberSession, now: Any = None) -> None:
                                                   f"Ask {_owner_first_name(owner)}.")
     if not app_access_on(member.pk):
         raise MemberAuthFailed("app_access_off", f"{_owner_first_name(owner)} turned off the Zinwe app for you.")
+    if session.revoked_at is not None:
+        raise MemberAuthFailed("session_revoked", "You were signed out. Sign in again.")
+    if session.idle_expired(now):
+        raise MemberAuthFailed("session_expired", "You were signed out because this app wasn't used for a while. "
+                                                  "Sign in again.")
 
 
 class MemberTokenAuthentication(authentication.BaseAuthentication):

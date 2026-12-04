@@ -452,7 +452,12 @@ class MemberListCreateView(APIView):
     def get(self, request: Request) -> Response:
         members = list(services.members_for_owner(request.user))
         tiles = services.chat_tiles(request.user, members)
-        return Response(MemberSerializer(members, many=True, context={"request": request, "chat_tiles": tiles}).data)
+        from z_apps.services import app_summary
+
+        apps_ = app_summary([m.pk for m in members])
+        return Response(MemberSerializer(
+            members, many=True, context={"request": request, "chat_tiles": tiles, "app_summary": apps_}
+        ).data)
 
     def post(self, request: Request) -> Response:
         serializer = MemberCreateSerializer(data=request.data)
@@ -470,18 +475,30 @@ class MemberListCreateView(APIView):
 
 
 class MemberDetailView(APIView):
-    """PATCH /api/devices/members/<id>/ {role} -- what this member does (FR-19: their card's colour theme)."""
+    """
+    PATCH /api/devices/members/<id>/ {role?, app_access?} -- what this member does (FR-19: their card's colour theme)
+    and whether they may use the member apps (v1.7 BE-03, core §4.3: `false` signs out every phone and browser of
+    theirs and refuses new sign-ins; `true` only allows signing in again).
+    """
 
     permission_classes = [IsOwner]
 
     def patch(self, request: Request, member_id: int) -> Response:
+        from django.db import transaction
+
+        from z_apps.services import set_app_access
+
         from .models import Member
 
         member = get_object_or_404(Member, pk=member_id, owner=request.user)
         data = MemberUpdateSerializer(data=request.data)
         data.is_valid(raise_exception=True)
-        member.role = data.validated_data["role"]
-        member.save(update_fields=["role"])
+        with transaction.atomic():
+            if "role" in data.validated_data:
+                member.role = data.validated_data["role"]
+                member.save(update_fields=["role"])
+            if "app_access" in data.validated_data:
+                set_app_access(member, data.validated_data["app_access"], by=request.user)
         return Response(MemberSerializer(member, context={"request": request}).data)
 
 

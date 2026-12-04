@@ -1,3 +1,5 @@
+from typing import Any
+
 from django.contrib import admin, messages
 from django.db.models import QuerySet
 from django.http import HttpRequest
@@ -59,8 +61,32 @@ class DeviceAdmin(admin.ModelAdmin):
 
     @admin.action(description="Revoke (device must re-enroll)")
     def revoke(self, request: HttpRequest, queryset: QuerySet) -> None:
-        updated = queryset.update(is_revoked=True)
+        # v1.7 BE-03 (core §4.4 path 6): through z_apps.revoke, never a bare .update(), so live sockets close too.
+        from z_apps import revoke
+
+        updated = revoke.devices(queryset, "staff_revoked")
         self.message_user(request, f"{updated} device(s) revoked.", messages.SUCCESS)
+
+    def save_model(self, request: HttpRequest, obj: Device, form: Any, change: bool) -> None:
+        """v1.7 BE-03 (core §4.4 path 7b, X-01): staff changing a PC's member closes its socket, as a re-enrol does;
+        ticking "is revoked" here revokes it like the action above."""
+        from django.db import transaction
+
+        from z_apps import revoke
+
+        with transaction.atomic():
+            if change and obj.pk:
+                old = Device.objects.filter(pk=obj.pk).values("member_id", "token_hash", "is_revoked").first()
+                if old and "member" in form.changed_data and old["member_id"] != obj.member_id:
+                    revoke.device_reenrolled(obj, old["token_hash"], old_member_id=old["member_id"],
+                                             reason="member_changed")
+                if old and obj.is_revoked and not old["is_revoked"]:
+                    obj.is_revoked = False  # revoke.devices() sets it, with the live control
+                    super().save_model(request, obj, form, change)
+                    revoke.devices(Device.objects.filter(pk=obj.pk), "staff_revoked")
+                    obj.is_revoked = True
+                    return
+            super().save_model(request, obj, form, change)
 
 
 @admin.register(Policy)

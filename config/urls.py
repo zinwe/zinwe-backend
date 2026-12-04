@@ -21,6 +21,7 @@ urlpatterns = [
     path("", include("z_blog.site_urls")),  # /blog pre-rendered for search engines
     path("", include("z_main.site_urls")),  # /robots.txt, /sitemap.xml, /sitemap-pages.xml
     path("api/admin/", include("z_adminapi.urls")),
+    path("api/member/", include("z_apps.urls")),  # v1.7 BE-03: member apps (member-api.md §3)
 ]
 
 admin.site.site_header = "Zinwe admin"

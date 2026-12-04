@@ -19,13 +19,14 @@ from z_devices.authentication import DeviceScopedThrottle, DeviceTokenAuthentica
 
 from .actor import actor
 from .authentication import IsMemberActor, IsMemberApp, MemberScopedThrottle, MemberTokenAuthentication
+from .consent import ConsentGate
 
 
 class MemberProbe(APIView):
     """`M`: a member session only."""
 
     authentication_classes = [MemberTokenAuthentication]
-    permission_classes = [IsMemberApp]
+    permission_classes = [IsMemberApp, ConsentGate]
     throttle_classes = [MemberScopedThrottle]
     throttle_scope = "device_tasks"
 
@@ -52,7 +53,7 @@ class MixedProbe(APIView):
     """`T·D·M`: owner token, a PC with a member, or a member session; one arm per kind (member-api §2.2 rule 1)."""
 
     authentication_classes = [TokenAuthentication, DeviceTokenAuthentication, MemberTokenAuthentication]
-    permission_classes = [IsOwner | IsMemberActor]
+    permission_classes = [IsOwner | IsMemberActor, ConsentGate]
     throttle_scope = "device_tasks"
 
     def get_throttles(self):  # type: ignore[no-untyped-def]
@@ -76,7 +77,7 @@ class OwnerOrMemberProbe(APIView):
     """`T·M`: owner token or a member session (push routes X1-X2); a PC token is never taken."""
 
     authentication_classes = [TokenAuthentication, MemberTokenAuthentication]
-    permission_classes = [IsOwner | IsMemberApp]
+    permission_classes = [IsOwner | IsMemberApp, ConsentGate]
     throttle_scope = "device_tasks"
 
     def get_throttles(self):  # type: ignore[no-untyped-def]

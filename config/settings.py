@@ -272,6 +272,13 @@ REST_FRAMEWORK = {
         # FR-44: picture writes (set / upload / remove), per owner account and per PC.
         "member_picture": env_str("ZINWE_THROTTLE_MEMBER_PICTURE", "30/hour"),
         "device_picture": env_str("ZINWE_THROTTLE_DEVICE_PICTURE", "30/hour"),
+        # v1.7 BE-03 member sign-in (z_apps, core §4.1, §4.1.1, §9). IP-keyed scopes use DRF's NUM_PROXIES-aware
+        # ident (the hop nginx appended), never the client-sent first X-Forwarded-For hop.
+        "member_otp": "30/hour",          # code requests, per IP (the code itself: 5 sends/hour per email, z_auth.otp)
+        "member_login": "20/hour",        # FAILED verifies, per email + IP
+        "member_login_ip": "300/hour",    # every verify / select, per IP
+        "review_login": "10/hour",        # Play reviewer code tries, per email (only for a listed reviewer email)
+        "review_login_ip": "30/hour",     # Play reviewer code tries, per IP
     },
     # Adds `retry_after` (seconds) to every 429 body.
     "EXCEPTION_HANDLER": "z_main.exceptions.exception_handler",
@@ -453,6 +460,13 @@ ZINWE_EARLY_ACCESS_TRIAL_DAYS = 0
 # Fictional email domains of demo accounts (z_main/demo.py, manage.py seed_demo_company): mail to them
 # is never delivered and they're left out of the admin dashboard's numbers.
 ZINWE_DEMO_EMAIL_DOMAINS = env_list("ZINWE_DEMO_EMAIL_DOMAINS", "kitecrestdigital.com")
+# v1.7 BE-03 (core §4.1.1): a fixed sign-in code for an app-store reviewer, `email:code` pairs, comma separated, at
+# most 2. Unset (the default on every flavour) = off. Only emails on a ZINWE_DEMO_EMAIL_DOMAINS domain count; any
+# other entry is ignored and logged once (z_apps.review). The lead sets it on prod only for a store review.
+ZINWE_REVIEW_LOGINS = env_str("ZINWE_REVIEW_LOGINS", "")
+# v1.7 BE-03 (core §4.5, LEGAL-06): the member notice version phones and the member web must accept. Bump it when the
+# notice changes: every member session on an older version is asked again ("We updated our terms") at its next call.
+ZINWE_MEMBER_CONSENT_VERSION = env_str("ZINWE_MEMBER_CONSENT_VERSION", "2026-12-05")
 
 ZINWE_DEVICE_HEARTBEAT_SECONDS = 60
 ZINWE_DEVICE_OFFLINE_AFTER_SECONDS = 3 * ZINWE_DEVICE_HEARTBEAT_SECONDS

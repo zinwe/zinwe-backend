@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<body style="margin:0;padding:24px;background:#ffffff;font-family:Segoe UI,Arial,sans-serif;color:#141210;">
+  <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e5e5e5;border-radius:8px;padding:28px;">
+    {% include "z_notification/_brand.html" %}
+    <p style="margin:0 0 16px;">Hi {{ first_name }},</p>
+    <p style="margin:0 0 16px;">Here is your code to sign in to the Zinwe app:</p>
+    <p style="margin:0 0 16px;font-size:32px;font-weight:700;letter-spacing:8px;font-family:Consolas,Menlo,monospace;background:#f5f5f5;border-radius:8px;padding:16px;text-align:center;">{{ code }}</p>
+    <p style="margin:0 0 16px;">It expires in <strong>{{ minutes }} minutes</strong>. Don't share it with anyone: Zinwe will never ask you for it.</p>
+    <p style="margin:0 0 16px;color:#6b6b6b;">Didn't try to sign in? You can safely ignore this email.</p>
+    <p style="margin:0;">The Zinwe team<br><span style="color:#6b6b6b;">SKYTECHNO, New Delhi</span></p>
+  </div>
+</body>
+</html>

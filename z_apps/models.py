@@ -98,6 +98,30 @@ class MemberAppAccess(models.Model):
         return f"{self.member_id}: {'on' if self.enabled else 'off'}"
 
 
+class MemberPick(models.Model):
+    """
+    One email that belongs to several companies (core §4.1 step 2b, F-04): `verify` answers `{choose, pick_token}` and
+    the app sends the chosen `member_id` back with the token. A DB row, not a signed value, because prod runs 2 API
+    workers with per-process caches. **Single use** (`used_at` is set with a conditional UPDATE), bound to the email
+    and to the member ids that verify found. Rows older than a day are deleted by `run_jobs` (core §8).
+    """
+
+    PICK_TTL = timedelta(minutes=5)
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    email = models.EmailField()
+    member_ids = models.JSONField(default=list)
+    expires_at = models.DateTimeField()
+    used_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        verbose_name = "member company pick"
+
+    def __str__(self) -> str:
+        return f"{self.email} · {len(self.member_ids or [])} companies"
+
+
 def app_access_on(member_id: int) -> bool:
     """The member's app access (no row = on)."""
     enabled = MemberAppAccess.objects.filter(member_id=member_id).values_list("enabled", flat=True).first()

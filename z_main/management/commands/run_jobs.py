@@ -31,6 +31,7 @@ from z_marketing.outreach import send_pending as send_outreach
 from z_notification.retry import run as retry_failed_emails
 from z_payments.services import reconcile as check_online_payments
 from z_versions.services import plan_due as make_version_plan
+from z_apps.services import prune as prune_member_sessions
 
 # (label, job): each returns a result with .summary(). One failing job doesn't stop the others.
 JOBS = (
@@ -48,7 +49,9 @@ JOBS = (
     ("scheduled reports", send_scheduled_reports),  # FR-22: daily / weekly / monthly reports by email
     ("history clean-up", prune_history),
     ("chat clean-up", prune_chat),  # v1.4: team chat past each plan's chat_history_days + 30 days
-    ("chat files clean-up", prune_chat_files),  # v1.5: chat files past 30 days marked (nothing on disk), unsent ones after 1 h
+    ("chat files clean-up", prune_chat_files),
+    # v1.7 BE-03: member sessions revoked / idle long ago, and company picks older than a day (core §8).
+    ("member sessions clean-up", prune_member_sessions),  # v1.5: chat files past 30 days marked (nothing on disk), unsent ones after 1 h
     ("new version plan", make_version_plan),  # Thursday 03:00 IST: the week's feedback + issues -> plan, PDF to the founder
 )
 

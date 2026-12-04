@@ -18,8 +18,13 @@ from .tokens import hash_member_token, new_member_token
 
 
 def make_session(member: Member, **fields: Any) -> tuple[MemberSession, str]:
-    """A signed-in member session and its raw `zm_` token (K2's sign-in will create these for real)."""
+    """A signed-in member session and its raw `zm_` token, which has accepted the current member notice unless the
+    caller says otherwise (`consent_version=""`). Real sign-ins go through `z_apps.services.create_session`."""
+    from .consent import current_version
+
     token = new_member_token()
+    fields.setdefault("consent_version", current_version())
+    fields.setdefault("consent_at", timezone.now() if fields["consent_version"] else None)
     fields.setdefault("app", "zinwe")
     fields.setdefault("platform", "android")
     fields.setdefault("device_name", "Pixel 8")

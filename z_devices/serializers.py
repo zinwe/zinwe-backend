@@ -45,9 +45,18 @@ class MemberCreateSerializer(serializers.Serializer):
 
 
 class MemberUpdateSerializer(serializers.Serializer):
-    """PATCH /api/devices/members/<id>/ -- the owner sets what a member does (FR-19)."""
+    """
+    PATCH /api/devices/members/<id>/ -- the owner sets what a member does (FR-19) and/or switches the member apps
+    on or off for them (v1.7 BE-03, core §4.3). At least one of the two.
+    """
 
-    role = serializers.ChoiceField(choices=Member.Role.choices, allow_blank=True)
+    role = serializers.ChoiceField(choices=Member.Role.choices, allow_blank=True, required=False)
+    app_access = serializers.BooleanField(required=False)
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if not attrs:
+            raise serializers.ValidationError({"role": ["This field is required."]})
+        return attrs
 
 
 class MemberSerializer(serializers.Serializer):
@@ -74,6 +83,22 @@ class MemberSerializer(serializers.Serializer):
     last_message = serializers.SerializerMethodField()
     # FR-44: null, {kind: avatar, key}, or {kind: photo, url, updated_at} (z_devices.pictures.picture_payload).
     picture = serializers.SerializerMethodField()
+    # v1.7 BE-03 (core §4.3): the owner's app access switch (no row = on) and the member's signed-in phones/browsers.
+    app_access = serializers.SerializerMethodField()
+    app_sessions = serializers.SerializerMethodField()
+
+    def _app(self, obj: Member) -> dict[str, Any]:
+        """The list view passes every member's `app_summary`; one-member responses work theirs out here."""
+        from z_apps.services import app_summary
+
+        summary = self.context.get("app_summary")
+        return summary[obj.pk] if summary is not None and obj.pk in summary else app_summary([obj.pk])[obj.pk]
+
+    def get_app_access(self, obj: Member) -> bool:
+        return self._app(obj)["app_access"]
+
+    def get_app_sessions(self, obj: Member) -> int:
+        return self._app(obj)["app_sessions"]
 
     def get_picture(self, obj: Member) -> dict[str, Any] | None:
         from .pictures import picture_payload
