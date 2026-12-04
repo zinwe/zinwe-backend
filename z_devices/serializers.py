@@ -934,6 +934,8 @@ class TaskStepSerializer(serializers.Serializer):
 
 
 class TaskActivitySerializer(serializers.Serializer):
+    # v1.6 (TASK-03): the row's id (what `undo_of` names), its undo window and when it was undone.
+    id = serializers.IntegerField(read_only=True)
     at = serializers.DateTimeField(read_only=True)
     by = serializers.CharField(read_only=True)
     action = serializers.CharField(read_only=True)
@@ -941,6 +943,8 @@ class TaskActivitySerializer(serializers.Serializer):
     # v1.4: the person who did it (null for the owner and lines from before 1.4).
     member_id = serializers.IntegerField(read_only=True, allow_null=True)
     member_name = serializers.SerializerMethodField()
+    undo_until = serializers.DateTimeField(read_only=True, allow_null=True)
+    undone_at = serializers.DateTimeField(read_only=True, allow_null=True)
 
     def get_member_name(self, obj: Any) -> str | None:
         return obj.member.name if obj.member_id and obj.member else None
@@ -993,6 +997,9 @@ class TaskSerializer(serializers.Serializer):
     reopen_note = serializers.CharField(read_only=True)
     nudged_at = serializers.DateTimeField(read_only=True, allow_null=True)
     chat = serializers.SerializerMethodField()
+    # v1.6 (TASK-03): goes up on every change; the caller's own undo still open on this task (or null).
+    rev = serializers.IntegerField(read_only=True)
+    my_undo = serializers.SerializerMethodField()
 
     def to_representation(self, instance: Any) -> dict[str, Any]:
         data = super().to_representation(instance)
@@ -1043,6 +1050,12 @@ class TaskSerializer(serializers.Serializer):
                 "note": p.flag_note if p.flag else "",
             })
         return out
+
+    def get_my_undo(self, obj: Any) -> dict[str, Any] | None:
+        from .task_undo import my_undo
+
+        device = self.context.get("device")
+        return my_undo(obj, device.member_id if device is not None else None)
 
     def get_chat(self, obj: Any) -> dict[str, Any]:
         from .work_tasks import chat_summaries
@@ -1158,31 +1171,34 @@ class TaskUpdateSerializer(serializers.Serializer):
 
 class TaskOwnerActionSerializer(serializers.Serializer):
     """
-    POST /api/devices/tasks/<id>/action/ (owner) -- {action: approve|reopen|cancel|restore|nudge|reply|reassign|move_due,
-    note?, member_id?, from_member_id?, due_at?}.
+    POST /api/devices/tasks/<id>/action/ (owner) -- {action: approve|reopen|cancel|restore|nudge|reply|reassign|move_due|
+    undo, note?, member_id?, from_member_id?, due_at?, undo_of?}.
     """
 
     action = serializers.ChoiceField(
-        choices=["approve", "reopen", "cancel", "nudge", "reply", "reassign", "move_due", "restore"]
+        choices=["approve", "reopen", "cancel", "nudge", "reply", "reassign", "move_due", "restore", "undo"]
     )
     note = serializers.CharField(max_length=1000, required=False, allow_blank=True, default="")
     member_id = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     from_member_id = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     due_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
+    # v1.6 undo: the activity to undo (my_undo.activity_id); without it, the caller's latest undoable one.
+    undo_of = serializers.IntegerField(required=False, allow_null=True, default=None)
 
 
 class TaskDeviceActionSerializer(serializers.Serializer):
     """
     POST /api/devices/tasks/<id>/action/ (device) -- {action: seen|start|tick|untick|help|cantdo|finish (v1.4), or the
-    pre-1.4 accept|done|note; note?, step_id?, step_done?}.
+    pre-1.4 accept|done|note, or undo (v1.6); note?, step_id?, step_done?, undo_of?}.
     """
 
     action = serializers.ChoiceField(
-        choices=["seen", "accept", "start", "help", "done", "note", "tick", "untick", "cantdo", "finish"]
+        choices=["seen", "accept", "start", "help", "done", "note", "tick", "untick", "cantdo", "finish", "undo"]
     )
     note = serializers.CharField(max_length=1000, required=False, allow_blank=True, default="")
     step_id = serializers.IntegerField(required=False, allow_null=True, default=None)
     step_done = serializers.BooleanField(required=False, allow_null=True, default=None)
+    undo_of = serializers.IntegerField(required=False, allow_null=True, default=None)
 
 
 class TaskChatPostSerializer(serializers.Serializer):

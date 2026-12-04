@@ -17,6 +17,9 @@ People (v1.4): every assignee is a TaskPerson (the legacy `Task.member` is the f
 - The owner can: approve, reopen, cancel, restore, nudge (once an hour per task), reply (help -> progress), reassign,
   move_due. The member can't approve; the owner can't start.
 - Asking for the status a task already has is a no-op (the Windows app's outbox may send an action twice).
+- v1.6 (TASK-03, task_undo.py): the member's done / finish (and the tick that settles a task) and the owner's approve,
+  reopen and cancel can be undone by the same person for 5 minutes (`undo`). A member's old way back from review
+  (start / untick on a review task, Zinwe windows older than 1.6) works only inside that same window.
 """
 from __future__ import annotations
 
@@ -32,7 +35,7 @@ from django.utils import timezone
 from z_analytics.services import track
 from z_auth.models import User
 
-from . import web_push
+from . import task_undo, web_push
 from .models import Device, Member, Message, Task, TaskActivity, TaskChatRead, TaskPerson, TaskStep
 from .owner_feed import TASK_ACTIONS
 
@@ -48,8 +51,10 @@ NUDGE_EVERY = timedelta(hours=1)
 OWNER_LIST_LIMIT = 300
 CHAT_LINE_MAX = 2000
 
-OWNER_ACTIONS = ("approve", "reopen", "cancel", "nudge", "reply", "reassign", "move_due", "restore")
-MEMBER_ACTIONS = ("seen", "accept", "start", "help", "done", "note", "tick", "untick", "cantdo", "finish")
+OWNER_ACTIONS = ("approve", "reopen", "cancel", "nudge", "reply", "reassign", "move_due", "restore", "undo")
+MEMBER_ACTIONS = ("seen", "accept", "start", "help", "done", "note", "tick", "untick", "cantdo", "finish", "undo")
+# Member actions that may log an undoable activity (done / finished, or a tick that settles the task).
+_MAY_FINISH = ("done", "finish", "tick", "note")
 
 # Still being worked on (not waiting for the OK, not closed).
 WORKING = (S.SENT, S.SEEN, S.ACCEPTED, S.PROGRESS, S.HELP, S.CANTDO)
@@ -498,11 +503,16 @@ def _member_on(owner: User, member_id: int | None) -> Member | None:
 
 @transaction.atomic
 def owner_action(owner: User, task: Task, action: str, note: str = "", member_id: int | None = None,
-                 due_at: Any = None, from_member_id: int | None = None) -> Task:
-    """POST tasks/<id>/action/ (owner): approve, reopen, cancel, restore, nudge, reply, reassign, move_due."""
+                 due_at: Any = None, from_member_id: int | None = None, undo_of: int | None = None) -> Task:
+    """POST tasks/<id>/action/ (owner): approve, reopen, cancel, restore, nudge, reply, reassign, move_due, undo."""
     task = Task.objects.select_for_update().get(pk=task.pk)
     now = timezone.now()
     note = (note or "").strip()
+    if action == "undo":
+        undone = task_undo.undo(task, BY_OWNER, None, undo_of, now)
+        transaction.on_commit(lambda: track("task.undone", {"by": "owner", "action": undone.action},
+                                            actor_email=owner.email, ref=task))
+        return task_for_owner(owner, task.pk)  # type: ignore[return-value]
     people = _ensure_people(task)
     steps = list(task.steps.all())
 
@@ -537,6 +547,8 @@ def owner_action(owner: User, task: Task, action: str, note: str = "", member_id
     allowed_from, target = move
     if task.status not in allowed_from:
         raise TaskRefused(_owner_refusal(action, task.status))
+    since_id = task_undo.last_activity_id(task)
+    before = task_undo.snapshot(task, people, steps)
     _move(task, target, BY_OWNER, now)
     if action == "approve":
         for p in people:
@@ -550,8 +562,11 @@ def owner_action(owner: User, task: Task, action: str, note: str = "", member_id
         TaskPerson.objects.filter(task=task).update(done_at=None, started_at=None, flag="", flag_note="")
     task.save()
     _log(task, BY_OWNER, _ACTIVITY[action], note, at=now)
+    copy_id = None
     if action == "approve" and task.repeat and not task.repeats.exists():
         _repeat_copy(owner, task, people, steps)
+        copy_id = task.repeats.order_by("-id").values_list("id", flat=True).first()
+    task_undo.mark_undoable(task, since_id, BY_OWNER, None, before, now, repeat_copy_id=copy_id)
     transaction.on_commit(lambda: track(f"task.{_ACTIVITY[action]}", {"by": "owner"}, actor_email=owner.email, ref=task))
     return task_for_owner(owner, task.pk)  # type: ignore[return-value]
 
@@ -717,8 +732,9 @@ def member_action(
     note: str = "",
     step_id: int | None = None,
     step_done: bool | None = None,
+    undo_of: int | None = None,
 ) -> Task:
-    """POST tasks/<id>/action/ (device): seen, accept, start, tick, untick, help, cantdo, finish, done, or note."""
+    """POST tasks/<id>/action/ (device): seen, accept, start, tick, untick, help, cantdo, finish, done, note, or undo."""
     task = Task.objects.select_for_update().get(pk=task.pk)
     now = timezone.now()
     note = (note or "").strip()
@@ -727,9 +743,20 @@ def member_action(
     me = next((p for p in people if p.member_id == member.pk), None)
     if me is None:
         raise TaskRefused("You're not on this task.")
-    steps = list(task.steps.select_for_update().order_by("position", "id"))
-    result = _member_do(task, people, me, steps, member, action, note, step_id, step_done, now)
     member_email = member.email
+    if action == "undo":
+        undone = task_undo.undo(task, BY_MEMBER, member, undo_of, now)
+        transaction.on_commit(lambda: track("task.undone", {"by": "member", "action": undone.action},
+                                            actor_email=member_email, ref=task))
+        return task_for_device(device, task.pk)  # type: ignore[return-value]
+    steps = list(task.steps.select_for_update().order_by("position", "id"))
+    undoable = action in _MAY_FINISH
+    if undoable:
+        since_id = task_undo.last_activity_id(task)
+        before = task_undo.snapshot(task, people, steps)
+    result = _member_do(task, people, me, steps, member, action, note, step_id, step_done, now)
+    if undoable and result:
+        task_undo.mark_undoable(task, since_id, BY_MEMBER, member, before, now)
     if result:
         transaction.on_commit(lambda: track(f"task.{result}", {"by": "member"}, actor_email=member_email, ref=task))
     return task_for_device(device, task.pk)  # type: ignore[return-value]
@@ -774,6 +801,8 @@ def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list
             return ""
         if task.status == S.CANTDO and me.flag != "cantdo":
             raise TaskRefused("That can't be done to this task now.")
+        if task.status == S.REVIEW:  # pre-1.6 way back from review: only inside the 5-min undo window
+            _reopen_own_finish(task, member, now)
         people = _take(task, people, me, now)
         _touch(me, now)
         me.flag, me.flag_note = "", ""
@@ -801,6 +830,8 @@ def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list
         else:
             done = (not step.done) if step_done is None else bool(step_done)
         if step.done != done:
+            if not done and task.status == S.REVIEW:  # an untick takes it back from review: 5-min window only
+                _reopen_own_finish(task, member, now)
             _tick(task, people, me, steps, step, done, member, now)
         if action == "note" and note:
             _log(task, BY_MEMBER, "note", note, at=now, member=member)
@@ -870,6 +901,18 @@ def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list
         return "finished"
 
     raise TaskRefused("That isn't something you can do to a task.")
+
+
+def _reopen_own_finish(task: Task, member: Member, now: datetime) -> None:
+    """
+    A member's old way back from review (start / untick, Zinwe windows older than 1.6): allowed only while their own
+    done / finished on this task is still undoable; that activity is then marked undone (the owner feed drops it).
+    """
+    row = task_undo.open_finish(task, member, now)
+    if row is None:
+        raise TaskRefused(f"This task is locked. Ask {owner_first_name(task.owner)} to reopen it.")
+    row.undone_at = now
+    row.save(update_fields=["undone_at"])
 
 
 def _tick(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list[TaskStep], step: TaskStep, done: bool,

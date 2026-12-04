@@ -6,6 +6,8 @@ Views stay thin; the merge rule lives here. The Windows app queues each change a
 - Last write wins by `updated_at`, the member's own change time: anything not newer than the row is ignored.
 - A delete wins over an edit of the same age or older. An edit made after a delete brings the to-do back (Undo).
 - A PC whose clock runs far ahead can't win for ever: a time beyond FUTURE_SLACK counts as now.
+- v1.6 (TASK-03): done can be undone for 5 minutes. A write that turns a done to-do back to open later than that
+  (its `updated_at` more than UNDO_WINDOW after `done_at`) keeps it done; the write's other fields still apply.
 """
 from __future__ import annotations
 
@@ -26,6 +28,8 @@ MAX_STEPS = 50
 # The most one list holds: more than a member gets through in years, and a limit on what a PC is sent over the pipe.
 LIST_LIMIT = 500
 FUTURE_SLACK = timedelta(days=1)
+# Same window as a task's undo (task_undo.UNDO_WINDOW).
+UNDO_WINDOW = timedelta(minutes=5)
 
 
 def _when(at: datetime) -> datetime:
@@ -83,6 +87,8 @@ def save_todo(device: Device, client_id: str, data: dict[str, Any]) -> tuple[Mem
     todo, created = _locked(device, client_id, _content(data, at, None))
     if created or at <= todo.updated_at:
         return todo, created
+    if todo.status == S.DONE and data["status"] == S.OPEN and todo.done_at and at > todo.done_at + UNDO_WINDOW:
+        data = {**data, "status": S.DONE}  # locked: done stays done (and keeps its done_at)
     for name, value in _content(data, at, todo.done_at).items():
         setattr(todo, name, value)
     todo.save()
