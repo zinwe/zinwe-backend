@@ -551,3 +551,118 @@ class UndoPlanGateTests(PlanTestCase):
         self.assertEqual(self.client.post(action_url(self.task_id), {"action": "undo"}, format="json").status_code, 403)
         self.assertEqual(self.client.get(TASKS_URL).json(), [])
         self.assertEqual(Task.objects.get().status, "review")
+
+
+class SettledByTeammateTests(UndoCase):
+    """
+    DECISIONS L14: a 1.3-1.5 agent may still take a review task back (untick its own step, or start) inside 5 min
+    after a teammate's action settled it, as before 1.6. The member has no done / finished row of their own then
+    (their own step tick logs "step_done"), so before the fix this was refused as locked.
+    """
+
+    def settled_by_karan(self) -> tuple[dict[str, Any], int, TaskActivity]:
+        body = self.team(member_ids=[self.member.id, self.karan.id], in_order=False, steps=[
+            {"title": "Write the copy", "owner_id": self.member.id},
+            {"title": "Build the hero", "owner_id": self.karan.id},
+        ])
+        mine, karans = body["steps"][0]["id"], body["steps"][1]["id"]
+        self.assertEqual(self.device_act(self.token, body["id"], "tick", step_id=mine).json()["status"], "progress")
+        settled = self.device_act(self.karan_token, body["id"], "tick", step_id=karans).json()
+        self.assertEqual(settled["status"], "review")
+        return body, mine, self.row(settled)
+
+    def test_untick_own_step_inside_the_window_after_a_teammate_settled(self) -> None:
+        body, mine, settling = self.settled_by_karan()
+        self.assertEqual((settling.action, settling.member_id), ("done", self.karan.id))
+        with clock(settling.at + timedelta(minutes=4)):
+            r = self.device_act(self.token, body["id"], "untick", step_id=mine)
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.json()["status"], "progress")
+        self.assertFalse(TaskStep.objects.get(pk=mine).done)
+        settling.refresh_from_db()
+        self.assertIsNotNone(settling.undone_at)  # the owner feed drops the done that no longer stands
+        ids = [i["id"] for i in feed(self.owner, settling.at - timedelta(seconds=1))["items"]]
+        self.assertNotIn(f"task-{settling.pk}", ids)
+
+    def test_start_inside_the_window_after_a_teammate_settled(self) -> None:
+        body, _mine, settling = self.settled_by_karan()
+        with clock(settling.at + timedelta(minutes=2)):
+            r = self.device_act(self.token, body["id"], "start")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.json()["status"], "progress")
+
+    def test_after_the_window_it_is_locked(self) -> None:
+        body, mine, settling = self.settled_by_karan()
+        with clock(settling.at + timedelta(minutes=5, seconds=1)):
+            r = self.device_act(self.token, body["id"], "untick", step_id=mine)
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json(), {"action": ["This task is locked. Ask Neha to reopen it."]})
+        self.assertEqual(Task.objects.get(pk=body["id"]).status, "review")
+
+    def test_a_settle_the_teammate_already_undid_does_not_open_it(self) -> None:
+        body, mine, settling = self.settled_by_karan()
+        self.assertEqual(self.undo_member(body["id"], token=self.karan_token).status_code, 200)
+        # Karan's undo took it back to progress. A review that no live settle stands behind (forced here) stays locked.
+        Task.objects.filter(pk=body["id"]).update(status="review")
+        with clock(settling.at + timedelta(minutes=1)):
+            r = self.device_act(self.token, body["id"], "untick", step_id=mine)
+        self.assertEqual(r.status_code, 400)
+
+
+class AnyModeTakeUndoTests(UndoCase):
+    """DECISIONS L15: undo of an any-mode take restores Task.member, step owners and people positions."""
+
+    def test_undo_restores_member_step_owners_and_positions(self) -> None:
+        body = self.team(mode="any", in_order=False, steps=[
+            {"title": "Write the copy", "owner_id": self.member.id},
+            {"title": "Build the hero", "owner_id": self.karan.id},
+            {"title": "Check on phones", "owner_id": self.emily.id},
+        ])
+        tid = body["id"]
+        task0 = Task.objects.get(pk=tid)
+        self.assertEqual(task0.member_id, self.member.id)
+        message_member0 = Message.objects.get(pk=task0.message_id).member_id if task0.message_id else None
+        positions0 = dict(TaskPerson.objects.filter(task_id=tid).values_list("member_id", "position"))
+        owners0 = dict(TaskStep.objects.filter(task_id=tid).values_list("pk", "owner_id"))
+        # Emily's step is the only one with steps of hers; untie the others so her single tick settles the task.
+        TaskStep.objects.filter(task_id=tid).exclude(owner_id=self.emily.id).update(done=True, done_at=timezone.now())
+        ticked = self.device_act(self.emily_token, tid, "tick", step_id=body["steps"][2]["id"]).json()
+        self.assertEqual(ticked["status"], "review")
+        took = Task.objects.get(pk=tid)
+        self.assertEqual(took.member_id, self.emily.id)
+        self.assertEqual(set(TaskStep.objects.filter(task_id=tid).values_list("owner_id", flat=True)) - {None},
+                         {self.emily.id})
+        row = self.row(ticked)
+        self.assertEqual(row.before["task"]["member_id"], self.member.id)
+        self.assertIn("owner_id", next(iter(row.before["steps"].values())))
+
+        r = self.undo_member(tid, token=self.emily_token)
+        self.assertEqual(r.status_code, 200, r.content)
+        task = Task.objects.get(pk=tid)
+        self.assertEqual(task.status, "sent")
+        self.assertEqual(task.member_id, self.member.id)
+        self.assertEqual(dict(TaskPerson.objects.filter(task_id=tid).values_list("member_id", "position")), positions0)
+        self.assertEqual(dict(TaskStep.objects.filter(task_id=tid).values_list("pk", "owner_id")), owners0)
+        if message_member0 is not None:
+            self.assertEqual(Message.objects.get(pk=task.message_id).member_id, message_member0)
+        self.assertEqual([p["member_id"] for p in r.json()["people"]], [self.member.id, self.karan.id, self.emily.id])
+
+    def test_take_keys_only_when_take_ran(self) -> None:
+        # All-mode settle: no take, so no member_id / owner_id / position keys (the v1.6 snapshot stays as it was).
+        body = self.team(member_ids=[self.member.id], steps=[{"title": "one", "owner_id": None}], in_order=False)
+        row = self.row(self.device_act(self.token, body["id"], "tick", step_id=body["steps"][0]["id"]).json())
+        self.assertNotIn("member_id", row.before["task"])
+        self.assertTrue(all("owner_id" not in s for s in row.before["steps"].values()))
+        self.assertTrue(all("position" not in p for p in row.before["people"].values()))
+        # Any-mode task where the member had already taken it (start): the settling tick takes nothing.
+        body = self.team(mode="any", in_order=False, steps=[{"title": "x", "owner_id": None}])
+        self.device_act(self.karan_token, body["id"], "start")
+        row = self.row(self.device_act(self.karan_token, body["id"], "tick", step_id=body["steps"][0]["id"]).json())
+        self.assertNotIn("member_id", row.before["task"])
+        self.assertTrue(all("owner_id" not in s for s in row.before["steps"].values()))
+
+    def test_a_reassign_after_the_take_is_a_conflict(self) -> None:
+        body = self.team(mode="any", in_order=False, steps=[{"title": "x", "owner_id": None}])
+        self.device_act(self.emily_token, body["id"], "tick", step_id=body["steps"][0]["id"])
+        Task.objects.filter(pk=body["id"]).update(member=self.karan)  # someone moved the task on since
+        self.assert_refused(self.undo_member(body["id"], token=self.emily_token), "undo_conflict")

@@ -13,6 +13,21 @@ v1.6 TASK-03: server undo of a task's status move (contract _v2/contracts/tasks.
 Snapshot keys: task `status, status_changed_at, status_changed_by, help_note, cantdo_note, reopen_note`; each person
 (key = member id) `seen_at, started_at, done_at, flag, flag_note`; each step (key = step id) `done, done_by_id,
 done_at`; `repeat_copy_id`. Times are ISO strings (UTC).
+Any-mode take (DECISIONS L15): only when the action's `_take` ran (a "took" row logged by the same action), the
+snapshots also carry the task's `member_id`, each person's `position` and each step's `owner_id` (additive keys), so the
+undo puts the taken-off people back where they were, with their steps, and the task's first person (and its message
+card) as before.
+
+The old reopen paths (DECISIONS L14): a 1.3-1.5 agent's `start` / `untick` on a review task works inside the 5-min
+window of the member's own done / finished, or of the done that settled the task (a teammate's included), as it did
+before 1.6. Those rows are then marked undone.
+
+Known limits (DECISIONS L16, accepted):
+- An undo restores the task's status even when another person started working after the action (e.g. A's finish took
+  an accepted task to progress, B started, A undoes: status is accepted again). B's next action puts it right.
+- The to-do 5-min lock (member_todos.py) compares the PC's `updated_at` with `done_at`: the PC's clock, last write wins.
+- The old reopen path keeps its old rules inside the window (no `after` check: it reopens even if something changed
+  since). When it reopens on a teammate's settle, that teammate's own Undo then answers as a repeat (nothing changes).
 
 Kept out of work_tasks.py so that module's diff stays small; work_tasks imports this module, this one imports
 work_tasks lazily (inside the functions).
@@ -36,6 +51,10 @@ TASK_KEYS = ("status", "status_changed_at", "status_changed_by", "help_note", "c
 PERSON_KEYS = ("seen_at", "started_at", "done_at", "flag", "flag_note")
 STEP_KEYS = ("done", "done_by_id", "done_at")
 _TIME_KEYS = {"status_changed_at", "seen_at", "started_at", "done_at"}
+# L15: added only when the action's any-mode take ran.
+TAKE_TASK_KEYS = ("member_id",)
+TAKE_PERSON_KEYS = ("position",)
+TAKE_STEP_KEYS = ("owner_id",)
 
 
 class UndoRefused(Exception):
@@ -66,21 +85,37 @@ def _parse(key: str, value: Any) -> Any:
 
 
 def snapshot(task: Task, people: Iterable[TaskPerson], steps: Iterable[TaskStep],
-             repeat_copy_id: int | None = None) -> dict[str, Any]:
-    """The state an undoable action may change (JSON-safe)."""
+             repeat_copy_id: int | None = None, take: bool = False) -> dict[str, Any]:
+    """The state an undoable action may change (JSON-safe). `take`: + the any-mode take keys (L15)."""
+    task_keys = TASK_KEYS + TAKE_TASK_KEYS if take else TASK_KEYS
+    person_keys = PERSON_KEYS + TAKE_PERSON_KEYS if take else PERSON_KEYS
+    step_keys = STEP_KEYS + TAKE_STEP_KEYS if take else STEP_KEYS
     return {
-        "task": {k: _value(k, getattr(task, k)) for k in TASK_KEYS},
-        "people": {str(p.member_id): {k: _value(k, getattr(p, k)) for k in PERSON_KEYS} for p in people},
-        "steps": {str(s.pk): {k: _value(k, getattr(s, k)) for k in STEP_KEYS} for s in steps},
+        "task": {k: _value(k, getattr(task, k)) for k in task_keys},
+        "people": {str(p.member_id): {k: _value(k, getattr(p, k)) for k in person_keys} for p in people},
+        "steps": {str(s.pk): {k: _value(k, getattr(s, k)) for k in step_keys} for s in steps},
         "repeat_copy_id": repeat_copy_id,
     }
 
 
+def without_take(snap: dict[str, Any]) -> dict[str, Any]:
+    """The snapshot minus the any-mode take keys (the action took nothing: the v1.6 snapshot as it was)."""
+    return {
+        "task": {k: v for k, v in snap["task"].items() if k not in TAKE_TASK_KEYS},
+        "people": {key: {k: v for k, v in f.items() if k not in TAKE_PERSON_KEYS} for key, f in snap["people"].items()},
+        "steps": {key: {k: v for k, v in f.items() if k not in TAKE_STEP_KEYS} for key, f in snap["steps"].items()},
+        "repeat_copy_id": snap.get("repeat_copy_id"),
+    }
+
+
 def current(task_id: int, repeat_copy_id: int | None = None) -> dict[str, Any]:
-    """The snapshot of the task as the database has it now."""
+    """
+    The snapshot of the task as the database has it now, take keys included: `changed` keeps only the keys `before`
+    has, and `_matches` checks only the keys `after` has.
+    """
     task = Task.objects.get(pk=task_id)
     return snapshot(task, TaskPerson.objects.filter(task_id=task_id), TaskStep.objects.filter(task_id=task_id),
-                    repeat_copy_id)
+                    repeat_copy_id, take=True)
 
 
 def last_activity_id(task: Task) -> int:
@@ -93,12 +128,15 @@ def mark_undoable(task: Task, since_id: int, by: str, member: Member | None, bef
     """
     After an action: among the activity rows newer than `since_id` on this task by this actor, the newest one whose
     action is undoable gets `undo_until = at + 5 min`, `before` and `after`. One row only (None when there is none).
+    `before` may carry the any-mode take keys; they are kept only when this action's `_take` ran (L15).
     """
     rows = TaskActivity.objects.filter(task=task, pk__gt=since_id, by=by, action__in=UNDOABLE)
     rows = rows.filter(member=member) if member is not None else rows.filter(member__isnull=True)
     row = rows.order_by("-id").first()
     if row is None:
         return None
+    if not TaskActivity.objects.filter(task=task, pk__gt=since_id, action="took").exists():
+        before = without_take(before)
     row.undo_until = row.at + UNDO_WINDOW
     row.before, row.after = changed(before, current(task.pk, repeat_copy_id))
     row.save(update_fields=["undo_until", "before", "after"])
@@ -252,6 +290,10 @@ def _delete_repeat_copy(copy_id: int) -> None:
 def _restore(task: Task, before: dict[str, Any]) -> None:
     for k, v in (before.get("task") or {}).items():
         setattr(task, k, _parse(k, v))
+    if "member_id" in (before.get("task") or {}) and task.message_id:  # L15: the take moved the message card too
+        from .models import Message
+
+        Message.objects.filter(pk=task.message_id).update(member_id=task.member_id)
     people = {str(p.member_id): p for p in TaskPerson.objects.filter(task=task)}
     position = max((p.position for p in people.values()), default=-1)
     for key, fields in (before.get("people") or {}).items():
@@ -271,7 +313,7 @@ def _restore(task: Task, before: dict[str, Any]) -> None:
             continue
         for k, v in fields.items():
             setattr(step, k, _parse(k, v))
-        step.save(update_fields=list(STEP_KEYS))
+        step.save(update_fields=list(fields))  # STEP_KEYS, + owner_id after an any-mode take
 
 
 # --- The member's old reopen paths (start / untick on review) -----------------------------------
@@ -286,6 +328,27 @@ def open_finish(task: Task, member: Member, now: datetime | None = None) -> Task
             undo_until__gte=now, undone_at__isnull=True,
         ).order_by("-id").first()
     )
+
+
+def open_settle(task: Task, now: datetime | None = None) -> TaskActivity | None:
+    """
+    The done that settled this review task (the newest member done / finished on it, whoever logged it), when it is
+    still inside its window and not undone (else None). DECISIONS L14: a teammate's settle opens the old paths too.
+    """
+    now = now or timezone.now()
+    row = TaskActivity.objects.filter(task=task, by=Task.By.MEMBER, action__in=MEMBER_FINISH).order_by("-id").first()
+    if row is None or row.undone_at is not None or row.undo_until is None or row.undo_until < now:
+        return None
+    return row
+
+
+def reopen_rows(task: Task, member: Member, now: datetime | None = None) -> list[TaskActivity]:
+    """
+    What lets a member's old reopen path (start / untick on review) through: their own open done / finished and the
+    open settling done (one row when they are the same). Empty: locked.
+    """
+    rows = [r for r in (open_finish(task, member, now), open_settle(task, now)) if r is not None]
+    return rows[:1] if len(rows) == 2 and rows[0].pk == rows[1].pk else rows
 
 
 # --- my_undo (Task JSON) --------------------------------------------------------------------------

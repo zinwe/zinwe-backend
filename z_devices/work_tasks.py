@@ -753,7 +753,8 @@ def member_action(
     undoable = action in _MAY_FINISH
     if undoable:
         since_id = task_undo.last_activity_id(task)
-        before = task_undo.snapshot(task, people, steps)
+        # L15: an any-mode take may run inside the action; mark_undoable keeps the take keys only if it did.
+        before = task_undo.snapshot(task, people, steps, take=task.mode == Task.Mode.ANY and len(people) > 1)
     result = _member_do(task, people, me, steps, member, action, note, step_id, step_done, now)
     if undoable and result:
         task_undo.mark_undoable(task, since_id, BY_MEMBER, member, before, now)
@@ -911,13 +912,15 @@ def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list
 def _reopen_own_finish(task: Task, member: Member, now: datetime) -> None:
     """
     A member's old way back from review (start / untick, Zinwe windows older than 1.6): allowed only while their own
-    done / finished on this task is still undoable; that activity is then marked undone (the owner feed drops it).
+    done / finished on this task, or the done that settled it (a teammate's too, DECISIONS L14), is still undoable;
+    those activities are then marked undone (the owner feed drops them).
     """
-    row = task_undo.open_finish(task, member, now)
-    if row is None:
+    rows = task_undo.reopen_rows(task, member, now)
+    if not rows:
         raise TaskRefused(f"This task is locked. Ask {owner_first_name(task.owner)} to reopen it.")
-    row.undone_at = now
-    row.save(update_fields=["undone_at"])
+    for row in rows:
+        row.undone_at = now
+        row.save(update_fields=["undone_at"])
 
 
 def _tick(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list[TaskStep], step: TaskStep, done: bool,
