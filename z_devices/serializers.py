@@ -331,8 +331,11 @@ class MemberFeedbackSerializer(serializers.Serializer):
 class MemberIssueSerializer(serializers.Serializer):
     """
     POST /api/devices/issues/ (Device auth) -- Report an issue from the Zinwe window (F-13): {description, page?,
-    context?, screenshot_b64?}. The screenshot is a PNG or JPG, base64, up to 5 MB once decoded.
+    context?, screenshot_b64?, kind?}. The screenshot is a PNG or JPG, base64, up to 5 MB once decoded. v1.6
+    (HOME-01): kind = problem (default) | question | idea.
     """
+
+    kind = serializers.ChoiceField(choices=["problem", "question", "idea"], required=False, default="problem")
 
     description = serializers.CharField(
         max_length=2000, trim_whitespace=True,
@@ -350,6 +353,20 @@ class MemberIssueSerializer(serializers.Serializer):
         from z_auth.portal_serializers import clean_context
 
         return clean_context(value)
+
+    def to_internal_value(self, data: Any) -> Any:
+        try:
+            return super().to_internal_value(data)
+        except serializers.ValidationError as exc:
+            # A question or a feature request with no words: say what we need, not "what went wrong".
+            kind = data.get("kind") if hasattr(data, "get") else None
+            detail = exc.detail if isinstance(exc.detail, dict) else None
+            if kind in ("question", "idea") and detail and "description" in detail:
+                msgs = [str(m) for m in detail["description"]]
+                if "Tell us what went wrong." in msgs:
+                    detail["description"] = ["Tell us what you need."]
+                    raise serializers.ValidationError(detail) from exc
+            raise
 
     def validate_screenshot_b64(self, value: str | None) -> tuple[bytes, str] | None:
         """The decoded image and its extension, or None."""

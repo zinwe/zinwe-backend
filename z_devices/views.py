@@ -306,8 +306,9 @@ class DeviceFeedbackView(APIView):
 class DeviceIssueView(APIView):
     """
     POST /api/devices/issues/ (Device auth) -- Report an issue from the member's Zinwe window (F-13): {description,
-    page?, context?, screenshot_b64?} -> 201 {id}. It goes to the Zinwe team's Issues inbox, filed under the company
-    it came from; the owner doesn't see it, and nobody emails the member about it.
+    page?, context?, screenshot_b64?, kind?} -> 201 {id}. It goes to the Zinwe team's Issues inbox, filed under the
+    company it came from; the owner doesn't see it, and nobody emails the member about it. v1.6 (HOME-01): kind =
+    problem (default, older trays) | question ("Ask support") | idea ("Request a feature").
     """
 
     authentication_classes = [DeviceTokenAuthentication]
@@ -330,7 +331,7 @@ class DeviceIssueView(APIView):
             **v["context"], "app": "Zinwe window", "agent_version": device.agent_version, "platform": device.os_version,
         }
         issue = Issue(
-            owner=device.owner, source=Issue.Source.MEMBER, member=device.member, device=device,
+            owner=device.owner, source=Issue.Source.MEMBER, kind=v["kind"], member=device.member, device=device,
             description=v["description"], page=v["page"] or "Zinwe window", context=context, contact_ok=False,
         )
         if v.get("screenshot_b64"):
