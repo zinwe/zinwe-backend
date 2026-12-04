@@ -11,7 +11,7 @@ How a call is judged: the view's own authentication + permission step runs (`per
 which must be 401 or 403. Handlers never run for a caller the view refuses, so the sweep has no side effects.
 
 `ROUTE_KINDS` mirrors `member-api.md` §3: every route that takes a `Member` token, with its auth code (M, M0, T·D·M,
-T·M) and the public `Pub` routes under `/api/member/`. K1 opens no member route, so it is empty; each lane that opens
+T·M) and the public `Pub` routes under `/api/member/`. K1 opened no member route; each lane that opens
 one (K2 sign-in S1–S9, D3 `/api/tasks/` T1–T5, K3 live X3, K7 push X1–X2, K8 version X5, …) adds its rows here in the
 same PR. A view that takes `MemberTokenAuthentication` but is missing from `ROUTE_KINDS` fails the sweep (no silent
 openings).
@@ -54,12 +54,36 @@ from .models import MemberSession
 
 # member-api §3, route by route (path as Django prints the pattern) -> auth code (member-api §2.1).
 ROUTE_KINDS: dict[str, str] = {
-    # K1 opens no route. Rows land here with the lane that builds them, e.g.:
-    # "api/member/auth/code/": "Pub", "api/member/auth/logout/": "M0", "api/member/me/": "M",
-    # "api/tasks/": "T·D·M", "api/push/device/": "T·M", ...
+    # Rows land here with the lane that builds them, e.g. (K2) "api/member/auth/code/": "Pub",
+    # "api/member/auth/logout/": "M0", "api/member/me/": "M"; (K7) "api/push/device/": "T·M", ...
+    # be-tasks D3 (member-api T1, T2, T3 without place, T5): the one task API.
+    "api/tasks/": "T·D·M",
+    "api/tasks/<int:task_id>/": "T·D·M",
+    "api/tasks/<int:task_id>/action/": "T·D·M",
+    "api/tasks/<int:task_id>/chat/": "T·D·M",
+    "api/tasks/<int:task_id>/chat/read/": "T·D·M",
 }
+
+
+def _task_of(company: Company) -> dict[str, Any]:
+    """A task company A's owner gave company A's member (company B's member must get 404 on it, every method)."""
+    from z_devices.models import Task
+
+    task = Task.objects.filter(owner=company.owner, member=company.member, kind="assigned").first()
+    if task is None:
+        from z_devices.task_service import Actor, create
+
+        task, _ = create(Actor.for_owner(company.owner), title="Sweep task", who={"member_ids": [company.member.pk]})
+    return {"task_id": task.pk}
+
+
 # Path kwargs for a member route with ids: filled from company A, so company B's member must get 404 (T-AUTH).
-ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {}
+ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
+    "api/tasks/<int:task_id>/": _task_of,
+    "api/tasks/<int:task_id>/action/": _task_of,
+    "api/tasks/<int:task_id>/chat/": _task_of,
+    "api/tasks/<int:task_id>/chat/read/": _task_of,
+}
 
 MEMBER_KINDS = {"M", "M0", "T·D·M", "T·M"}
 MEMBER_ONLY_KINDS = {"M", "M0"}

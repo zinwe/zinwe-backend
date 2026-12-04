@@ -38,8 +38,8 @@ from django.utils import timezone
 from z_analytics.services import track
 from z_auth.models import User
 
-from . import task_due, task_undo, web_push
-from .models import Device, Member, Message, Task, TaskActivity, TaskChatRead, TaskPerson, TaskStep
+from . import task_due, task_gone, task_undo, web_push
+from .models import Device, Member, Message, Task, TaskActivity, TaskChatRead, TaskPerson, TaskRemoval, TaskStep
 from .owner_feed import TASK_ACTIONS
 
 S = Task.Status
@@ -704,6 +704,7 @@ def _reassign(owner: User, task: Task, people: list[TaskPerson], steps: list[Tas
     if old is None:
         raise TaskRefused("Say who to take it from.", field="from_member_id")
     old_member = old.member
+    task_gone.record(task, [old_member.pk], TaskRemoval.Reason.UNASSIGNED)  # L22 b: the old person's syncs drop it
     old.member = new
     old.seen_at = old.started_at = old.done_at = None
     old.flag, old.flag_note = "", ""
@@ -768,6 +769,7 @@ def _take(task: Task, people: list[TaskPerson], me: TaskPerson, now: datetime) -
     if task.mode != Task.Mode.ANY or len(people) <= 1:
         return people
     others = [p for p in people if p.pk != me.pk]
+    task_gone.record(task, [p.member_id for p in others], TaskRemoval.Reason.TAKEN)  # L22 b
     TaskPerson.objects.filter(pk__in=[p.pk for p in others]).delete()
     TaskStep.objects.filter(task=task, owner_id__in=[p.member_id for p in others]).update(owner=None)
     if task.member_id != me.member_id:

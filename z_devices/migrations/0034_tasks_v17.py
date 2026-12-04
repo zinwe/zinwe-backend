@@ -5,9 +5,12 @@ _member / _via, source, client_id, client_updated_at, due_date / due_time, delet
 done for personal tasks), TaskPlacement (day board), MemberTodo.moved_to, Message.edited_at (DECISIONS L10).
 Schema only: every new column is nullable or has a db_default, so the v1.6 release still inserts while a deploy rolls.
 The data step (to-dos -> personal tasks, due_date / due_time from due_at) is migration C, 0035.
+D3 amendment 2026-12-05 (before any flavour ran 0034; DECISIONS L19, L22 b): `created_via` gains member_app /
+member_web (choices only, no SQL), and TaskRemoval (removal tombstones for `changed_since` syncs), a new table.
 """
 
 import django.db.models.deletion
+import django.utils.timezone
 from django.conf import settings
 from django.db import migrations, models
 
@@ -63,7 +66,7 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='task',
             name='created_via',
-            field=models.CharField(choices=[('dashboard', 'Dashboard'), ('business', 'Business app'), ('windows', 'Windows app'), ('chat', 'Chat'), ('voice', 'Voice'), ('android', 'Android app'), ('extension', 'Browser extension'), ('whatsapp', 'WhatsApp'), ('repeat', 'Repeat copy'), ('legacy', 'Older path')], db_default='legacy', default='legacy', max_length=12),
+            field=models.CharField(choices=[('dashboard', 'Dashboard'), ('business', 'Business app'), ('windows', 'Windows app'), ('chat', 'Chat'), ('voice', 'Voice'), ('android', 'Android app'), ('extension', 'Browser extension'), ('whatsapp', 'WhatsApp'), ('member_app', 'Zinwe app'), ('member_web', 'Member web'), ('repeat', 'Repeat copy'), ('legacy', 'Older path')], db_default='legacy', default='legacy', max_length=12),
         ),
         migrations.AddField(
             model_name='task',
@@ -140,5 +143,21 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='taskplacement',
             constraint=models.UniqueConstraint(condition=models.Q(('viewer_member__isnull', True)), fields=('task',), name='uniq_task_placement_owner'),
+        ),
+        migrations.CreateModel(
+            name='TaskRemoval',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('task_id', models.BigIntegerField()),
+                ('kind', models.CharField(default='assigned', max_length=8)),
+                ('rev', models.PositiveIntegerField()),
+                ('reason', models.CharField(choices=[('deleted', 'Deleted'), ('unassigned', 'Taken off by the owner'), ('taken', 'Taken by someone else')], max_length=12)),
+                ('at', models.DateTimeField(default=django.utils.timezone.now)),
+                ('member', models.ForeignKey(blank=True, null=True, on_delete=django.db.models.deletion.CASCADE, related_name='+', to='z_devices.member')),
+                ('owner', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='+', to=settings.AUTH_USER_MODEL)),
+            ],
+            options={
+                'indexes': [models.Index(fields=['owner', 'member', 'at'], name='z_dev_taskremoval_seen')],
+            },
         ),
     ]

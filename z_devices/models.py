@@ -439,6 +439,9 @@ class Task(models.Model):
         ANDROID = "android", "Android app"
         EXTENSION = "extension", "Browser extension"
         WHATSAPP = "whatsapp", "WhatsApp"
+        # DECISIONS L19: a member session's default (phone app / member web) when the client sends none.
+        MEMBER_APP = "member_app", "Zinwe app"
+        MEMBER_WEB = "member_web", "Member web"
         REPEAT = "repeat", "Repeat copy"
         LEGACY = "legacy", "Older path"
 
@@ -612,6 +615,35 @@ class TaskPlacement(models.Model):
 
     def __str__(self) -> str:
         return f"Task {self.task_id} on {self.viewer_member_id or 'owner'}'s {self.lane} ({self.day})"
+
+
+class TaskRemoval(models.Model):
+    """
+    v1.7 (DECISIONS L22 b, contract tasks C31): a task left one viewer's set WITHOUT a delete: the hard-deleted repeat
+    copy of an undone approve, the people an any-mode take took off, the person a reassign moved it from.
+    `GET /api/tasks/?changed_since=` returns these as removal tombstones, so a syncing client drops the task.
+    `member` null = the owner. No FK to the task: a hard-deleted repeat copy has no row left. `rev` is above every rev
+    that viewer could have held (clients drop a tombstone whose rev is not newer, R2).
+    """
+
+    class Reason(models.TextChoices):
+        DELETED = "deleted", "Deleted"
+        UNASSIGNED = "unassigned", "Taken off by the owner"
+        TAKEN = "taken", "Taken by someone else"
+
+    task_id = models.BigIntegerField()
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
+    member = models.ForeignKey(Member, null=True, blank=True, on_delete=models.CASCADE, related_name="+")
+    kind = models.CharField(max_length=8, default="assigned")
+    rev = models.PositiveIntegerField()
+    reason = models.CharField(max_length=12, choices=Reason.choices)
+    at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        indexes = [models.Index(fields=["owner", "member", "at"], name="z_dev_taskremoval_seen")]
+
+    def __str__(self) -> str:
+        return f"Task {self.task_id} left {self.member_id or 'owner'} ({self.reason}, rev {self.rev})"
 
 
 class TaskPerson(models.Model):

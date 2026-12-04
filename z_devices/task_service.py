@@ -15,14 +15,16 @@ be-core K1). A member actor is never the owner.
   -> 403 assign_not_allowed, owner question Q2). Edits only their personal tasks.
 Legacy (contract 9.3): the old paths see assigned tasks only, never a personal one, never `todo` / `done` statuses.
 
-Not here yet: live events (D7, after be-core K3), attachments (D5), the day board (D6), the to-do move (D4).
+The v1.7 views are `views_tasks.py` (D3). Not here yet: live events (D7, after be-core K3), attachments (D5), the
+day board (D6), the to-do move (D4).
 """
 from __future__ import annotations
 
 import base64
+import json
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta, timezone as dt_timezone
 from typing import Any
 
 from django.db import IntegrityError, transaction
@@ -34,7 +36,7 @@ from z_analytics.services import track
 from z_auth.models import User
 
 from . import task_due, task_undo, work_tasks
-from .models import Device, Member, Message, Task, TaskPerson, TaskStep
+from .models import Device, Member, Message, Task, TaskPerson, TaskRemoval, TaskStep
 from .work_tasks import TaskRefused
 
 S = Task.Status
@@ -109,7 +111,7 @@ class Actor:
     def for_member(cls, member: Member, via: str | None = None) -> "Actor":
         """
         A member signed in on a phone or the member web (be-core K1 `MemberPrincipal` resolves to this). `via`: the
-        `created_via` a create without one records (the D3 view picks it from the session; open question to the lead).
+        `created_via` a create without one records; the D3 view takes it from the session's app (DECISIONS L19).
         """
         return cls("member", member.owner, member, via=via)
 
@@ -190,33 +192,90 @@ def _require(actor: Actor, task_id: int, legacy: bool) -> Task:
     return task
 
 
-def _encode_cursor(offset: int) -> str:
-    return base64.urlsafe_b64encode(f"o:{offset}".encode()).decode().rstrip("=")
+# --- Listing: order (6.1 + L17), keyset cursor and changed_since (L22) ------------------------------------------
+#
+# Every order keeps open before done for the viewer (DECISIONS L17), then:
+#   newest : open by created_at desc / done by the time it became done desc (TD8), then id desc
+#   due    : due_at asc, no due last, then created_at desc, then id desc
+#   updated: updated_at desc, then id desc
+# The cursor is a keyset (sort key values + id of the last row, L22 c): an insert or a move between two page loads
+# can't make a client skip or repeat rows, as an offset could. With `changed_since`, after the tasks come the removal
+# tombstones (task_gone, L22 b), in their own keyset phase ordered by (at, id).
+
+# (field, descending, nulls_last)
+_KEYS: dict[str, list[tuple[str, bool, bool]]] = {
+    "newest": [("_done", False, False), ("_sort", True, False)],
+    "due": [("_done", False, False), ("due_at", False, True), ("created_at", True, False)],
+    "updated": [("_done", False, False), ("updated_at", True, False)],
+}
+_DATETIME_KEYS = {"_sort", "due_at", "created_at", "updated_at"}
+# L22 a: `server_time` is the query time minus this overlap, so a write saved before the query but committed after it
+# is still inside the client's next `changed_since` window. Clients dedupe by `rev`.
+SYNC_OVERLAP = timedelta(seconds=10)
 
 
-def _decode_cursor(cursor: str | None) -> int:
+def _encode_cursor(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, separators=(",", ":"), default=str).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _bad_cursor() -> TaskRefused:
+    return TaskRefused("That cursor isn't valid.", field="cursor")
+
+
+def _decode_cursor(cursor: str | None, order: str) -> dict[str, Any] | None:
+    """None (first page), {"phase": "tasks", "values": [...], "id": n} or {"phase": "gone", "at": dt|None, "id": n}."""
     if not cursor:
-        return 0
+        return None
     try:
-        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
-        kind, value = raw.split(":", 1)
-        offset = int(value)
+        data = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode())
     except (ValueError, UnicodeDecodeError):
-        raise TaskRefused("That cursor isn't valid.", field="cursor") from None
-    if kind != "o" or offset < 0:
-        raise TaskRefused("That cursor isn't valid.", field="cursor")
-    return offset
+        raise _bad_cursor() from None
+    if not isinstance(data, dict) or data.get("o") != order:
+        raise _bad_cursor()  # a cursor only continues the order it was made for
+    last_id = data.get("i")
+    if last_id is not None and (not isinstance(last_id, int) or isinstance(last_id, bool)):
+        raise _bad_cursor()
+    if data.get("p") == "g":
+        at = _parse_key_time(data.get("a")) if data.get("a") is not None else None
+        return {"phase": "gone", "at": at, "id": last_id}
+    keys = _KEYS[order]
+    values = data.get("k")
+    if data.get("p") != "t" or not isinstance(values, list) or len(values) != len(keys) or last_id is None:
+        raise _bad_cursor()
+    out: list[Any] = []
+    for (name, _desc, nullable), value in zip(keys, values):
+        if value is None:
+            if not nullable:
+                raise _bad_cursor()
+            out.append(None)
+        elif name in _DATETIME_KEYS:
+            out.append(_parse_key_time(value))
+        elif isinstance(value, int) and not isinstance(value, bool):
+            out.append(value)
+        else:
+            raise _bad_cursor()
+    return {"phase": "tasks", "values": out, "id": last_id}
+
+
+def _parse_key_time(value: Any) -> datetime:
+    from django.utils.dateparse import parse_datetime
+
+    parsed = parse_datetime(value) if isinstance(value, str) else None
+    if parsed is None:
+        raise _bad_cursor()
+    return parsed if timezone.is_aware(parsed) else parsed.replace(tzinfo=dt_timezone.utc)
 
 
 def _ordered(actor: Actor, qs: QuerySet, status: str, order: str) -> QuerySet:
-    """Filter by open / done for the viewer and sort (contract 6.1). Annotations: `_done` 0/1, `_sort` time."""
+    """Filter by open / done for the viewer and sort (contract 6.1, L17). Annotations: `_done` 0/1, `_sort` time."""
     if actor.is_owner:
-        qs = qs.alias(_done=Case(When(status__in=OWNER_DONE, then=Value(1)), default=Value(0),
-                                 output_field=IntegerField()))
+        qs = qs.annotate(_done=Case(When(status__in=OWNER_DONE, then=Value(1)), default=Value(0),
+                                    output_field=IntegerField()))
         done_time: Any = F("status_changed_at")
     else:
         mine = TaskPerson.objects.filter(task=OuterRef("pk"), member_id=actor.member_id).values("done_at")[:1]
-        qs = qs.alias(_my_done=Subquery(mine, output_field=DateTimeField())).alias(
+        qs = qs.alias(_my_done=Subquery(mine, output_field=DateTimeField())).annotate(
             _done=Case(When(Q(status__in=MEMBER_DONE) | Q(_my_done__isnull=False), then=Value(1)), default=Value(0),
                        output_field=IntegerField())
         )
@@ -229,11 +288,47 @@ def _ordered(actor: Actor, qs: QuerySet, status: str, order: str) -> QuerySet:
     elif status == "done":
         qs = qs.filter(Q(_done=1) | gone)
     if order == "updated":
-        return qs.order_by("-updated_at", "-id")
+        return qs.order_by("_done", "-updated_at", "-id")
     if order == "due":
-        return qs.order_by(F("due_at").asc(nulls_last=True), "-created_at", "-id")
-    qs = qs.alias(_sort=Case(When(_done=1, then=done_time), default=F("created_at"), output_field=DateTimeField()))
+        return qs.order_by("_done", F("due_at").asc(nulls_last=True), "-created_at", "-id")
+    qs = qs.annotate(_sort=Case(When(_done=1, then=done_time), default=F("created_at"),
+                                output_field=DateTimeField()))
     return qs.order_by("_done", "-_sort", "-id")
+
+
+def _after(order: str, values: list[Any], last_id: int) -> Q:
+    """Rows strictly after the cursor row in `order` (the keyset condition)."""
+    keys = _KEYS[order]
+    condition = Q(pk__in=[])
+    equal = Q()
+    for (name, desc, nullable), value in zip(keys, values):
+        if value is None:  # only a nulls-last key: nothing sorts after a null inside this key
+            beyond, same = Q(pk__in=[]), Q(**{f"{name}__isnull": True})
+        else:
+            beyond = Q(**{f"{name}__lt" if desc else f"{name}__gt": value})
+            if nullable:
+                beyond |= Q(**{f"{name}__isnull": True})
+            same = Q(**{name: value})
+        condition |= equal & beyond
+        equal &= same
+    return condition | (equal & Q(pk__lt=last_id))
+
+
+def _key_values(order: str, row: dict[str, Any]) -> list[Any]:
+    out = []
+    for name, _desc, _nullable in _KEYS[order]:
+        value = row[name]
+        out.append(value.isoformat() if isinstance(value, datetime) else value)
+    return out
+
+
+def _removal_qs(actor: Actor, since: datetime, scope: str) -> QuerySet:
+    """This caller's removal tombstones (L22 b) since `since`: the owner's rows have no member."""
+    if not actor.is_owner and actor.member is None:
+        return TaskRemoval.objects.none()
+    qs = TaskRemoval.objects.filter(owner=actor.owner, at__gte=since)
+    qs = qs.filter(member__isnull=True) if actor.is_owner else qs.filter(member=actor.member)
+    return qs.filter(kind=scope) if scope != "all" else qs
 
 
 def list_tasks(
@@ -251,10 +346,12 @@ def list_tasks(
 ) -> dict[str, Any]:
     """
     GET tasks. Legacy: the v1.6 lists as they were (owner `status` + `member`, newest activity first, max 300; device:
-    open + approved 7 days) -> {"results": [Task]}. v1.7: {"results", "next_cursor", "server_time"} (contract 7):
-    `scope` all / assigned / personal, `status` open / done / all for the viewer, `order` newest / due / updated,
-    `changed_since` (updated at or after it; adds tombstones: deleted personal tasks), `cursor`, `limit` <= 300.
-    `server_time` is read before the query: the value a client sends back as its next `changed_since`.
+    open + approved 7 days) -> {"results": [Task]}. v1.7: {"results", "removed", "next_cursor", "server_time"}
+    (contract 7, C31): `scope` all / assigned / personal, `status` open / done / all for the viewer, `order` newest /
+    due / updated (done always after open, L17), `changed_since` (updated at or after it; adds tombstones: deleted
+    personal tasks in `results`, removal tombstones in `removed`, L22 b), keyset `cursor`, `limit` <= 300 (tasks and
+    removal tombstones together). `server_time` = the query time minus SYNC_OVERLAP (L22 a): the value a client sends
+    back as its next `changed_since`.
     """
     if legacy:
         if actor.is_owner:
@@ -269,27 +366,61 @@ def list_tasks(
     if order not in ORDERS:
         raise TaskRefused("Pick newest, due or updated.", field="order")
     limit = max(1, min(int(limit or LIST_LIMIT_DEFAULT), LIST_LIMIT_MAX))
-    offset = _decode_cursor(cursor)
-    server_time = timezone.now()
+    position = _decode_cursor(cursor, order)
+    server_time = timezone.now() - SYNC_OVERLAP
 
-    qs = visible(actor, tombstones=changed_since is not None)
-    if scope != "all":
-        qs = qs.filter(kind=scope)
-    if member_id is not None:
-        qs = qs.filter(work_tasks._for_member(member_id))
-    if group_id is not None:
-        qs = qs.filter(group_id=group_id)
+    tasks: list[Task] = []
+    next_cursor: str | None = None
+    if position is None or position["phase"] == "tasks":
+        qs = visible(actor, tombstones=changed_since is not None)
+        if scope != "all":
+            qs = qs.filter(kind=scope)
+        if member_id is not None:
+            qs = qs.filter(work_tasks._for_member(member_id))
+        if group_id is not None:
+            qs = qs.filter(group_id=group_id)
+        if changed_since is not None:
+            qs = qs.filter(updated_at__gte=changed_since)
+        qs = _ordered(actor, qs, status, order)
+        if position is not None:
+            qs = qs.filter(_after(order, position["values"], position["id"]))
+        names = [name for name, _d, _n in _KEYS[order]]
+        rows = list(qs.values("pk", *names)[:limit + 1])
+        if len(rows) > limit:
+            rows = rows[:limit]
+            last = rows[-1]
+            next_cursor = _encode_cursor({"o": order, "p": "t", "k": _key_values(order, last), "i": last["pk"]})
+        found = {t.pk: t for t in work_tasks.with_details(Task.objects.filter(pk__in=[r["pk"] for r in rows]))}
+        tasks = [found[r["pk"]] for r in rows if r["pk"] in found]
+        if next_cursor is not None or changed_since is None:
+            return {"results": tasks, "removed": [], "next_cursor": next_cursor, "server_time": server_time}
+        position = {"phase": "gone", "at": None, "id": None}
+        room = limit - len(rows)
+    else:
+        if changed_since is None:
+            raise _bad_cursor()
+        room = limit
+
+    gone: list[TaskRemoval] = []
     if changed_since is not None:
-        qs = qs.filter(updated_at__gte=changed_since)
-    ids = list(_ordered(actor, qs, status, order).values_list("pk", flat=True)[offset:offset + limit + 1])
-    more = len(ids) > limit
-    ids = ids[:limit]
-    found = {t.pk: t for t in work_tasks.with_details(Task.objects.filter(pk__in=ids))}
-    return {
-        "results": [found[i] for i in ids if i in found],
-        "next_cursor": _encode_cursor(offset + limit) if more else None,
-        "server_time": server_time,
-    }
+        if room <= 0:  # the tasks filled this page exactly: the tombstones start on the next one
+            if _removal_qs(actor, changed_since, scope).exists():
+                next_cursor = _encode_cursor({"o": order, "p": "g", "a": None, "i": None})
+        else:
+            # One row more than fits tells whether another page follows. A row left out because its task is visible
+            # again (an undone take) still moves the keyset on, so paging never stalls on it.
+            qs = _removal_qs(actor, changed_since, scope)
+            if position.get("at") is not None:
+                qs = qs.filter(Q(at__gt=position["at"]) | Q(at=position["at"], pk__gt=position["id"]))
+            raw = list(qs.order_by("at", "id")[:room + 1])
+            more = len(raw) > room
+            raw = raw[:room]
+            back = set(visible(actor).filter(pk__in={r.task_id for r in raw}).values_list("pk", flat=True))
+            gone = [r for r in raw if r.task_id not in back]
+            if more:
+                last_row = raw[-1]
+                next_cursor = _encode_cursor({"o": order, "p": "g", "a": last_row.at.isoformat(), "i": last_row.pk})
+    return {"results": tasks, "removed": gone, "next_cursor": next_cursor, "server_time": server_time}
 
 
 # --- Creating ---------------------------------------------------------------------------------------------------
@@ -867,3 +998,11 @@ def source_json(task: Task) -> dict[str, Any] | None:
         return None
     return {"kind": task.source_kind, "id": task.source_id, "url": task.source_url}
 
+
+
+def due_at_for(owner: User, due: Any) -> datetime | None:
+    """`due` ({date, time} | None, as the v1.7 serializers parse it) -> the `due_at` an owner `move_due` writes."""
+    day, at = _clean_due(due)
+    probe = Task(owner=owner)
+    task_due.set_pair(probe, day, at)
+    return probe.due_at

@@ -1,0 +1,493 @@
+"""
+BE-02 / TASK-04, be-tasks D3: the `/api/tasks/` views (contract tasks 2, 5, 6.4, 6.5, 7; C31 = DECISIONS L17-L22).
+
+Who may call is also walked route by route by the auth sweep (`z_apps/test_auth_sweep.py`, rows T1-T3, T5). These
+tests cover each kind of caller end to end (owner Token, a PC's Device token, a member session), the Task JSON v2,
+the error shapes, and the C31 amendments: L17 order, L18 group 403, L19 created_via from the session, L20 retry after
+delete, L22 changed_since (10 s overlap, removal tombstones, keyset cursor).
+"""
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+from rest_framework import status
+
+from z_apps._testing import make_company, make_session
+
+from . import task_service
+from .models import Task, TaskPerson, TaskRemoval
+from .task_service import SYNC_OVERLAP
+from .test_task_service import ServiceCase
+from .test_plan_limits import PlanTestCase
+from .tests import MEMBERS_URL
+
+API = "/api/tasks/"
+
+
+def url(task_id: int, tail: str = "") -> str:
+    return f"{API}{task_id}/{tail}"
+
+
+class ApiCase(ServiceCase):
+    """Owner, Asha (PC self.token + a phone session), Karan and Emily (PCs)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.phone_session, self.phone = make_session(self.member)
+        _, self.karan_phone = make_session(self.karan)
+
+    def as_member(self, token: str | None = None) -> None:
+        self.client.credentials(HTTP_AUTHORIZATION=f"Member {token or self.phone}")
+
+    def call(self, method: str, path: str, body: Any = None, **query: Any):  # type: ignore[no-untyped-def]
+        with self.captureOnCommitCallbacks(execute=True):
+            if method == "get":
+                return self.client.get(path, query)
+            return getattr(self.client, method)(path, body if body is not None else {}, format="json")
+
+    def ok(self, response: Any, code: int = 200) -> Any:
+        self.assertEqual(response.status_code, code, response.content)
+        return response.json() if response.content else None
+
+    def listed(self, **query: Any) -> list[int]:
+        return [t["id"] for t in self.ok(self.call("get", API, **query))["results"]]
+
+
+# --- Each kind of caller ----------------------------------------------------------------------------------------
+
+
+class OwnerApiTests(ApiCase):
+    def test_create_answers_the_v2_task_json(self) -> None:
+        self.as_owner()
+        body = self.ok(self.call("post", API, {
+            "title": "Send the GST invoice", "who": {"member_ids": [self.member.pk, self.karan.pk]},
+            "due": {"date": "2026-12-12", "time": "16:00"}, "priority": "high",
+            "checklist": [{"title": "Draft", "owner_id": self.karan.pk}, "Send"], "client_id": "web-0001-abcd",
+        }), 201)
+        for key in ("id", "rev", "kind", "visibility", "title", "note", "due", "due_at", "priority", "status", "people",
+                    "steps", "created_by", "created_by_member_id", "created_via", "source", "my_undo", "client_id",
+                    "deleted", "created_at", "updated_at", "message_id", "chat", "activity"):
+            self.assertIn(key, body)
+        self.assertEqual((body["kind"], body["visibility"], body["created_by"], body["created_via"]),
+                         ("assigned", "team", "owner", "dashboard"))
+        self.assertEqual(body["due"], {"date": "2026-12-12", "time": "16:00"})
+        self.assertEqual((body["client_id"], body["deleted"], body["source"]), ("web-0001-abcd", False, None))
+        self.assertNotIn("me", body)  # the owner has no `me`
+        self.assertEqual([p["member_id"] for p in body["people"]], [self.member.pk, self.karan.pk])
+        # The same client_id again: 200 with that task, nothing new.
+        again = self.ok(self.call("post", API, {"title": "Other", "who": {"member_ids": [self.member.pk]},
+                                                "client_id": "web-0001-abcd"}))
+        self.assertEqual(again["id"], body["id"])
+        self.assertEqual(Task.objects.count(), 1)
+
+    def test_list_envelope_detail_and_filters(self) -> None:
+        a = self.assigned(title="A")
+        b = self.assigned(title="B", who={"member_ids": [self.karan.pk]})
+        self.as_owner()
+        page = self.ok(self.call("get", API))
+        self.assertEqual(set(page), {"results", "next_cursor", "server_time"})
+        self.assertEqual([t["id"] for t in page["results"]], [b.pk, a.pk])
+        self.assertIsNone(page["next_cursor"])
+        self.assertEqual(self.listed(member=self.karan.pk), [b.pk])
+        self.assertEqual(self.ok(self.call("get", url(a.pk)))["title"], "A")
+        self.assertEqual(self.call("get", url(999999)).status_code, 404)
+        self.assertEqual(self.ok(self.call("get", API, view="day"), 400), {"view": ["The day board isn't ready yet."]})
+        self.assertIn("order", self.ok(self.call("get", API, order="priority"), 400))
+
+    def test_patch_applies_mode_and_if_rev_conflicts(self) -> None:
+        task = self.assigned(who={"member_ids": [self.member.pk, self.karan.pk]})
+        self.as_owner()
+        body = self.ok(self.call("patch", url(task.pk), {"mode": "any", "due": {"date": "2026-12-20"}}))
+        self.assertEqual(body["mode"], "any")  # P2
+        self.assertEqual(body["due"], {"date": "2026-12-20", "time": None})
+        stale = self.ok(self.call("patch", url(task.pk), {"title": "New", "if_rev": body["rev"] - 1}), 409)
+        self.assertEqual((stale["code"], stale["task"]["id"], stale["task"]["title"]),
+                         ("conflict", task.pk, "Send the GST invoice"))
+        self.assertEqual(self.ok(self.call("patch", url(task.pk), {"title": "New", "if_rev": body["rev"]}))["title"],
+                         "New")
+        self.assertEqual(self.ok(self.call("patch", url(task.pk), {"title": " "}), 400), {"title": ["Give the task a title."]})
+
+    def test_owner_actions_undo_and_move_due(self) -> None:
+        task = self.assigned()
+        self.as_owner()
+        moved = self.ok(self.call("post", url(task.pk, "action/"), {"action": "move_due",
+                                                                       "due": {"date": "2026-12-24", "time": "10:30"}}))
+        self.assertEqual(moved["due"], {"date": "2026-12-24", "time": "10:30"})
+        approved = self.ok(self.call("post", url(task.pk, "action/"), {"action": "approve"}))
+        self.assertEqual(approved["my_undo"]["action"], "approved")
+        undone = self.ok(self.call("post", url(task.pk, "action/"), {"action": "undo"}))
+        self.assertIsNone(undone["my_undo"])
+        self.ok(self.call("post", url(task.pk, "action/"), {"action": "undo"}))  # a repeat undo: unchanged, 200
+        # The owner approves after the member's done: the member's undo is refused with the task as it is now.
+        self.as_member()
+        self.ok(self.call("post", url(task.pk, "action/"), {"action": "done"}))
+        self.as_owner()
+        self.ok(self.call("post", url(task.pk, "action/"), {"action": "approve"}))
+        self.as_member()
+        again = self.ok(self.call("post", url(task.pk, "action/"), {"action": "undo"}), 409)
+        self.assertEqual((again["code"], again["task"]["id"], again["task"]["status"]),
+                         ("undo_conflict", task.pk, "approved"))
+        self.assertIn("me", again["task"])
+        self.as_owner()
+        self.assertEqual(self.ok(self.call("post", url(task.pk, "action/"), {"action": "start"}), 400),
+                         {"action": ["That isn't something you can do to a task."]})
+
+    def test_owner_cannot_delete_or_reach_a_private_personal_task(self) -> None:
+        task = self.assigned()
+        own = self.personal()
+        self.as_owner()
+        self.assertEqual(self.ok(self.call("delete", url(task.pk)), 403), {"detail": "Cancel it instead."})
+        self.assertNotIn(own.pk, self.listed(scope="all", status="all"))
+        for method, tail, body in (("get", "", None), ("patch", "", {"title": "x"}), ("delete", "", None),
+                                   ("post", "action/", {"action": "approve"}), ("get", "chat/", None),
+                                   ("post", "chat/", {"body": "hi"}), ("post", "chat/read/", None)):
+            self.assertEqual(self.call(method, url(own.pk, tail), body).status_code, 404, (method, tail))
+
+    def test_owner_reads_but_never_edits_an_owner_can_read_personal_task(self) -> None:
+        own = self.personal()
+        Task.objects.filter(pk=own.pk).update(visibility=Task.Visibility.OWNER_CAN_READ)
+        self.as_owner()
+        self.assertEqual(self.ok(self.call("get", url(own.pk)))["visibility"], "owner_can_read")
+        self.assertEqual(self.call("patch", url(own.pk), {"title": "x"}).status_code, 403)
+        self.assertEqual(self.call("post", url(own.pk, "action/"), {"action": "approve"}).status_code, 403)
+        line = self.ok(self.call("post", url(own.pk, "chat/"), {"body": "How is it going?"}), 201)
+        self.assertEqual(line["by"]["kind"], "owner")
+
+    def test_attachment_ids_wait_for_d5(self) -> None:
+        self.as_owner()
+        refused = self.ok(self.call("post", API, {"title": "x", "who": {"member_ids": [self.member.pk]},
+                                                   "attachment_ids": ["7f0c"]}), 400)
+        self.assertIn("attachment_ids", refused)
+        self.assertEqual(Task.objects.count(), 0)
+
+
+class MemberSessionApiTests(ApiCase):
+    def test_personal_create_records_the_session_app_l19(self) -> None:
+        self.as_member()
+        body = self.ok(self.call("post", API, {"title": "Call the bank", "who": {"me": True},
+                                                "due": {"date": "2026-12-12"}}), 201)
+        self.assertEqual((body["kind"], body["visibility"], body["created_by"], body["created_by_member_id"]),
+                         ("personal", "private", "member", self.member.pk))
+        self.assertEqual(body["created_via"], "member_app")
+        self.assertEqual(body["status"], "todo")
+        self.assertIn("me", body)
+        _, web = make_session(self.member, platform="web", device_name="Chrome")
+        self.as_member(web)
+        self.assertEqual(self.ok(self.call("post", API, {"title": "Web", "who": {"me": True}}), 201)["created_via"],
+                         "member_web")
+        _, ext = make_session(self.member, app="extension", platform="chrome")
+        self.as_member(ext)
+        self.assertEqual(self.ok(self.call("post", API, {"title": "Ext", "who": {"me": True}}), 201)["created_via"],
+                         "extension")
+        self.as_member()  # a client that names its app keeps it
+        self.assertEqual(self.ok(self.call("post", API, {"title": "Voice", "who": {"me": True},
+                                                          "created_via": "android"}), 201)["created_via"], "android")
+
+    def test_a_member_creates_for_themselves_only_l18(self) -> None:
+        from z_chat import services as chat
+
+        group = chat.create_group(self.owner, "Launch", member_ids=[self.member.pk, self.karan.pk])
+        self.as_member()
+        for who in ({"group_id": group.pk}, {"me": True, "group_id": group.pk}, {"member_ids": [self.karan.pk]}):
+            body = self.ok(self.call("post", API, {"title": "x", "who": who}), 403)
+            self.assertEqual(body["code"], "assign_not_allowed", who)
+        self.assertEqual(Task.objects.count(), 0)
+        self.assertEqual(self.ok(self.call("post", API, {"title": "x", "who": {}}), 400), {"who": ["Say who the task is for."]})
+
+    def test_files_need_a_pc(self) -> None:
+        self.as_member()
+        body = self.ok(self.call("post", API, {"title": "x", "who": {"me": True}, "attachment_ids": ["7f0c"]}), 403)
+        self.assertEqual(body["code"], "files_need_pc")
+        self.assertEqual(Task.objects.count(), 0)
+
+    def test_retry_after_delete_answers_the_tombstone_l20(self) -> None:
+        self.as_member()
+        made = self.ok(self.call("post", API, {"title": "Call the bank", "who": {"me": True},
+                                                "client_id": "todo-0009-zzzz"}), 201)
+        self.assertEqual(self.call("delete", url(made["id"])).status_code, 204)
+        again = self.call("post", API, {"title": "Call the bank", "who": {"me": True}, "client_id": "todo-0009-zzzz"})
+        body = self.ok(again, 200)
+        self.assertEqual((body["id"], body["deleted"]), (made["id"], True))
+        self.assertIsNotNone(body["deleted_at"])
+        self.assertEqual(Task.objects.count(), 1)
+        self.assertEqual(self.call("get", url(made["id"])).status_code, 404)  # gone from a plain read
+
+    def test_one_list_with_scope_and_the_me_block(self) -> None:
+        assigned = self.assigned()
+        own = self.personal()
+        theirs = self.assigned(who={"member_ids": [self.karan.pk]})
+        self.as_member()
+        self.assertEqual(self.listed(), [own.pk, assigned.pk])
+        self.assertEqual(self.listed(scope="personal"), [own.pk])
+        self.assertEqual(self.listed(scope="assigned"), [assigned.pk])
+        self.assertNotIn(theirs.pk, self.listed(status="all"))
+        self.assertEqual(self.call("get", url(theirs.pk)).status_code, 404)
+        detail = self.ok(self.call("get", url(assigned.pk)))
+        self.assertEqual(detail["me"]["state"], "sent")
+
+    def test_member_actions_edits_and_undo(self) -> None:
+        task = self.assigned()
+        own = self.personal(checklist=["One", "Two"])
+        self.as_member()
+        self.assertEqual(self.call("patch", url(task.pk), {"title": "x"}).status_code, 403)
+        self.assertEqual(self.call("delete", url(task.pk)).status_code, 403)
+        self.assertEqual(self.ok(self.call("post", url(task.pk, "action/"), {"action": "approve"}), 400),
+                         {"action": ["That isn't something you can do to a task."]})
+        done = self.ok(self.call("post", url(task.pk, "action/"), {"action": "done"}))
+        self.assertEqual((done["status"], done["my_undo"]["action"]), ("review", "done"))
+        self.assertEqual(self.ok(self.call("post", url(task.pk, "action/"), {"action": "undo",
+                                                                              "undo_of": done["my_undo"]["activity_id"]}))
+                         ["my_undo"], None)
+        edited = self.ok(self.call("patch", url(own.pk), {"title": "Call the bank today", "priority": "high"}))
+        self.assertEqual((edited["title"], edited["priority"]), ("Call the bank today", "high"))
+        self.assertEqual(self.ok(self.call("patch", url(own.pk), {"mode": "any"}), 400),
+                         {"mode": ["Your own task has no team mode."]})
+        step = edited["steps"][0]["id"]
+        self.assertEqual(self.ok(self.call("post", url(own.pk, "action/"), {"action": "tick", "step_id": step}))
+                         ["status"], "progress")
+
+    def test_task_chat_and_private_tasks_have_none(self) -> None:
+        task = self.assigned()
+        own = self.personal()
+        self.as_member()
+        line = self.ok(self.call("post", url(task.pk, "chat/"), {"body": "On it."}), 201)
+        self.assertEqual(set(line), {"id", "by", "body", "at"})
+        self.assertEqual((line["by"]["kind"], line["by"]["member_id"]), ("member", self.member.pk))
+        self.assertEqual([x["id"] for x in self.ok(self.call("get", url(task.pk, "chat/")))], [line["id"]])
+        self.assertEqual(self.ok(self.call("post", url(task.pk, "chat/read/"))), {"ok": True})
+        self.assertEqual(self.ok(self.call("post", url(own.pk, "chat/"), {"body": "x"}), 403),
+                         {"detail": "Private tasks have no chat."})
+        self.assertEqual(self.ok(self.call("get", url(own.pk, "chat/"))), [])
+        self.as_owner()
+        self.assertEqual([x["body"] for x in self.ok(self.call("get", url(task.pk, "chat/")))], ["On it."])
+
+    def test_another_companys_member_gets_404(self) -> None:
+        task = self.assigned()
+        other = make_company("other")
+        self.as_member(other.member_token)
+        for method, tail, body in (("get", "", None), ("patch", "", {"title": "x"}), ("delete", "", None),
+                                   ("post", "action/", {"action": "done"}), ("get", "chat/", None),
+                                   ("post", "chat/", {"body": "x"}), ("post", "chat/read/", None)):
+            self.assertEqual(self.call(method, url(task.pk, tail), body).status_code, 404, (method, tail))
+        self.assertEqual(self.listed(status="all"), [])
+
+    def test_a_signed_out_session_gets_401_with_its_code(self) -> None:
+        self.phone_session.revoked_at = timezone.now()
+        self.phone_session.save(update_fields=["revoked_at"])
+        self.as_member()
+        response = self.call("get", API)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["code"], "session_revoked")
+
+
+class DeviceApiTests(ApiCase):
+    def test_a_pc_with_a_member_uses_the_same_api(self) -> None:
+        task = self.assigned()
+        self.as_device(self.token)
+        page = self.ok(self.call("get", API))
+        self.assertEqual([t["id"] for t in page["results"]], [task.pk])
+        self.assertIn("me", page["results"][0])
+        made = self.ok(self.call("post", API, {"title": "From the tray", "who": {"me": True}}), 201)
+        self.assertEqual((made["kind"], made["created_via"]), ("personal", "windows"))
+        self.assertEqual(self.ok(self.call("post", url(task.pk, "action/"), {"action": "start"}))["status"], "progress")
+
+    def test_a_pc_without_a_member_is_refused(self) -> None:
+        from z_apps._testing import make_device
+
+        _, bare = make_device(self.owner, None, "SPARE-PC")
+        self.as_device(bare)
+        self.assertEqual(self.call("get", API).status_code, 403)
+        self.assertEqual(self.call("post", API, {"title": "x", "who": {"me": True}}).status_code, 403)
+
+
+class PlanGateApiTests(PlanTestCase):
+    """Tasks ride on team_chat: the owner gets 403 (module named), a PC or phone an empty list and 403 elsewhere."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.token = self.enroll().json()["device_token"]
+        self.as_owner()
+        self.task_id = self.client.post(f"{MEMBERS_URL}{self.member.id}/tasks/", {"title": "x"}, format="json").json()["id"]
+        self.use_plan("startups")  # no team_chat in the split
+
+    def test_v17_api_is_gated_too(self) -> None:
+        self.as_owner()
+        for response in (self.client.get(API), self.client.get(url(self.task_id)),
+                         self.client.post(API, {"title": "x", "who": {"member_ids": [self.member.pk]}}, format="json")):
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.json()["module"], "team_chat")
+        _, phone = make_session(self.member)
+        for header in (f"Device {self.token}", f"Member {phone}"):
+            self.client.credentials(HTTP_AUTHORIZATION=header)
+            page = self.client.get(API).json()
+            self.assertEqual((page["results"], page["next_cursor"]), ([], None))
+            self.assertEqual(self.client.get(url(self.task_id)).status_code, 403)
+            self.assertEqual(self.client.post(API, {"title": "x", "who": {"me": True}}, format="json").status_code, 403)
+        self.assertEqual(Task.objects.count(), 1)
+
+
+# --- C31: order (L17) and changed_since (L22) --------------------------------------------------------------------
+
+
+class OrderL17Tests(ApiCase):
+    def make_at(self, title: str, minutes_ago: int, **kw: Any) -> Task:
+        task = self.assigned(title=title, **kw)
+        at = timezone.now() - timedelta(minutes=minutes_ago)
+        Task.objects.filter(pk=task.pk).update(created_at=at, updated_at=at, status_changed_at=at)
+        return task
+
+    def test_every_order_keeps_open_before_done(self) -> None:
+        done_soon = self.make_at("done, due soon", 5, due={"date": date(2026, 12, 1), "time": None})
+        open_late = self.make_at("open, due late", 30, due={"date": date(2027, 3, 1), "time": None})
+        open_none = self.make_at("open, no due", 40)
+        Task.objects.filter(pk=done_soon.pk).update(status="approved", updated_at=timezone.now())
+        self.assertEqual(self.ids(self.boss, status="all", order="due"), [open_late.pk, open_none.pk, done_soon.pk])
+        self.assertEqual(self.ids(self.boss, status="all", order="updated"), [open_late.pk, open_none.pk, done_soon.pk])
+        self.assertEqual(self.ids(self.boss, status="all"), [open_late.pk, open_none.pk, done_soon.pk])
+        self.as_owner()
+        self.assertEqual(self.listed(status="all", order="due"), [open_late.pk, open_none.pk, done_soon.pk])
+
+    def test_due_ties_go_newest_first(self) -> None:
+        older = self.make_at("older", 20, due={"date": date(2027, 1, 2), "time": None})
+        newer = self.make_at("newer", 10, due={"date": date(2027, 1, 2), "time": None})
+        self.assertEqual(self.ids(self.boss, order="due"), [newer.pk, older.pk])
+
+
+class SyncL22Tests(ApiCase):
+    def make_at(self, title: str, minutes_ago: int, **kw: Any) -> Task:
+        task = self.assigned(title=title, **kw)
+        at = timezone.now() - timedelta(minutes=minutes_ago)
+        Task.objects.filter(pk=task.pk).update(created_at=at, updated_at=at, status_changed_at=at)
+        return task
+
+    def test_server_time_overlaps_by_ten_seconds(self) -> None:
+        self.as_owner()
+        before = timezone.now()
+        server_time = parse_datetime(self.ok(self.call("get", API))["server_time"])
+        after = timezone.now()
+        self.assertEqual(SYNC_OVERLAP, timedelta(seconds=10))
+        self.assertTrue(before - SYNC_OVERLAP <= server_time <= after - SYNC_OVERLAP)
+        # A write saved 5 s before the query (committed after it) is inside the next window.
+        late = self.assigned(title="late commit")
+        Task.objects.filter(pk=late.pk).update(updated_at=server_time + timedelta(seconds=5))
+        self.assertIn(late.pk, self.listed(changed_since=server_time.isoformat()))
+
+    def pages(self, actor_kind: str = "owner", **query: Any) -> list[int]:
+        seen: list[int] = []
+        cursor = ""
+        for _ in range(50):
+            page = self.ok(self.call("get", API, cursor=cursor, **query))
+            seen += [t["id"] for t in page["results"]]
+            if not page["next_cursor"]:
+                return seen
+            cursor = page["next_cursor"]
+        self.fail("paging never ended")
+
+    def test_keyset_cursor_walks_every_order_with_ties(self) -> None:
+        made = [self.make_at(f"t{i}", 10, due={"date": date(2027, 1, 1 + i % 3), "time": None} if i % 2 else None)
+                for i in range(7)]  # identical created_at: the id breaks the tie
+        Task.objects.filter(pk=made[0].pk).update(status="approved")
+        self.as_owner()
+        for order in ("newest", "due", "updated"):
+            whole = self.listed(status="all", order=order, limit=300)
+            self.assertEqual(sorted(whole), sorted(t.pk for t in made), order)
+            self.assertEqual(self.pages(status="all", order=order, limit=2), whole, order)
+        self.assertEqual(self.listed(status="all")[-1], made[0].pk)  # done after open (L17)
+
+    def test_an_insert_between_pages_neither_repeats_nor_skips(self) -> None:
+        made = [self.make_at(f"t{i}", 10 - i) for i in range(4)]
+        self.as_owner()
+        first = self.ok(self.call("get", API, limit=2))
+        self.make_at("newcomer", 0)  # sorts first (newest): an offset cursor would repeat a row
+        rest = self.ok(self.call("get", API, limit=10, cursor=first["next_cursor"]))
+        got = [t["id"] for t in first["results"]] + [t["id"] for t in rest["results"]]
+        self.assertEqual(got, [t.pk for t in reversed(made)])
+
+    def test_a_cursor_works_only_for_its_order(self) -> None:
+        for i in range(3):
+            self.make_at(f"t{i}", 5 - i)
+        self.as_owner()
+        cursor = self.ok(self.call("get", API, limit=1))["next_cursor"]
+        self.assertEqual(self.ok(self.call("get", API, order="due", cursor=cursor), 400),
+                         {"cursor": ["That cursor isn't valid."]})
+        self.assertEqual(self.call("get", API, cursor="nonsense!").status_code, 400)
+        self.assertEqual(self.call("get", API, cursor="eyJvIjoibmV3ZXN0In0").status_code, 400)  # {"o":"newest"}
+
+    def tombstones(self, **query: Any) -> dict[int, dict[str, Any]]:
+        page = self.ok(self.call("get", API, status="all", **query))
+        return {t["id"]: t for t in page["results"] if t.get("removed")}
+
+    def test_an_any_mode_take_leaves_a_tombstone_for_the_others(self) -> None:
+        task = self.assigned(who={"member_ids": [self.member.pk, self.karan.pk]}, mode="any")
+        mark = (timezone.now() - timedelta(seconds=1)).isoformat()
+        rev_before = Task.objects.get(pk=task.pk).rev
+        self.as_member(self.karan_phone)
+        self.ok(self.call("post", url(task.pk, "action/"), {"action": "start"}))
+        self.as_member()
+        gone = self.tombstones(changed_since=mark)
+        self.assertEqual(set(gone), {task.pk})
+        self.assertEqual(gone[task.pk]["removed"], "taken")
+        self.assertTrue(gone[task.pk]["deleted"])
+        self.assertGreater(gone[task.pk]["rev"], rev_before)
+        self.assertNotIn("title", gone[task.pk])  # nothing of the task's content
+        self.assertEqual(self.tombstones(), {})  # only on changed_since syncs
+        self.as_member(self.karan_phone)
+        self.assertEqual(self.tombstones(changed_since=mark), {})  # Karan still has it
+
+    def test_a_reassign_leaves_a_tombstone_for_the_old_person(self) -> None:
+        task = self.assigned()
+        mark = (timezone.now() - timedelta(seconds=1)).isoformat()
+        self.as_owner()
+        self.ok(self.call("post", url(task.pk, "action/"), {"action": "reassign", "member_id": self.karan.pk}))
+        self.as_member()
+        self.assertEqual(self.tombstones(changed_since=mark)[task.pk]["removed"], "unassigned")
+        self.assertEqual(self.tombstones(changed_since=mark, scope="personal"), {})
+        self.as_owner()
+        self.assertEqual(self.tombstones(changed_since=mark), {})  # the owner still sees it
+
+    def test_undoing_an_approve_tombstones_the_deleted_repeat_copy(self) -> None:
+        task = self.assigned(repeat="week")
+        self.as_owner()
+        self.ok(self.call("post", url(task.pk, "action/"), {"action": "approve"}))
+        copy = Task.objects.get(repeat_of=task)
+        mark = (timezone.now() - timedelta(seconds=1)).isoformat()
+        self.ok(self.call("post", url(task.pk, "action/"), {"action": "undo"}))
+        self.assertFalse(Task.objects.filter(pk=copy.pk).exists())
+        self.assertEqual(self.tombstones(changed_since=mark)[copy.pk]["removed"], "deleted")
+        self.as_member()
+        self.assertEqual(self.tombstones(changed_since=mark)[copy.pk]["removed"], "deleted")
+        self.as_member(self.karan_phone)
+        self.assertEqual(self.tombstones(changed_since=mark), {})
+
+    def test_tombstones_page_after_the_tasks(self) -> None:
+        mark = timezone.now() - timedelta(seconds=1)
+        kept = [self.assigned(title=f"kept {i}") for i in range(2)]
+        for i in range(3):
+            TaskRemoval.objects.create(task_id=900000 + i, owner=self.owner, member=self.member, rev=5,
+                                       reason="unassigned", at=timezone.now())
+        TaskRemoval.objects.create(task_id=kept[0].pk, owner=self.owner, member=self.member, rev=2,
+                                   reason="unassigned", at=timezone.now())  # visible again: left out
+        TaskRemoval.objects.create(task_id=800000, owner=self.owner, member=self.karan, rev=5, reason="taken")
+        self.as_member()
+        seen: list[tuple[int, bool]] = []
+        cursor = ""
+        for _ in range(10):
+            page = self.ok(self.call("get", API, changed_since=mark.isoformat(), limit=2, cursor=cursor))
+            self.assertLessEqual(len(page["results"]), 2)
+            seen += [(t["id"], bool(t.get("removed"))) for t in page["results"]]
+            cursor = page["next_cursor"]
+            if not cursor:
+                break
+        self.assertEqual(seen, [(kept[1].pk, False), (kept[0].pk, False),
+                                (900000, True), (900001, True), (900002, True)])
+
+    def test_service_returns_removals_apart_from_tasks(self) -> None:
+        TaskRemoval.objects.create(task_id=777, owner=self.owner, member=None, rev=3, reason="deleted")
+        page = task_service.list_tasks(self.boss, changed_since=timezone.now() - timedelta(minutes=1))
+        self.assertEqual(page["results"], [])
+        self.assertEqual([r.task_id for r in page["removed"]], [777])
+        self.assertEqual(task_service.list_tasks(self.boss)["removed"], [])
+        self.assertIsInstance(page["server_time"], datetime)
