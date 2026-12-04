@@ -214,9 +214,9 @@ class MessageSerializer(serializers.ModelSerializer):
 
             rows = list(data.all() if hasattr(data, "all") else data)
             tasks = [t for t in (_task_of(m) for m in rows if m.kind == Message.Kind.TASK) if t is not None]
-            request = self.context.get("request")
-            auth = getattr(request, "auth", None)
-            chat_summaries(tasks, auth.member_id if isinstance(auth, Device) else None)
+            from z_apps.actor import viewer_member_id
+
+            chat_summaries(tasks, viewer_member_id(self.context.get("request")))
             return super().to_representation(rows)
 
     body = serializers.SerializerMethodField()
@@ -242,10 +242,13 @@ class MessageSerializer(serializers.ModelSerializer):
         f = file_of(obj)
         if f is None:
             return None
+        from z_apps.actor import actor
+
         request = self.context.get("request")
-        auth = getattr(request, "auth", None)
-        device = isinstance(auth, Device)
-        return file_json(f, request, device=device, viewer_member_id=auth.member_id if device else None)
+        who = actor(request) if request is not None else None
+        # The viewer from the actor rule (member-api E3): a PC gets the device routes, a member session the member ones.
+        route = who.kind if who is not None else "owner"
+        return file_json(f, request, route=route, viewer_member_id=who.member_id if who is not None else None)
 
     def get_body(self, obj: Message) -> str | None:
         return obj.body or None
@@ -1072,10 +1075,12 @@ class TaskSerializer(serializers.Serializer):
         from .task_undo import my_undo
 
         device = self.context.get("device")
-        if device is None:  # e.g. a task card inside GET /api/devices/messages/: the caller is the request's device
-            auth = getattr(self.context.get("request"), "auth", None)
-            device = auth if isinstance(auth, Device) else None
-        return my_undo(obj, device.member_id if device is not None else None)
+        if device is not None:
+            return my_undo(obj, device.member_id)
+        # e.g. a task card inside GET /api/devices/messages/: the viewer is the request's caller (actor rule, E3).
+        from z_apps.actor import viewer_member_id
+
+        return my_undo(obj, viewer_member_id(self.context.get("request")))
 
     def get_chat(self, obj: Any) -> dict[str, Any]:
         from .work_tasks import chat_summaries

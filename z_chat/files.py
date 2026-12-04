@@ -79,6 +79,9 @@ BAD_BROWSER = "Not a valid browser id."
 
 OWNER_ROUTE = "/api/chat/files/{id}/"
 DEVICE_ROUTE = "/api/devices/chat/files/{id}/"
+# member-api §2.4: the member apps' file routes (phone, member web). Served once the member chat routes ship.
+MEMBER_ROUTE = "/api/member/chat/files/{id}/"
+ROUTES = {"owner": OWNER_ROUTE, "device": DEVICE_ROUTE, "member": MEMBER_ROUTE}
 
 STATE_OK = "ok"
 STATE_STOPPED = "stopped"
@@ -367,8 +370,8 @@ def first_name(name: str) -> str:
     return name.split()[0] if name.split() else ""
 
 
-def _route(f: ChatFile, device: bool) -> str:
-    return (DEVICE_ROUTE if device else OWNER_ROUTE).format(id=f.pk)
+def _route(f: ChatFile, route: str) -> str:
+    return ROUTES[route].format(id=f.pk)
 
 
 def _abs(request: Any, path: str) -> str:
@@ -376,22 +379,28 @@ def _abs(request: Any, path: str) -> str:
 
 
 def file_json(f: ChatFile | None, request: Any = None, device: bool = False,
-              viewer_member_id: int | None = None) -> dict[str, Any] | None:
+              viewer_member_id: int | None = None, route: str | None = None) -> dict[str, Any] | None:
     """FileJSON (BRIEF2 section 2). Routes are the device ones for the Zinwe window, the owner ones otherwise.
-    `mine` = the viewer shared it (the owner: by_member is null; a member: by_member is them)."""
+    `mine` = the viewer shared it (the owner: by_member is null; a member: by_member is them).
+    `route` (member-api §2.4) = "owner" | "device" | "member"; when omitted, `device` picks owner or device."""
     if f is None:
         return None
+    if route is None:
+        route = "device" if device else "owner"
+    if route not in ROUTES:
+        raise ValueError(f"unknown file route {route!r}")
+    by_member = route != "owner"
     now = timezone.now()
     st = state(f, now)
     available = st == STATE_OK
     name = sender_name(f)
     has_thumb = f.thumb is not None and len(f.thumb) > 0
-    mine = (f.by_member_id is not None and f.by_member_id == viewer_member_id) if device else f.by_member_id is None
+    mine = (f.by_member_id is not None and f.by_member_id == viewer_member_id) if by_member else f.by_member_id is None
     return {
         "id": str(f.pk), "name": f.name, "size": f.size, "mime": f.mime, "kind": f.kind, "caption": f.caption,
         "risky": is_risky(f.name), "batch_id": str(f.batch_id) if f.batch_id else None,
         "width": f.width, "height": f.height, "duration_s": f.duration_s,
-        "thumb_url": _abs(request, _route(f, device) + "thumb/") if has_thumb and available else None,
+        "thumb_url": _abs(request, _route(f, route) + "thumb/") if has_thumb and available else None,
         "sender": {"name": name, "first_name": first_name(name)},
         "mine": mine, "available": available, "state": st, "created_at": _iso(f.created_at),
         # Round 1 fields, kept for parsing.
