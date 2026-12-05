@@ -12,11 +12,13 @@ never answered); the owner switches access off per member.
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from django.db import transaction
+from django.conf import settings
+from django.db import close_old_connections, connection, transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
@@ -113,16 +115,63 @@ def eligible(email: str) -> list[Member]:
 def request_code(email: str, ip: str | None) -> None:
     """
     Step 1 (S1). The code is issued (and counted against the cooldown and hourly cap) whatever the email, so the
-    answer never tells whether a member exists; it is emailed only when an eligible membership exists. A listed
-    reviewer email (core §4.1.1) gets no code at all. Raises `otp.OtpThrottled`.
+    answer never tells whether a member exists. Who gets it is decided, and the email sent, off the request path
+    (`_start_send`): an eligible member's answer must not be slower than anyone else's (core §4.1, no enumeration by
+    timing). A listed reviewer email (core §4.1.1) gets no code at all. Raises `otp.OtpThrottled`.
+
+    Known and accepted (as in the owner's code flow, `z_auth.otp`): the 5 codes/hour per email cap and the 5 wrong
+    tries per code are per email, so someone who knows a member's address can use up that hour for them. It ends by
+    itself after the hour; keying the cap per email + IP would let one address be tried from many IPs instead.
     """
     email = otp.normalise_email(email)
     if review.is_reviewer(email):
         return
     code = otp.issue_code(email, PURPOSE, ip=ip)
-    people = eligible(email)
-    if people:
-        transaction.on_commit(lambda: send_code_email(email, code, people[0].name))
+    transaction.on_commit(lambda: _start_send(email, code), robust=True)
+
+
+# Sending the code at once in this process; above this the send runs in the request (logged), never dropped.
+MAX_SEND_THREADS = 16
+_send_slots = threading.BoundedSemaphore(MAX_SEND_THREADS)
+
+
+def _start_send(email: str, code: str) -> None:
+    """After commit: look up who may get the code and email it in a background thread (as `z_devices.web_push`).
+    `ZINWE_MEMBER_CODE_INLINE` (tests) runs it in the request."""
+    if getattr(settings, "ZINWE_MEMBER_CODE_INLINE", False):
+        send_code_if_eligible(email, code)
+        return
+    if not _send_slots.acquire(blocking=False):
+        logger.warning("Member sign-in code sent in the request: %s sends are already running", MAX_SEND_THREADS)
+        send_code_if_eligible(email, code)
+        return
+    try:
+        threading.Thread(target=_send_in_background, args=(email, code), name="member-code", daemon=True).start()
+    except BaseException:
+        _send_slots.release()
+        raise
+
+
+def _send_in_background(email: str, code: str) -> None:
+    try:
+        close_old_connections()
+        send_code_if_eligible(email, code)
+    finally:
+        _send_slots.release()
+        connection.close()
+
+
+def send_code_if_eligible(email: str, code: str) -> bool:
+    """Email the code when an eligible membership exists (the first one's name in the greeting). Never raises."""
+    try:
+        people = eligible(email)
+        if not people:
+            return False
+        send_code_email(email, code, people[0].name)
+        return True
+    except Exception:  # noqa: BLE001 -- the member asks for a new code; the request already answered
+        logger.exception("Member sign-in code email failed")
+        return False
 
 
 def send_code_email(email: str, code: str, name: str) -> None:
@@ -221,21 +270,27 @@ def create_session(member: Member, client: ClientInfo, *, via: str = MemberSessi
     """
     A new session for an eligible member. Returns (session, raw token); the token is shown once. A new session has not
     accepted the member notice yet (`consent.needs_acceptance`). More than `MAX_SESSIONS` live sessions: the oldest
-    are revoked (`too_many`).
+    are revoked (`too_many`). Raises the membership's `SignInError` when it stopped being eligible meanwhile.
     """
     token = new_member_token()
     now = timezone.now()
     with transaction.atomic():
-        # Serialise sign-ins of one member, so two at once can't both skip the cap.
-        Member.objects.select_for_update().filter(pk=member.pk).first()
+        # Serialise sign-ins of one member, so two at once can't both skip the cap, and against the owner's app access
+        # switch / deactivate (`set_app_access`, `revoke.member` take the same lock): eligibility is checked again under
+        # the lock, so a session can't commit after a revoke that it should have been part of (core §4.3, §4.4).
+        locked = revoke.lock_member(member.pk)
+        reason = refusal(locked) if locked is not None else invalid_code()
+        if reason is not None:
+            raise reason
+        member = locked
         session = MemberSession.objects.create(
             member=member, owner_id=member.owner_id, token_hash=hash_member_token(token),
             app=client.app[:16], platform=client.platform[:16], device_name=client.device_name[:120],
             os_version=client.os_version[:64], app_version=client.app_version[:32],
             install_id=client.install_id[:64], created_at=now, last_used_at=now, last_ip=ip, signed_in_via=via,
         )
-        live = list(MemberSession.objects.filter(member=member, revoked_at__isnull=True)
-                    .order_by("-last_used_at", "-created_at").values_list("pk", flat=True))
+        # Only sessions the member can see count (`live_sessions`): an idle-expired one is already dead.
+        live = list(live_sessions(member.pk).values_list("pk", flat=True))
         if len(live) > MAX_SESSIONS:
             revoke.member_sessions(MemberSession.objects.filter(pk__in=live[MAX_SESSIONS:]),
                                    MemberSession.RevokeReason.TOO_MANY)
@@ -330,19 +385,21 @@ def select(pick_token: str, member_id: Any, client: ClientInfo, ip: str | None) 
     pick = MemberPick.objects.filter(pk=pick_id, used_at__isnull=True, expires_at__gt=now).first()
     if pick is None or member_id not in [int(i) for i in (pick.member_ids or [])]:
         raise pick_expired()
+    # The claim is its own step, committed before anything below can refuse: a pick that answered a 403 is spent too
+    # (single use, core §4.1), never brought back by the refusal's rollback.
     with transaction.atomic():
         claimed = MemberPick.objects.filter(pk=pick.pk, used_at__isnull=True, expires_at__gt=now).update(used_at=now)
-        if claimed != 1:
-            raise pick_expired()
-        member = Member.objects.select_related("owner").filter(pk=member_id, email=pick.email).first()
-        if member is None:
-            raise pick_expired()
-        reason = refusal(member)
-        if reason is not None:
-            raise reason
-        # A reviewer email can only have reached a pick through its reviewer code (step 1 never sends it one).
-        via = MemberSession.Via.REVIEW if review.is_reviewer(pick.email) else MemberSession.Via.CODE
-        return create_session(member, client, via=via, ip=ip)
+    if claimed != 1:
+        raise pick_expired()
+    member = Member.objects.select_related("owner").filter(pk=member_id, email=pick.email).first()
+    if member is None:
+        raise pick_expired()
+    reason = refusal(member)
+    if reason is not None:
+        raise reason
+    # A reviewer email can only have reached a pick through its reviewer code (step 1 never sends it one).
+    via = MemberSession.Via.REVIEW if review.is_reviewer(pick.email) else MemberSession.Via.CODE
+    return create_session(member, client, via=via, ip=ip)
 
 
 # --- signing out ----------------------------------------------------------------------------------------------------
@@ -363,8 +420,9 @@ def sign_out_one(member_id: int, session_id: Any, reason: str) -> bool:
 
 
 def sign_out_all(member_id: int, reason: str, keep: MemberSession | None = None) -> int:
-    """S8 / owner sign-out-all: every live session of this member, maybe keeping the caller's (paths 2, 3)."""
-    queryset = MemberSession.objects.filter(member_id=member_id)
+    """S8 / owner sign-out-all: every live session of this member, maybe keeping the caller's (paths 2, 3). Counts
+    only the sessions the lists show (`live_sessions`); an idle-expired one is refused already and stays as it is."""
+    queryset = live_sessions(member_id)
     if keep is not None:
         queryset = queryset.exclude(pk=keep.pk)
     return revoke.member_sessions(queryset, reason)
@@ -380,6 +438,7 @@ def set_app_access(member: Member, enabled: bool, by: User | None = None) -> Non
     member web). On: only allows signing in again (revoked sessions stay revoked).
     """
     with transaction.atomic():
+        revoke.lock_member(member.pk)  # the lock `create_session` takes: no sign-in commits past this revoke
         MemberAppAccess.objects.update_or_create(
             member=member, defaults={"enabled": bool(enabled), "changed_at": timezone.now(), "changed_by": by},
         )

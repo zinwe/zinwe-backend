@@ -10,14 +10,15 @@ checks for the owner (the hardened `IsOwner`, `z_apps.actor.actor`) can mistake 
 """
 from __future__ import annotations
 
+import ipaddress
 from typing import Any
 
 from django.utils import timezone
 from rest_framework import authentication, exceptions, permissions
 from rest_framework.request import Request
-from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.throttling import BaseThrottle, ScopedRateThrottle
 
-from .models import TOUCH_EVERY, MemberSession, app_access_on
+from .models import STATE_REVOKE_REASONS, TOUCH_EVERY, MemberSession, app_access_on
 from .tokens import TOKEN_PREFIX, hash_member_token
 
 
@@ -72,30 +73,64 @@ def _owner_first_name(owner: Any) -> str:
     return owner_first_name(owner)
 
 
+def client_ip(request: Request) -> str | None:
+    """
+    The caller's address as the throttles see it: DRF's `get_ident()`, which honours `NUM_PROXIES` (the hop nginx
+    appended, core X-14), never the client-written first `X-Forwarded-For` hop of `z_main.client.get_client_ip`. Used
+    for every IP z_apps records (`MemberSession.last_ip`, `OneTimeCode.ip`), so staff never see an address the caller
+    chose. None when it isn't an IP address.
+    """
+    ident = (BaseThrottle().get_ident(request) or "").strip()
+    try:
+        ipaddress.ip_address(ident)
+    except ValueError:
+        return None
+    return ident
+
+
+def _revoked() -> MemberAuthFailed:
+    return MemberAuthFailed("session_revoked", "You were signed out. Sign in again.")
+
+
 def check_session(session: MemberSession, now: Any = None) -> None:
     """
     The member session check (core §4.2), used by `MemberTokenAuthentication` and later by the live ticket and z_live:
     not revoked, not idle-expired, the company account active, the member active, app access on. Raises
     `MemberAuthFailed` with the contract's `code`.
+
+    Order: a session that ended for its own reason (signed out, too many, owner signed it out, ...) or idled out answers
+    the flat `session_revoked` / `session_expired` first, so an old token learns nothing about the member or company.
+    A session revoked because the owner turned the app off or removed the member says so while that lasts (core §4.4
+    rows 4, 5, `STATE_REVOKE_REASONS`), and `session_revoked` once it is over (app access back on only allows signing
+    in again, core §4.3).
     """
     now = now or timezone.now()
-    # The company / member / app access checks come first, so a session revoked because the owner turned the app off
-    # (or removed the member) still says why (core §4.4 rows 4, 5); otherwise a revoked session is `session_revoked`.
+    if session.revoked_at is not None and session.revoke_reason not in STATE_REVOKE_REASONS:
+        raise _revoked()
+    if session.idle_expired(now):
+        raise MemberAuthFailed("session_expired", "You were signed out because this app wasn't used for a while. "
+                                                  "Sign in again.")
     owner = session.owner
     member = session.member
+    # Staff moved the member to another company in Django admin: this session belongs to the old one.
+    if member.owner_id != session.owner_id:
+        raise _revoked()
+    # A store reviewer's session ends with the review: once its email is off `ZINWE_REVIEW_LOGINS` (core §4.1.1).
+    if session.signed_in_via == MemberSession.Via.REVIEW:
+        from . import review
+
+        if not review.is_reviewer(member.email):
+            raise _revoked()
     if not owner.is_active:
         raise MemberAuthFailed("member_inactive", f"Your company's Zinwe account is not active. "
                                                   f"Ask {_owner_first_name(owner)}.")
-    if not member.is_active or member.owner_id != session.owner_id:
+    if not member.is_active:
         raise MemberAuthFailed("member_inactive", f"You're no longer on this team in Zinwe. "
                                                   f"Ask {_owner_first_name(owner)}.")
     if not app_access_on(member.pk):
         raise MemberAuthFailed("app_access_off", f"{_owner_first_name(owner)} turned off the Zinwe app for you.")
     if session.revoked_at is not None:
-        raise MemberAuthFailed("session_revoked", "You were signed out. Sign in again.")
-    if session.idle_expired(now):
-        raise MemberAuthFailed("session_expired", "You were signed out because this app wasn't used for a while. "
-                                                  "Sign in again.")
+        raise _revoked()
 
 
 class MemberTokenAuthentication(authentication.BaseAuthentication):
@@ -130,9 +165,7 @@ class MemberTokenAuthentication(authentication.BaseAuthentication):
         """`last_used_at` (and `last_ip`) at most every 5 minutes (core §4.2)."""
         if session.last_used_at is not None and now - session.last_used_at < TOUCH_EVERY:
             return
-        from z_main.client import get_client_ip
-
-        ip = get_client_ip(request)
+        ip = client_ip(request)
         MemberSession.objects.filter(pk=session.pk, revoked_at__isnull=True).update(last_used_at=now, last_ip=ip)
         session.last_used_at, session.last_ip = now, ip
 

@@ -33,6 +33,29 @@ class MemberAdmin(admin.ModelAdmin):
     raw_id_fields = ("owner",)
     readonly_fields = ("member_code", "created_at")
 
+    def save_model(self, request: HttpRequest, obj: Member, form: Any, change: bool) -> None:
+        """v1.7 BE-03 (core §4.4): staff edits go through z_apps.revoke like the owner's own actions. Switching the
+        member off ends every session, PC and live socket of theirs (path 5); moving them to another company or
+        changing their email signs out their phones and member web (`member_changed`), which belonged to the old
+        company / address."""
+        from django.db import transaction
+
+        from z_apps import revoke
+        from z_apps.models import MemberSession
+
+        with transaction.atomic():
+            old = None
+            if change and obj.pk:
+                old = Member.objects.filter(pk=obj.pk).values("owner_id", "email", "is_active").first()
+            super().save_model(request, obj, form, change)
+            if old is None:
+                return
+            if old["is_active"] and not obj.is_active:
+                revoke.member(obj, MemberSession.RevokeReason.MEMBER_INACTIVE)
+            elif old["owner_id"] != obj.owner_id or (old["email"] or "").lower() != (obj.email or "").lower():
+                revoke.member_sessions(MemberSession.objects.filter(member=obj),
+                                       MemberSession.RevokeReason.MEMBER_CHANGED)
+
 
 @admin.register(EnrollmentKey)
 class EnrollmentKeyAdmin(admin.ModelAdmin):

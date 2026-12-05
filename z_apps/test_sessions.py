@@ -241,3 +241,52 @@ class CleanupTests(_Case):
 
         self.assertIn("member sessions clean-up", [label for label, _ in JOBS])
         self.assertIs(dict(JOBS)["member sessions clean-up"], services.prune)
+
+
+# --- wave 2 K2 review fixes -------------------------------------------------------------------------------------------
+
+
+class SignOutCountsWhatTheListShowsTests(_Case):
+    """Finding 4: sign-out-all counts (and revokes) only the sessions the member's list shows."""
+
+    def test_an_idle_expired_session_is_neither_listed_nor_counted(self) -> None:
+        old = timezone.now() - timedelta(days=IDLE_DAYS, minutes=1)
+        MemberSession.objects.filter(pk=self.web.pk).update(last_used_at=old)
+        listed = self.as_member(self.c.member_token).get(SESSIONS).json()
+        self.assertEqual([s["id"] for s in listed], [str(self.phone.pk)])
+        response = self.as_member(self.c.member_token).post(SIGN_OUT_ALL, {"keep_current": True}, format="json")
+        self.assertEqual(response.json(), {"signed_out": 0})
+        owner = self.as_owner().post(owner_url(self.c.member.pk, "sign-out-all/"))
+        self.assertEqual(owner.json(), {"signed_out": 1})  # the phone; the idle browser was already dead
+        self.assert_signed_out(self.web_token, "session_expired")
+
+
+class SignOutThrottleTests(_Case):
+    """Finding 3: signing out never shares a bucket with the member's other calls (X-14)."""
+
+    def rates(self, **rates: str) -> Any:
+        from unittest import mock
+
+        from rest_framework.throttling import SimpleRateThrottle
+
+        return mock.patch.dict(SimpleRateThrottle.THROTTLE_RATES, rates)
+
+    def test_scopes(self) -> None:
+        from . import views
+
+        self.assertEqual(views.MeView.throttle_scope, "member_session")
+        self.assertEqual(views.SessionsView.throttle_scope, "member_session")
+        self.assertEqual(views.ConsentView.throttle_scope, "member_session")
+        for view in (views.LogoutView, views.SessionView, views.SignOutAllView):
+            self.assertEqual(view.throttle_scope, "member_sign_out", view)
+
+    def test_sign_out_still_works_when_the_other_buckets_are_used_up(self) -> None:
+        client = self.as_member(self.c.member_token)
+        with self.rates(member_session="2/min", device_tasks="1/min"):
+            client.get(ME)
+            client.get(ME)
+            self.assertEqual(client.get(ME).status_code, 429)
+            response = client.delete(f"{SESSIONS}{self.web.pk}/")
+            self.assertEqual(response.status_code, 204)
+            self.assertEqual(client.post(SIGN_OUT_ALL, {"keep_current": True}, format="json").status_code, 200)
+            self.assertEqual(client.post(LOGOUT).status_code, 204)

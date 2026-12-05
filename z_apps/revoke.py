@@ -65,6 +65,20 @@ def _delete_push(**filters: Any) -> int:
     return deleted
 
 
+# --- the member row lock -----------------------------------------------------------------------------------------
+
+
+def lock_member(member_id: int) -> Any:
+    """
+    `SELECT … FOR UPDATE` on one `Member` row (inside the caller's transaction), or None when it is gone. Sign-in
+    (`services.create_session`) and every path that ends a member's app access (`services.set_app_access`, `member()`)
+    take it, so a sign-in in flight either commits first and is revoked, or waits and sees the new state. Only the
+    member row is locked (no join), so the company row is never held.
+    """
+    Member = apps.get_model("z_devices", "Member")
+    return Member.objects.select_for_update().filter(pk=member_id).first()
+
+
 # --- member sessions ----------------------------------------------------------------------------------------------
 
 
@@ -137,6 +151,7 @@ def member(member: Any, reason: str) -> dict[str, int]:
     deleted, and `member.closed` closes every socket whose ticket `m` is this member (PC and phones).
     """
     with transaction.atomic():
+        lock_member(member.pk)  # no sign-in commits past this revoke (`services.create_session`)
         sessions = member_sessions(MemberSession.objects.filter(member=member), reason)
         pcs = devices(member.devices.all(), reason)
         _delete_push(member_id=member.pk)

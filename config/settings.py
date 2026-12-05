@@ -279,6 +279,10 @@ REST_FRAMEWORK = {
         "member_login_ip": "300/hour",    # every verify / select, per IP
         "review_login": "10/hour",        # Play reviewer code tries, per email (only for a listed reviewer email)
         "review_login_ip": "30/hour",     # Play reviewer code tries, per IP
+        # Signed-in member housekeeping, per member, apart from the task bucket (device_tasks) so busy task calls can
+        # never block them; signing out has its own bucket, so it always works (X-14).
+        "member_session": "120/min",      # me / sessions list / consent
+        "member_sign_out": "30/min",      # logout, sign out one session, sign out everywhere
     },
     # Adds `retry_after` (seconds) to every 429 body.
     "EXCEPTION_HANDLER": "z_main.exceptions.exception_handler",
@@ -466,7 +470,11 @@ ZINWE_DEMO_EMAIL_DOMAINS = env_list("ZINWE_DEMO_EMAIL_DOMAINS", "kitecrestdigita
 ZINWE_REVIEW_LOGINS = env_str("ZINWE_REVIEW_LOGINS", "")
 # v1.7 BE-03 (core §4.5, LEGAL-06): the member notice version phones and the member web must accept. Bump it when the
 # notice changes: every member session on an older version is asked again ("We updated our terms") at its next call.
-ZINWE_MEMBER_CONSENT_VERSION = env_str("ZINWE_MEMBER_CONSENT_VERSION", "2026-12-05")
+# The first value is the notice version the Windows app shows today (core §4.5): ConsentNotice.BaseVersion.
+ZINWE_MEMBER_CONSENT_VERSION = env_str("ZINWE_MEMBER_CONSENT_VERSION", "2026-10-22")
+# Member sign-in codes are emailed from a background thread, so an eligible member's step 1 answers as fast as any
+# other email (z_apps.services._start_send). Tests set this to send in the request.
+ZINWE_MEMBER_CODE_INLINE = False
 
 ZINWE_DEVICE_HEARTBEAT_SECONDS = 60
 ZINWE_DEVICE_OFFLINE_AFTER_SECONDS = 3 * ZINWE_DEVICE_HEARTBEAT_SECONDS

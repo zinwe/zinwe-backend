@@ -8,7 +8,12 @@ views take only `Member` tokens (`MemberTokenAuthentication`, never Session auth
 `consent_exempt`. The app version gate (`AppVersionGate`, core §6) joins `MemberView` with BE-07 (K8).
 
 IP-keyed throttles here use DRF's `get_ident()`, which honours `NUM_PROXIES` (the hop nginx appended), never the
-client-sent first `X-Forwarded-For` hop of `z_main.client.get_client_ip` (core X-14).
+client-sent first `X-Forwarded-For` hop of `z_main.client.get_client_ip` (core X-14). The addresses recorded
+(`OneTimeCode.ip`, `MemberSession.last_ip`) come from the same place (`authentication.client_ip`).
+
+Throttles of the signed-in routes (per member): `member_session` for me / sessions / consent, and `member_sign_out` for
+the three ways of signing out, so neither shares the member's task bucket (`device_tasks`): signing out must always
+work (X-14), whatever the app did with its other calls.
 """
 from __future__ import annotations
 
@@ -26,10 +31,8 @@ from z_auth import entitlements, otp
 from z_auth.views import FailedLoginThrottle, LoginIpThrottle, throttled_response
 from z_devices.authentication import IsOwner
 from z_devices.models import Member
-from z_main.client import get_client_ip
-
 from . import consent, review, services
-from .authentication import IsMemberApp, MemberScopedThrottle, MemberTokenAuthentication
+from .authentication import IsMemberApp, MemberScopedThrottle, MemberTokenAuthentication, client_ip
 from .consent import ConsentGate
 from .models import MemberPick, MemberSession
 
@@ -122,8 +125,8 @@ class MemberView(APIView):
     authentication_classes = [MemberTokenAuthentication]
     permission_classes = [IsMemberApp, ConsentGate]
     throttle_classes = [MemberScopedThrottle]
-    # Sign-in housekeeping shares the member's task bucket (120/min, member-api §2.3); these calls are rare.
-    throttle_scope = "device_tasks"
+    # Its own per-member bucket, never the task bucket (`device_tasks`), so busy task calls can't block these.
+    throttle_scope = "member_session"
 
     @property
     def session(self) -> MemberSession:
@@ -143,7 +146,7 @@ class CodeRequestView(PublicMemberView):
         data = CodeRequestSerializer(data=request.data)
         data.is_valid(raise_exception=True)
         try:
-            services.request_code(data.validated_data["email"], ip=get_client_ip(request))
+            services.request_code(data.validated_data["email"], ip=client_ip(request))
         except otp.OtpThrottled as exc:
             return throttled_response(exc)
         return Response({"detail": services.CODE_SENT_DETAIL, "retry_after": otp.RESEND_COOLDOWN_SECONDS})
@@ -165,7 +168,7 @@ class VerifyView(PublicMemberView):
                     self.throttled(request, throttle.wait())
         client = _client(data.validated_data.get("client"))
         try:
-            result = services.verify(email, data.validated_data["code"], client, get_client_ip(request))
+            result = services.verify(email, data.validated_data["code"], client, client_ip(request))
         except services.SignInError as exc:
             if exc.code == "invalid_code":
                 MemberFailedLoginThrottle().record_failure(request, self)
@@ -195,7 +198,7 @@ class SelectView(PublicMemberView):
         try:
             session, token = services.select(
                 data.validated_data["pick_token"], data.validated_data["member_id"],
-                _client(data.validated_data.get("client")), get_client_ip(request),
+                _client(data.validated_data.get("client")), client_ip(request),
             )
         except services.SignInError as exc:
             return _error(exc)
@@ -209,6 +212,7 @@ class LogoutView(MemberView):
     """S4 `POST /api/member/auth/logout/` (M0: no version gate; open while consent is pending): 204."""
 
     consent_exempt = True
+    throttle_scope = "member_sign_out"  # signing out must always work (X-14)
 
     def post(self, request: Request) -> Response:
         services.logout(self.session)
@@ -251,6 +255,7 @@ class SessionView(MemberView):
     """S7 `DELETE /api/member/sessions/<uuid>/`: 204; another member's (or company's) session is 404."""
 
     consent_exempt = True
+    throttle_scope = "member_sign_out"  # signing out must always work (X-14)
 
     def delete(self, request: Request, session_id: Any) -> Response:
         if not services.sign_out_one(self.session.member_id, session_id, MemberSession.RevokeReason.SIGNED_OUT):
@@ -262,6 +267,7 @@ class SignOutAllView(MemberView):
     """S8 `POST /api/member/sessions/sign-out-all/ {keep_current}`: `{"signed_out": n}` ("sign out everywhere")."""
 
     consent_exempt = True
+    throttle_scope = "member_sign_out"  # signing out must always work (X-14)
 
     def post(self, request: Request) -> Response:
         data = SignOutAllSerializer(data=request.data)

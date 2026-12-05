@@ -264,3 +264,80 @@ class OwnerPathTests(_Case):
         self.assertEqual(self.controls("company_closed"), [("company_closed", owner_pk, "deleted")])
         self.assertEqual(seen, [True])  # written while the account still existed
         self.assertFalse(MemberSession.objects.filter(owner_id=owner_pk).exists())  # cascaded
+
+
+# --- wave 2 K2 review fixes -------------------------------------------------------------------------------------------
+
+
+class ResetPasswordPathTests(_Case):
+    """Finding 6: path 9 through the reset code, too."""
+
+    def test_path_9_password_reset(self) -> None:
+        from z_auth import otp
+        from z_auth.models import OneTimeCode
+        from z_auth.services import reset_password
+
+        code = otp.issue_code(self.c.owner.email, OneTimeCode.Purpose.PASSWORD_RESET)
+        reset_password(self.c.owner.email, code, "a-much-Better-passphrase-9")
+        self.assertFalse(Token.objects.filter(user=self.c.owner).exists())
+        self.assertEqual(self.controls("session_revoked"),
+                         [("session_revoked", self.c.owner.pk, f"o{self.c.owner.pk}",
+                           [revoke.owner_sid(self.c.owner_token)], "password_changed")])
+        self.assertEqual(self.call(f"Token {self.c.owner_token}", "/api/devices/members/").status_code, 401)
+        self.assertEqual(self.call(f"Member {self.c.member_token}").status_code, 200)  # members untouched
+
+
+class MemberAdminPathTests(_Case):
+    """Finding 10: staff edits of a member in Django admin go through z_apps.revoke."""
+
+    def admin(self) -> Any:
+        from z_devices.admin import MemberAdmin
+
+        return MemberAdmin(Member, AdminSite())
+
+    def save(self, member: Member, *changed: str) -> None:
+        staff = User.objects.create_user(f"staff{Member.objects.count()}@zinwe.io", "pw-12345678", is_staff=True)
+        request = RequestFactory().post("/admin/")
+        request.user = staff
+        self.admin().save_model(request, member, types.SimpleNamespace(changed_data=list(changed)), True)
+
+    def test_moving_a_member_to_another_company_signs_out_their_phones(self) -> None:
+        other = make_company("other")
+        member = Member.objects.get(pk=self.c.member.pk)
+        member.owner = other.owner
+        self.save(member, "owner")
+        self.assert_member_refused(self.c.member_token, "session_revoked")
+        self.session.refresh_from_db()
+        self.assertEqual(self.session.revoke_reason, "member_changed")
+        self.assertEqual([c[2:] for c in self.controls("session_revoked")],
+                         [(f"m{self.c.member.pk}", [f"s{self.session.pk.hex}"], "member_changed")])
+
+    def test_a_new_email_signs_out_their_phones(self) -> None:
+        member = Member.objects.get(pk=self.c.member.pk)
+        member.email = "karan.new@acme.in"
+        self.save(member, "email")
+        self.assert_member_refused(self.c.member_token, "session_revoked")
+        self.pc.refresh_from_db()
+        self.assertFalse(self.pc.is_revoked)  # the PC is not a sign-in by email
+
+    def test_switching_the_member_off_is_path_5(self) -> None:
+        member = Member.objects.get(pk=self.c.member.pk)
+        member.is_active = False
+        self.save(member, "is_active")
+        self.assert_member_refused(self.c.member_token, "member_inactive")
+        self.pc.refresh_from_db()
+        self.assertTrue(self.pc.is_revoked)
+        (closed,) = self.controls("member_closed")
+        self.assertEqual((closed[1].pk, closed[2]), (self.c.member.pk, "member_inactive"))
+
+    def test_a_plain_edit_and_a_new_member_write_nothing(self) -> None:
+        member = Member.objects.get(pk=self.c.member.pk)
+        member.name = "Karan M."
+        self.save(member, "name")
+        staff = User.objects.create_user("staff-new@zinwe.io", "pw-12345678", is_staff=True)
+        request = RequestFactory().post("/admin/")
+        request.user = staff
+        fresh = Member(owner=self.c.owner, name="Priya", email="priya@acme.in")
+        self.admin().save_model(request, fresh, types.SimpleNamespace(changed_data=["name"]), False)
+        self.control.assert_not_called()
+        self.assertEqual(self.call(f"Member {self.c.member_token}").status_code, 200)

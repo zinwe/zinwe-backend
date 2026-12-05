@@ -39,6 +39,7 @@ def sent_codes(email: str) -> list[str]:
     return [m.group(1) for msg in mail.outbox if email in msg.to for m in [CODE_RE.search(msg.body)] if m]
 
 
+@override_settings(ZINWE_MEMBER_CODE_INLINE=True)
 class _SignInCase(TestCase):
     def setUp(self) -> None:
         cache.clear()
@@ -294,6 +295,17 @@ class PickTests(_SignInCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json()["code"], "app_access_off")
 
+    def test_a_refused_pick_cannot_be_used_again(self) -> None:
+        # Wave 2 K2 finding 12: the 403 spends the pick (single use, core §4.1); no rollback brings it back.
+        body = self.choose()
+        access = MemberAppAccess.objects.create(member=self.second, enabled=False)
+        self.assertEqual(self.select(body["pick_token"], self.second.pk).json()["code"], "app_access_off")
+        self.assertIsNotNone(MemberPick.objects.get(pk=body["pick_token"]).used_at)
+        access.enabled = True
+        access.save()
+        response = self.select(body["pick_token"], self.c.member.pk)
+        self.assertEqual((response.status_code, response.json()["code"]), (400, "pick_expired"))
+
 
 @override_settings(ZINWE_REVIEW_LOGINS=f"{DEMO}:482913,owner@acme.in:482913,bad@kitecrestdigital.com:111111")
 class ReviewerCodeTests(_SignInCase):
@@ -403,10 +415,10 @@ class ConsentTests(_SignInCase):
         self.assertTrue(Event.objects.filter(name="member.consent", properties__version=current_version()).exists())
 
     def test_a_version_bump_gates_existing_sessions_again(self) -> None:
-        from .consent import ConsentGate, consent_json, needs_acceptance
+        from .consent import ConsentGate, consent_json, current_version, needs_acceptance
 
         _, session = self.signed_in()
-        self.client.post("/api/member/consent/", {"version": "2026-12-05"}, format="json")
+        self.client.post("/api/member/consent/", {"version": current_version()}, format="json")
         session.refresh_from_db()
         self.assertFalse(needs_acceptance(session))
         with override_settings(ZINWE_MEMBER_CONSENT_VERSION="2027-01-01"):
@@ -425,3 +437,174 @@ class ConsentTests(_SignInCase):
             self.assertTrue(ConsentGate().has_permission(request, SimpleNamespace(consent_exempt={"GET"})))
             # Owners and PCs are never gated by it.
             self.assertTrue(ConsentGate().has_permission(SimpleNamespace(auth=None, method="GET"), SimpleNamespace()))
+
+
+# --- wave 2 K2 review fixes -------------------------------------------------------------------------------------------
+
+
+@override_settings(ZINWE_MEMBER_CODE_INLINE=False)
+class CodeSentOffTheRequestTests(_SignInCase):
+    """Finding 7: step 1 never emails inside the request, so a member's answer is not slower than anyone else's."""
+
+    def test_every_email_starts_the_same_background_send_and_nothing_is_sent_in_the_request(self) -> None:
+        with mock.patch.object(services.threading, "Thread") as thread, \
+                mock.patch("z_notification.services.notify") as notify:
+            for email in (self.c.member.email, "nobody@nowhere.in"):
+                self.assertEqual(self.ask(email).status_code, 200)
+        notify.assert_not_called()
+        self.assertEqual(mail.outbox, [])
+        # The same work for a member and a stranger: one thread each, which decides who gets the code.
+        self.assertEqual(thread.call_count, 2)
+        for call, email in zip(thread.call_args_list, (self.c.member.email, "nobody@nowhere.in")):
+            self.assertIs(call.kwargs["target"], services._send_in_background)
+            self.assertEqual(call.kwargs["args"][0], email)
+            self.assertRegex(call.kwargs["args"][1], r"^\d{6}$")
+        self.assertEqual(thread.return_value.start.call_count, 2)
+        for _ in range(2):  # the mocked threads never ran: give their slots back
+            services._send_slots.release()
+
+    def test_the_background_send_emails_only_an_eligible_member(self) -> None:
+        self.assertTrue(services.send_code_if_eligible(self.c.member.email, "482913"))
+        self.assertFalse(services.send_code_if_eligible("nobody@nowhere.in", "482913"))
+        self.assertEqual([m.to for m in mail.outbox], [[self.c.member.email]])
+        self.assertIn("482913", mail.outbox[0].body)
+
+    def test_a_failing_send_is_logged_never_raised(self) -> None:
+        with mock.patch.object(services, "send_code_email", side_effect=RuntimeError("smtp down")), \
+                self.assertLogs("zinwe.member_signin", "ERROR"):
+            self.assertFalse(services.send_code_if_eligible(self.c.member.email, "482913"))
+
+    def test_when_every_slot_is_busy_the_code_is_still_sent(self) -> None:
+        taken = 0
+        while services._send_slots.acquire(blocking=False):
+            taken += 1
+        try:
+            with mock.patch.object(services.threading, "Thread") as thread, \
+                    self.assertLogs("zinwe.member_signin", "WARNING"):
+                self.ask(self.c.member.email)
+            thread.assert_not_called()
+            self.assertEqual([m.to for m in mail.outbox], [[self.c.member.email]])
+        finally:
+            for _ in range(taken):
+                services._send_slots.release()
+
+
+class RecordedIpTests(_SignInCase):
+    """Finding 8: the IPs z_apps records are the hop nginx appended (NUM_PROXIES), never the client-written first hop."""
+
+    def test_code_and_session_record_the_proxy_hop(self) -> None:
+        spoofed = {"HTTP_X_FORWARDED_FOR": "6.6.6.6, 10.0.0.7"}
+        with _proxies(1), override_settings(ZINWE_TRUST_X_FORWARDED_FOR=True):
+            with self.captureOnCommitCallbacks(execute=True):
+                self.client.post(CODE, {"email": self.c.member.email}, format="json", **spoofed)
+            row = OneTimeCode.objects.filter(purpose=OneTimeCode.Purpose.MEMBER_LOGIN).latest("pk")
+            self.assertEqual(row.ip, "10.0.0.7")
+            code = sent_codes(self.c.member.email)[-1]
+            response = self.client.post(VERIFY, {"email": self.c.member.email, "code": code, "client": CLIENT},
+                                        format="json", **spoofed)
+            self.assertEqual(response.status_code, 200, response.content)
+            session = MemberSession.objects.get(token_hash=hash_member_token(response.json()["token"]))
+            self.assertEqual(session.last_ip, "10.0.0.7")
+
+    def test_a_non_ip_ident_records_nothing(self) -> None:
+        from rest_framework.test import APIRequestFactory
+
+        from .authentication import client_ip
+
+        request = APIRequestFactory().get("/", REMOTE_ADDR="not-an-ip")
+        self.assertIsNone(client_ip(request))
+        with _proxies(1):
+            request = APIRequestFactory().get("/", REMOTE_ADDR="10.0.0.1", HTTP_X_FORWARDED_FOR="1.1.1.1, 10.0.0.9")
+            self.assertEqual(client_ip(request), "10.0.0.9")
+
+
+class EligibilityUnderTheLockTests(_SignInCase):
+    """Finding 1: `create_session` checks eligibility again under the member row lock that the off switches take."""
+
+    def test_access_turned_off_after_the_check_refuses_the_session(self) -> None:
+        member = Member.objects.get(pk=self.c.member.pk)
+        self.assertIsNone(services.refusal(member))  # eligible when verify looked
+        MemberAppAccess.objects.create(member=member, enabled=False)  # the owner's switch lands meanwhile
+        before = MemberSession.objects.count()
+        with self.assertRaises(services.SignInError) as caught:
+            services.create_session(member, services.ClientInfo())
+        self.assertEqual((caught.exception.code, caught.exception.status), ("app_access_off", 403))
+        self.assertEqual(MemberSession.objects.count(), before)
+
+    def test_member_removed_or_company_blocked_meanwhile_is_refused(self) -> None:
+        member = Member.objects.get(pk=self.c.member.pk)
+        Member.objects.filter(pk=member.pk).update(is_active=False)
+        with self.assertRaises(services.SignInError) as caught:
+            services.create_session(member, services.ClientInfo())
+        self.assertEqual(caught.exception.code, "member_inactive")
+
+    def test_sign_in_and_every_off_switch_take_the_same_lock(self) -> None:
+        from z_devices.services import deactivate_member
+
+        from . import revoke
+
+        with mock.patch.object(revoke, "lock_member", wraps=revoke.lock_member) as lock:
+            services.create_session(self.c.member, services.ClientInfo())
+            services.set_app_access(self.c.member, False, by=self.c.owner)
+            deactivate_member(Member.objects.get(pk=self.c.member.pk))
+        self.assertEqual([c.args[0] for c in lock.call_args_list], [self.c.member.pk] * 3)
+
+    def test_the_cap_counts_only_live_sessions(self) -> None:
+        # Finding 4: idle-expired sessions (hidden from every list) never push a live one out.
+        old = timezone.now() - timedelta(days=61)
+        for i in range(5):
+            MemberSession.objects.create(member=self.c.member, owner=self.c.owner, token_hash=f"idle{i}",
+                                         created_at=old, last_used_at=old)
+        for i in range(services.MAX_SESSIONS - 1):
+            services.create_session(self.c.member, services.ClientInfo(install_id=f"i{i}"))
+        self.assertEqual(services.live_sessions(self.c.member).count(), services.MAX_SESSIONS)
+        self.assertFalse(MemberSession.objects.filter(revoke_reason="too_many").exists())
+
+
+@override_settings(ZINWE_REVIEW_LOGINS=f"{DEMO}:482913")
+class ReviewSessionEndsWithTheReviewTests(_SignInCase):
+    """Finding 9: a reviewer's session stops working once its email is taken off `ZINWE_REVIEW_LOGINS`."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.demo = make_company("kitecrestdigital")
+        Member.objects.filter(pk=self.demo.member.pk).update(email=DEMO)
+
+    def test_removing_the_setting_ends_the_review_session(self) -> None:
+        token = self.verify(DEMO, "482913").json()["token"]
+        session = MemberSession.objects.get(token_hash=hash_member_token(token))
+        self.assertEqual(session.signed_in_via, "review")
+        MemberSession.objects.filter(pk=session.pk).update(consent_version=current_version_())
+        self.client.credentials(HTTP_AUTHORIZATION=f"Member {token}")
+        self.assertEqual(self.client.get(ME).status_code, 200)
+        with override_settings(ZINWE_REVIEW_LOGINS=""):
+            review._parse.cache_clear()
+            response = self.client.get(ME)
+            self.assertEqual((response.status_code, response.json()["code"]), (401, "session_revoked"))
+
+    def test_a_code_session_of_the_same_email_is_not_affected(self) -> None:
+        from ._testing import make_session
+
+        _, token = make_session(Member.objects.get(pk=self.demo.member.pk))  # signed_in_via = code
+        self.client.credentials(HTTP_AUTHORIZATION=f"Member {token}")
+        with override_settings(ZINWE_REVIEW_LOGINS=""):
+            self.assertEqual(self.client.get(ME).status_code, 200)
+
+
+def current_version_() -> str:
+    from .consent import current_version
+
+    return current_version()
+
+
+class ReviewLockCountTests(_SignInCase):
+    """Finding 14: the lock counts every wrong try in the hour, however many good ones are logged around them."""
+
+    def test_wrong_tries_behind_many_good_ones_still_lock(self) -> None:
+        for _ in range(60):
+            review.track_try(DEMO, True, "zinwe", "1.7.0")
+        self.assertFalse(review.is_locked(DEMO))
+        for _ in range(review.LOCK_AFTER):
+            review.track_try(DEMO, False, "zinwe", "1.7.0")
+        self.assertTrue(review.is_locked(DEMO))
+        self.assertFalse(review.is_locked("other@kitecrestdigital.com"))

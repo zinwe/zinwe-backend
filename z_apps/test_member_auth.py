@@ -154,7 +154,42 @@ class MemberTokenAuthenticationTests(TestCase):
     def test_session_whose_owner_does_not_match_the_member(self) -> None:
         other = make_company("other")
         MemberSession.objects.filter(pk=self.session.pk).update(owner=other.owner)
+        self.assert_refused(self.call(self.c.member_token), "session_revoked")  # a flat answer, no names
+
+    # Wave 2 K2 finding 13: an ended session answers flat; only the owner's own off switches say why, while they last.
+
+    def revoke_as(self, reason: str) -> None:
+        MemberSession.objects.filter(pk=self.session.pk).update(revoked_at=timezone.now(), revoke_reason=reason)
+
+    def test_a_signed_out_token_learns_nothing_about_the_member_or_company(self) -> None:
+        self.revoke_as("signed_out")
+        Member.objects.filter(pk=self.c.member.pk).update(is_active=False)
+        User.objects.filter(pk=self.c.owner.pk).update(is_active=False)
+        MemberAppAccess.objects.create(member=self.c.member, enabled=False)
+        response = self.call(self.c.member_token)
+        self.assert_refused(response, "session_revoked")
+        self.assertNotIn("Ananya", response.json()["detail"])
+
+    def test_an_idle_token_answers_expired_before_any_state(self) -> None:
+        gone = timezone.now() - timedelta(days=IDLE_DAYS, minutes=1)
+        MemberSession.objects.filter(pk=self.session.pk).update(last_used_at=gone)
+        Member.objects.filter(pk=self.c.member.pk).update(is_active=False)
+        self.assert_refused(self.call(self.c.member_token), "session_expired")
+
+    def test_app_access_off_says_so_while_off_then_flat_once_back_on(self) -> None:
+        row = MemberAppAccess.objects.create(member=self.c.member, enabled=False)
+        self.revoke_as("app_access_off")
+        self.assert_refused(self.call(self.c.member_token), "app_access_off")
+        row.enabled = True
+        row.save()
+        self.assert_refused(self.call(self.c.member_token), "session_revoked")  # on again only allows signing in
+
+    def test_removed_member_says_so_while_removed(self) -> None:
+        Member.objects.filter(pk=self.c.member.pk).update(is_active=False)
+        self.revoke_as("member_inactive")
         self.assert_refused(self.call(self.c.member_token), "member_inactive")
+        Member.objects.filter(pk=self.c.member.pk).update(is_active=True)
+        self.assert_refused(self.call(self.c.member_token), "session_revoked")
 
     def test_last_used_is_written_at_most_every_five_minutes(self) -> None:
         stale = timezone.now() - TOUCH_EVERY - timedelta(seconds=5)

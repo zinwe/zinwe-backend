@@ -11,7 +11,13 @@ Rules:
 - a code is exactly 6 digits, not all one digit, not `123456` / `654321`;
 - step 1 issues and sends nothing for a listed email (same answer as always); step 2 compares the code in constant
   time, only for that email; 5 wrong codes in an hour lock that email for the rest of the hour;
-- every try is tracked (`member.review_login`, never the code) and the session records `signed_in_via = "review"`.
+- every try is tracked (`member.review_login`, never the code) and the session records `signed_in_via = "review"`;
+- removing an email from the setting ends its sessions too: the session check refuses a `review` session whose email
+  is no longer listed (`session_revoked`), so the review login never outlives the review.
+
+Accepted limits (demo accounts only): the lock is counted, not held, so tries racing in parallel on several workers
+can pass 5 by a few (the `review_login` throttle bounds them; the code space is 10^6); and a listed email never gets
+step 1's 429, so the reviewer email can be told apart from others.
 """
 from __future__ import annotations
 
@@ -86,8 +92,9 @@ def is_locked(email: str) -> bool:
     from z_analytics.models import Event
 
     since = timezone.now() - LOCK_WINDOW
-    rows = Event.objects.filter(name=EVENT, actor_email=(email or "").strip().lower(), created_at__gte=since)
-    wrong = sum(1 for props in rows.values_list("properties", flat=True)[:50] if (props or {}).get("ok") is False)
+    wrong = Event.objects.filter(
+        name=EVENT, actor_email=(email or "").strip().lower(), created_at__gte=since, properties__ok=False,
+    ).count()
     return wrong >= LOCK_AFTER
 
 

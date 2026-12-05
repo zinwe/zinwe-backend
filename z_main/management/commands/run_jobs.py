@@ -49,9 +49,9 @@ JOBS = (
     ("scheduled reports", send_scheduled_reports),  # FR-22: daily / weekly / monthly reports by email
     ("history clean-up", prune_history),
     ("chat clean-up", prune_chat),  # v1.4: team chat past each plan's chat_history_days + 30 days
-    ("chat files clean-up", prune_chat_files),
+    ("chat files clean-up", prune_chat_files),  # v1.5: chat files past 30 days marked (nothing on disk), unsent ones after 1 h
     # v1.7 BE-03: member sessions revoked / idle long ago, and company picks older than a day (core §8).
-    ("member sessions clean-up", prune_member_sessions),  # v1.5: chat files past 30 days marked (nothing on disk), unsent ones after 1 h
+    ("member sessions clean-up", prune_member_sessions),
     ("new version plan", make_version_plan),  # Thursday 03:00 IST: the week's feedback + issues -> plan, PDF to the founder
 )
 
