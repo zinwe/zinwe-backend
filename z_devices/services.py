@@ -378,7 +378,12 @@ def reply_from_member(
             Task.objects.filter(pk=about_task_id, owner_id=member.owner_id).filter(_for_member(member.pk))
             .exclude(kind=Task.Kind.PERSONAL, visibility=Task.Visibility.PRIVATE).first()
         )
-    about_todo = MemberTodo.objects.filter(pk=about_todo_id, member=member).first() if about_todo_id else None
+    about_todo = None
+    if about_todo_id and about_task is None:
+        # v1.7 (TASK-06): the to-do is a personal task (never a private one, L7); a pre-move id keeps its row too.
+        from .member_todos import about_todo_task
+
+        about_task, about_todo = about_todo_task(member.pk, about_todo_id, owner_side=False)
     message = Message.objects.create(
         owner_id=member.owner_id, member=member, sender=Message.Sender.MEMBER,
         title="", body=body, severity=Message.Severity.INFO,

@@ -1286,27 +1286,59 @@ class TaskListQuerySerializer(serializers.Serializer):
 
 
 class MemberTodoSerializer(serializers.Serializer):
-    """One to-do, for the member's Zinwe window and (read-only) the owner's dashboard."""
+    """
+    One to-do, for the member's Zinwe window and (read-only) the owner's dashboard: the legacy to-do JSON (contract tasks
+    9.2). Since v1.7 a to-do is a personal task (`Task(kind=personal)`, `member_todos.py`); the shape is unchanged:
+    `id` = the task id, `status` open / done (`progress` -> open), steps `{title, done}`, `updated_at` = the member's
+    clock (`client_updated_at`, X-18: old agents decide last-write-wins on it), `created_at` = the task's. Due times and
+    attachments are not shown to old agents.
+    """
 
     id = serializers.IntegerField(read_only=True)
-    client_id = serializers.CharField(read_only=True)
+    client_id = serializers.SerializerMethodField()
     member_id = serializers.IntegerField(read_only=True)
     member_name = serializers.CharField(source="member.name", read_only=True)
     title = serializers.CharField(read_only=True)
-    due_date = serializers.DateField(read_only=True, allow_null=True)
-    steps = serializers.JSONField(read_only=True)
-    status = serializers.CharField(read_only=True)
-    done_at = serializers.DateTimeField(read_only=True, allow_null=True)
+    due_date = serializers.SerializerMethodField()
+    steps = serializers.SerializerMethodField()
+    status = serializers.SerializerMethodField()
+    done_at = serializers.SerializerMethodField()
     created_at = serializers.DateTimeField(read_only=True)
-    updated_at = serializers.DateTimeField(read_only=True)
+    updated_at = serializers.SerializerMethodField()
     deleted = serializers.SerializerMethodField()
-    # v1.3.5 (F-17): chat lines about this to-do (its thread in the owner's chat).
+    # v1.3.5 (F-17): chat lines about this to-do (its thread in the owner's chat); since v1.7 lines `about_task` = it.
     talk_count = serializers.SerializerMethodField()
 
-    def get_deleted(self, obj: Any) -> bool:
+    def get_client_id(self, obj: Task) -> str:
+        return obj.client_id or ""
+
+    def get_due_date(self, obj: Task) -> str | None:
+        from .task_due import due_of
+
+        due = due_of(obj)
+        return due["date"] if due else None
+
+    def get_steps(self, obj: Task) -> list[dict[str, Any]]:
+        steps = sorted(obj.steps.all(), key=lambda s: (s.position, s.pk))
+        return [{"title": s.title, "done": s.done} for s in steps]
+
+    def get_status(self, obj: Task) -> str:
+        return MemberTodo.Status.DONE if obj.status == Task.Status.DONE else MemberTodo.Status.OPEN
+
+    def get_done_at(self, obj: Task) -> str | None:
+        if obj.status != Task.Status.DONE:
+            return None
+        person = next((p for p in obj.people.all() if p.member_id == obj.member_id), None)
+        at = (person.done_at if person is not None else None) or obj.status_changed_at
+        return serializers.DateTimeField().to_representation(at)
+
+    def get_updated_at(self, obj: Task) -> str:
+        return serializers.DateTimeField().to_representation(obj.client_updated_at or obj.updated_at)
+
+    def get_deleted(self, obj: Task) -> bool:
         return obj.deleted_at is not None
 
-    def get_talk_count(self, obj: Any) -> int:
+    def get_talk_count(self, obj: Task) -> int:
         n = getattr(obj, "talk_count", None)
         return n if n is not None else obj.talk.count()
 

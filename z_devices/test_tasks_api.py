@@ -434,9 +434,12 @@ class SyncL22Tests(ApiCase):
         self.as_member()
         gone = self.tombstones(changed_since=mark)
         self.assertEqual(set(gone), {task.pk})
-        self.assertEqual(gone[task.pk]["removed"], "taken")
-        self.assertTrue(gone[task.pk]["deleted"])
+        # C33 (L46): exactly {id, rev, kind, removed: true, reason, updated_at}; `reason` is a task.removed word.
+        self.assertEqual(set(gone[task.pk]), {"id", "rev", "kind", "removed", "reason", "updated_at"})
+        self.assertIs(gone[task.pk]["removed"], True)
+        self.assertEqual((gone[task.pk]["reason"], gone[task.pk]["kind"]), ("taken", "assigned"))
         self.assertGreater(gone[task.pk]["rev"], rev_before)
+        self.assertNotIn("deleted", gone[task.pk])  # `deleted` stays the personal-task delete flag
         self.assertNotIn("title", gone[task.pk])  # nothing of the task's content
         self.assertEqual(self.tombstones(), {})  # only on changed_since syncs
         self.as_member(self.karan_phone)
@@ -448,7 +451,7 @@ class SyncL22Tests(ApiCase):
         self.as_owner()
         self.ok(self.call("post", url(task.pk, "action/"), {"action": "reassign", "member_id": self.karan.pk}))
         self.as_member()
-        self.assertEqual(self.tombstones(changed_since=mark)[task.pk]["removed"], "unassigned")
+        self.assertEqual(self.tombstones(changed_since=mark)[task.pk]["reason"], "unassigned")
         self.assertEqual(self.tombstones(changed_since=mark, scope="personal"), {})
         self.as_owner()
         self.assertEqual(self.tombstones(changed_since=mark), {})  # the owner still sees it
@@ -461,9 +464,9 @@ class SyncL22Tests(ApiCase):
         mark = (timezone.now() - timedelta(seconds=1)).isoformat()
         self.ok(self.call("post", url(task.pk, "action/"), {"action": "undo"}))
         self.assertFalse(Task.objects.filter(pk=copy.pk).exists())
-        self.assertEqual(self.tombstones(changed_since=mark)[copy.pk]["removed"], "deleted")
+        self.assertEqual(self.tombstones(changed_since=mark)[copy.pk]["reason"], "deleted")
         self.as_member()
-        self.assertEqual(self.tombstones(changed_since=mark)[copy.pk]["removed"], "deleted")
+        self.assertEqual(self.tombstones(changed_since=mark)[copy.pk]["reason"], "deleted")
         self.as_member(self.karan_phone)
         self.assertEqual(self.tombstones(changed_since=mark), {})
 
@@ -613,6 +616,63 @@ class SyncWalkFixTests(ApiCase):
         self.assertEqual(list(body), ["changed_since"])
         recent = (timezone.now() - KEEP + timedelta(minutes=1)).isoformat()
         self.ok(self.call("get", API, changed_since=recent))
+
+
+class C33ContractTests(ApiCase):
+    """tasks C33 (DECISIONS L46-L48) as written: tombstone shape, changed_since rules (a)-(d)."""
+
+    def test_l46_a_removal_tombstone_is_exactly_the_c33_shape(self) -> None:
+        task = self.assigned()
+        mark = (timezone.now() - timedelta(seconds=1)).isoformat()
+        self.as_owner()
+        self.ok(self.call("post", url(task.pk, "action/"), {"action": "reassign", "member_id": self.karan.pk}))
+        self.as_member()
+        page = self.ok(self.call("get", API, changed_since=mark))
+        gone = [t for t in page["results"] if t.get("removed")]
+        self.assertEqual(len(gone), 1)
+        self.assertEqual(set(gone[0]), {"id", "rev", "kind", "removed", "reason", "updated_at"})
+        self.assertEqual((gone[0]["id"], gone[0]["kind"], gone[0]["removed"], gone[0]["reason"]),
+                         (task.pk, "assigned", True, "unassigned"))
+        self.assertIn(gone[0]["reason"], ("deleted", "unassigned", "taken"))  # the 8 task.removed words
+        self.assertIsNotNone(parse_datetime(gone[0]["updated_at"]))
+
+    def test_l46_a_deleted_personal_task_keeps_the_deleted_flag_not_removed(self) -> None:
+        self.as_member()
+        made = self.ok(self.call("post", API, {"title": "Gone soon", "who": {"me": True}}), 201)
+        mark = self.ok(self.call("get", API))["server_time"]
+        self.assertEqual(self.call("delete", url(made["id"])).status_code, 204)
+        rows = [t for t in self.ok(self.call("get", API, changed_since=mark))["results"] if t["id"] == made["id"]]
+        self.assertEqual(len(rows), 1)
+        self.assertIs(rows[0]["deleted"], True)
+        self.assertNotIn("removed", rows[0])
+
+    def test_l48b_older_than_90_days_answers_400_on_changed_since(self) -> None:
+        from .task_gone import KEEP
+
+        self.assertEqual(KEEP, timedelta(days=90))
+        self.as_member()
+        body = self.ok(self.call("get", API, changed_since=(timezone.now() - timedelta(days=91)).isoformat()), 400)
+        self.assertEqual(list(body), ["changed_since"])
+        self.assertIsInstance(body["changed_since"], list)
+        self.assertTrue(all(isinstance(m, str) and m for m in body["changed_since"]))
+
+    def test_l48d_other_filters_still_apply_on_a_delta(self) -> None:
+        mine = self.assigned(title="Asha's")
+        karans = self.assigned(title="Karan's", who={"member_ids": [self.karan.pk]})
+        self.as_owner()
+        mark = (timezone.now() - timedelta(seconds=1)).isoformat()
+        self.ok(self.call("patch", url(mine.pk), {"title": "Asha's, edited"}))
+        self.ok(self.call("patch", url(karans.pk), {"title": "Karan's, edited"}))
+        both = [t["id"] for t in self.ok(self.call("get", API, changed_since=mark))["results"]]
+        self.assertEqual(set(both), {mine.pk, karans.pk})
+        only = [t["id"] for t in self.ok(self.call("get", API, changed_since=mark, member=self.karan.pk))["results"]]
+        self.assertEqual(only, [karans.pk])
+        self.as_member()
+        own = self.personal(title="Mine")
+        assigned_only = self.ok(self.call("get", API, changed_since=mark, scope="assigned"))["results"]
+        self.assertNotIn(own.pk, [t["id"] for t in assigned_only])
+        personal_only = self.ok(self.call("get", API, changed_since=mark, scope="personal"))["results"]
+        self.assertEqual([t["id"] for t in personal_only], [own.pk])
 
 
 class RemovalPruneTests(ApiCase):

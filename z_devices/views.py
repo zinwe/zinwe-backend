@@ -19,7 +19,7 @@ from z_auth import entitlements as plan
 from z_main.client import get_client_ip
 
 from . import blocklists, member_todos, pictures, services, task_service, web_push, work_tasks
-from .models import AgentRelease, DeviceEvent, MemberTodo, Task, WorkLog
+from .models import AgentRelease, DeviceEvent, Task, WorkLog
 from .authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsDevice, IsOwner
 from .serializers import (
     BlockListSitesQuerySerializer,
@@ -582,10 +582,14 @@ class MemberMessageView(APIView):
             if about_task is None:
                 return Response({"about_task": ["That task wasn't found."]}, status=status.HTTP_400_BAD_REQUEST)
         if serializer.validated_data.get("about_todo"):
-            about_todo = MemberTodo.objects.filter(
-                pk=serializer.validated_data["about_todo"], member=member, deleted_at__isnull=True
-            ).first()
-            if about_todo is None:
+            # v1.7 (TASK-06): a to-do is a personal task; the id is read as its task id first (the legacy to-do JSON's
+            # `id`), else as a to-do from before the move. Only one the owner may read (D3), never a private one.
+            about_task, about_todo = member_todos.about_todo_task(
+                member.pk, serializer.validated_data["about_todo"], owner_side=True
+            )
+            if about_task is not None and not task_service.owner_visible(request.user).filter(pk=about_task.pk).exists():
+                about_task = about_todo = None
+            if about_task is None and about_todo is None:
                 return Response({"about_todo": ["That to-do wasn't found."]}, status=status.HTTP_400_BAD_REQUEST)
         from django.db import transaction
 
@@ -1409,7 +1413,10 @@ class DeviceTodoView(APIView):
             return refused
         serializer = MemberTodoSaveSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        todo, created = member_todos.save_todo(request.auth, client_id, serializer.validated_data)
+        try:
+            todo, created = member_todos.save_todo(request.auth, client_id, serializer.validated_data)
+        except member_todos.TodoRefused as exc:
+            return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
         return Response(
             MemberTodoSerializer(todo).data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK
         )
@@ -1421,7 +1428,10 @@ class DeviceTodoView(APIView):
             return refused
         serializer = MemberTodoDeleteSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        todo = member_todos.delete_todo(request.auth, client_id, serializer.validated_data["updated_at"])
+        try:
+            todo = member_todos.delete_todo(request.auth, client_id, serializer.validated_data["updated_at"])
+        except member_todos.TodoRefused as exc:
+            return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
         return Response(MemberTodoSerializer(todo).data)
 
 

@@ -1,0 +1,400 @@
+"""
+TASK-06 (v1.7, be-tasks D4): a member's to-dos live in `Task(kind=personal)`. Contract _v2/contracts/tasks.md 6.4,
+9.1 (migration C and the rolling-deploy items 1-5), 9.2, 9.4 T3/T4; DECISIONS D3.
+
+Two jobs share the rules here:
+
+1. The move (`move_todos`): every `MemberTodo` row becomes a personal task. Called by migration C
+   (`0035_tasks_v17_data`, historical models) and again by the post-switch deploy step `manage.py move_todos`
+   (real models). It is idempotent and safe to run any number of times:
+   - a row without `moved_to` MERGES into a personal task that already has the same (`member`, `client_id`) (X-16: an
+     old agent's PUT reached the new process between the restart and this step; that task keeps its `visibility`),
+     else it makes a new one with `visibility = owner_can_read` (D3: it existed under "the owner can read it");
+   - a row with `moved_to` whose `updated_at` (the member's clock) is newer than the task's `client_updated_at` is
+     applied again (the old process edited it during the deploy window);
+   - both use the to-do rules: last write wins by the member's clock, a delete wins over an edit of the same age or
+     older, a delete erases the member's words, a done older than the 5-minute window stays done;
+   - `Message` lines with `about_todo` set and `about_task` empty get `about_task` = the moved task (`about_todo` is
+     kept, contract 9.1 C part 3);
+   - the due pair (`due_date` / `due_time`) is derived from `due_at` where it doesn't belong to it (part 1; X-19 after
+     the switch, for rows an older process wrote in the window).
+2. The legacy to-do path of old Windows agents (`PUT/DELETE /api/devices/todos/<client_id>/`, `member_todos.py`)
+   applies the same `apply_*` functions to the personal task, so both paths agree byte for byte.
+
+Model classes are passed in (`Models`), never imported at the top, so migration C uses the historical models (9.4 T3):
+nothing here calls a model method, writes go through querysets, and `rev` is bumped explicitly (F-16), because a
+historical `Task` has no custom `save()`.
+
+Live events: run after the switch, the move must emit `task.upsert` (reason `moved`) for each task it made or changed
+(contract 9.1 item 3). z_live is not on this branch yet (D7 wires every task event), so `MoveResult.changed_ids` holds
+those ids for D7 to emit from; migration C emits nothing (no v1.7 client is connected yet).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Any, Iterable
+
+from django.db import IntegrityError, transaction
+from django.db.models import F, Q
+from django.utils import timezone
+
+from . import task_due
+
+# The to-do rules (member_todos.py before v1.7), unchanged.
+UNDO_WINDOW = timedelta(minutes=5)
+FUTURE_SLACK = timedelta(days=1)
+MAX_STEPS = 50
+
+PERSONAL = "personal"
+OWNER_CAN_READ = "owner_can_read"
+PRIVATE = "private"
+BY_MEMBER = "member"
+VIA_WINDOWS = "windows"
+TODO, PROGRESS, DONE = "todo", "progress", "done"
+BATCH = 500
+
+
+@dataclass
+class Models:
+    """The model classes the move works on: real ones, or a migration's historical ones (`apps.get_model`)."""
+
+    Task: Any
+    TaskPerson: Any
+    TaskStep: Any
+    TaskActivity: Any
+    MemberTodo: Any
+    Message: Any
+
+    @classmethod
+    def real(cls) -> "Models":
+        from .models import MemberTodo, Message, Task, TaskActivity, TaskPerson, TaskStep
+
+        return cls(Task, TaskPerson, TaskStep, TaskActivity, MemberTodo, Message)
+
+    @classmethod
+    def historical(cls, apps: Any) -> "Models":
+        def get(name: str) -> Any:
+            return apps.get_model("z_devices", name)
+
+        return cls(get("Task"), get("TaskPerson"), get("TaskStep"), get("TaskActivity"), get("MemberTodo"),
+                   get("Message"))
+
+
+@dataclass
+class Content:
+    """What an old agent says a to-do is: the PUT body, or a `MemberTodo` row's columns."""
+
+    title: str
+    due_date: date | None
+    steps: list[dict[str, Any]]
+    done: bool
+
+
+def when(at: datetime, now: datetime | None = None) -> datetime:
+    """A PC whose clock runs far ahead can't win for ever: a time beyond FUTURE_SLACK counts as now."""
+    now = now or timezone.now()
+    return now if at > now + FUTURE_SLACK else at
+
+
+def content_of(row: Any) -> Content:
+    steps = [s for s in (row.steps or []) if isinstance(s, dict)]
+    return Content(row.title or "", row.due_date, steps, row.status == "done")
+
+
+# --- Reading a personal task the way an old agent knows a to-do -----------------------------------------------
+
+
+def done_at_of(M: Models, task: Any) -> datetime | None:
+    """When the to-do became done (the member's `TaskPerson.done_at`, else the status time); None when not done."""
+    if task.status != DONE:
+        return None
+    person = M.TaskPerson.objects.filter(task_id=task.pk, member_id=task.member_id).first()
+    return (person.done_at if person is not None else None) or task.status_changed_at
+
+
+# --- Applying a to-do write to a personal task ----------------------------------------------------------------
+
+
+@dataclass
+class Applied:
+    """What `apply_save` / `apply_delete` changed (nothing = `changed` False)."""
+
+    changed: bool = False
+    status_from: str = ""
+    status_to: str = ""
+
+
+def _set_steps(M: Models, task: Any, steps: list[dict[str, Any]], member_id: int, at: datetime) -> bool:
+    """
+    The to-do's steps replace the checklist. A step is matched by title (first unused one with that title), so its
+    tick, who ticked it and when are kept (contract 9.2). True when the checklist changed.
+    """
+    existing = list(M.TaskStep.objects.filter(task_id=task.pk).order_by("position", "id"))
+    used: set[int] = set()
+    keep: list[tuple[Any, str, bool, int]] = []
+    for item in steps[:MAX_STEPS]:
+        title = str(item.get("title") or "").strip()[:200]
+        if not title:
+            continue
+        done = bool(item.get("done"))
+        step = next((s for s in existing if s.title == title and s.pk not in used), None)
+        if step is not None:
+            used.add(step.pk)
+        keep.append((step, title, done, len(keep)))
+    changed = False
+    gone = [s.pk for s in existing if s.pk not in used]
+    if gone:
+        M.TaskStep.objects.filter(pk__in=gone).delete()
+        changed = True
+    for step, title, done, position in keep:
+        if step is None:
+            M.TaskStep.objects.create(task_id=task.pk, title=title, done=done, position=position,
+                                      done_by_id=member_id if done else None, done_at=at if done else None)
+            changed = True
+            continue
+        fields: dict[str, Any] = {}
+        if step.position != position:
+            fields["position"] = position
+        if step.done != done:
+            fields.update(done=done, done_by_id=member_id if done else None, done_at=at if done else None)
+        if fields:
+            M.TaskStep.objects.filter(pk=step.pk).update(**fields)
+            changed = True
+    return changed
+
+
+def _due_fields(task: Any, due_date: date | None, owner: Any = None) -> dict[str, Any]:
+    """A to-do knows a day only: the same day keeps the task's time (a phone may have set one), a new day has none."""
+    due_time = task.due_time if (due_date is not None and due_date == task.due_date) else None
+    return {"due_date": due_date, "due_time": due_time if due_date is not None else None,
+            "due_at": task_due.compose(due_date, due_time, owner)}
+
+
+def _person(M: Models, task: Any) -> Any:
+    person = M.TaskPerson.objects.filter(task_id=task.pk, member_id=task.member_id).first()
+    if person is None:
+        person = M.TaskPerson.objects.create(task_id=task.pk, member_id=task.member_id, position=0,
+                                             seen_at=task.created_at)
+    return person
+
+
+def _save_task(M: Models, task: Any, fields: dict[str, Any], now: datetime) -> None:
+    """One queryset write: `updated_at` moves and `rev` goes up (F-16; a historical model has no custom save)."""
+    M.Task.objects.filter(pk=task.pk).update(**fields, updated_at=now, rev=F("rev") + 1)
+    for name, value in fields.items():
+        setattr(task, name, value)
+
+
+def apply_save(M: Models, task: Any, content: Content, at: datetime, now: datetime) -> Applied:
+    """
+    An edit of the to-do (PUT, or a moved row's columns). Nothing changes unless `at` (the member's clock) is newer
+    than the task's `client_updated_at`. A done task turned back to open later than UNDO_WINDOW after its done stays
+    done (the write's other fields still apply). An edit after a delete brings the task back (the PC's Undo).
+    """
+    if task.client_updated_at is not None and at <= task.client_updated_at:
+        return Applied()
+    person = _person(M, task)
+    was = task.status
+    done_at = (person.done_at or task.status_changed_at) if was == DONE else None
+    done = content.done
+    if was == DONE and not done and done_at is not None and at > done_at + UNDO_WINDOW:
+        done = True  # locked: done stays done (and keeps its done time)
+    _set_steps(M, task, content.steps, task.member_id, at)
+    any_ticked = M.TaskStep.objects.filter(task_id=task.pk, done=True).exists()
+    status = DONE if done else (PROGRESS if any_ticked else TODO)
+    fields: dict[str, Any] = {
+        "title": content.title[:200], "client_updated_at": at, "deleted_at": None,
+        **_due_fields(task, content.due_date),
+    }
+    if status != was:
+        fields.update(status=status, status_changed_at=now, status_changed_by=BY_MEMBER)
+    _save_task(M, task, fields, now)
+    new_done_at = (done_at or at) if done else None
+    if person.done_at != new_done_at:
+        M.TaskPerson.objects.filter(pk=person.pk).update(done_at=new_done_at, seen_at=person.seen_at or now)
+    return Applied(True, was, status)
+
+
+def apply_delete(M: Models, task: Any, at: datetime, now: datetime) -> Applied:
+    """
+    A delete of the to-do. The member's words go (title, note, day, steps); the task stays as a tombstone so every PC
+    of the member, and `changed_since` syncs, learn of it. A delete wins over an edit of the same age or older; an
+    older delete, or the same delete again, changes nothing.
+    """
+    last = task.client_updated_at
+    if last is not None and (at < last or (task.deleted_at is not None and at == last)):
+        return Applied()
+    M.TaskStep.objects.filter(task_id=task.pk).delete()
+    _save_task(M, task, {"deleted_at": at, "client_updated_at": at, "title": "", "note": "", "due_date": None,
+                         "due_time": None, "due_at": None}, now)
+    return Applied(True, task.status, task.status)
+
+
+def create_personal(M: Models, *, owner_id: int, member_id: int, client_id: str, content: Content | None,
+                    at: datetime, now: datetime, visibility: str, deleted_at: datetime | None = None,
+                    created_at: datetime | None = None, done_at: datetime | None = None) -> Any:
+    """
+    A new personal task from a to-do: `private` when an old agent makes it through the legacy PUT after the switch
+    (D3, contract 4.1), `owner_can_read` when the move makes it from a `MemberTodo` row. `content` None = a delete of
+    an id never seen (an empty tombstone, as the old table kept one).
+    """
+    content = content or Content("", None, [], False)
+    done = content.done and deleted_at is None
+    any_ticked = any(bool(s.get("done")) for s in content.steps if str(s.get("title") or "").strip())
+    status = DONE if done else (PROGRESS if any_ticked else TODO)
+    task = M.Task(
+        owner_id=owner_id, member_id=member_id, title=content.title[:200], status=status,
+        status_changed_at=(done_at or at) if done else now, status_changed_by=BY_MEMBER,
+        kind=PERSONAL, visibility=visibility, created_by=BY_MEMBER, created_by_member_id=member_id,
+        created_via=VIA_WINDOWS, client_id=client_id, client_updated_at=at, deleted_at=deleted_at,
+        due_date=content.due_date, due_time=None, due_at=task_due.compose(content.due_date, None),
+    )
+    task.save()
+    if created_at is not None:  # auto_now_add: the to-do's own creation time is kept for TASK-01's order
+        M.Task.objects.filter(pk=task.pk).update(created_at=created_at)
+        task.created_at = created_at
+    M.TaskPerson.objects.create(task_id=task.pk, member_id=member_id, position=0, seen_at=created_at or now,
+                                done_at=(done_at or at) if done else None)
+    if deleted_at is None:
+        _set_steps(M, task, content.steps, member_id, at)
+    M.TaskActivity.objects.create(task_id=task.pk, at=created_at or now, by=BY_MEMBER, member_id=member_id,
+                                  action="created")
+    return task
+
+
+# --- The move ---------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class MoveResult:
+    created: int = 0
+    merged: int = 0
+    reapplied: int = 0
+    relinked: int = 0
+    healed: int = 0
+    # Tasks made or changed (D7 emits `task.upsert` reason `moved` for these when run after the switch).
+    changed_ids: list[int] = field(default_factory=list)
+
+    def summary(self) -> str:
+        return (f"{self.created} to-do(s) moved, {self.merged} merged into a task made since, {self.reapplied} "
+                f"edited again, {self.relinked} chat line(s) linked, {self.healed} due date(s) re-derived")
+
+
+def _apply_row(M: Models, task: Any, row: Any, now: datetime) -> Applied:
+    at = when(row.updated_at, now)
+    if row.deleted_at is not None:
+        return apply_delete(M, task, at, now)
+    return apply_save(M, task, content_of(row), at, now)
+
+
+def _move_one(M: Models, row: Any, now: datetime, result: MoveResult) -> None:
+    with transaction.atomic():
+        row = M.MemberTodo.objects.select_for_update().get(pk=row.pk)
+        if row.moved_to_id is not None:
+            task = M.Task.objects.select_for_update().filter(pk=row.moved_to_id).first()
+            if task is None:  # its task is gone (never by the app): move it again
+                M.MemberTodo.objects.filter(pk=row.pk).update(moved_to=None)
+                row.moved_to_id = None
+            else:
+                last = task.client_updated_at
+                if last is None or row.updated_at > last:
+                    if _apply_row(M, task, row, now).changed:
+                        result.reapplied += 1
+                        result.changed_ids.append(task.pk)
+                return
+        same = M.Task.objects.select_for_update().filter(member_id=row.member_id, client_id=row.client_id).first()
+        if same is not None:  # X-16: merge, never a second insert (unique member + client_id)
+            if same.kind == PERSONAL:
+                _apply_row(M, same, row, now)
+                M.MemberTodo.objects.filter(pk=row.pk).update(moved_to=same.pk)
+                result.merged += 1
+                result.changed_ids.append(same.pk)
+            # An assigned task holding this id (an owner's create with the same random id): leave the row unmoved.
+            return
+        at = when(row.updated_at, now)
+        task = create_personal(
+            M, owner_id=row.owner_id, member_id=row.member_id, client_id=row.client_id,
+            content=content_of(row) if row.deleted_at is None else None, at=at, now=now, visibility=OWNER_CAN_READ,
+            deleted_at=row.deleted_at, created_at=row.created_at, done_at=row.done_at,
+        )
+        M.MemberTodo.objects.filter(pk=row.pk).update(moved_to=task.pk)
+        result.created += 1
+        result.changed_ids.append(task.pk)
+
+
+def relink_lines(M: Models) -> int:
+    """Chat lines about a moved to-do (`about_todo` set, `about_task` empty) get `about_task` = its task."""
+    n = 0
+    lines = (M.Message.objects.filter(about_todo__isnull=False, about_task__isnull=True,
+                                      about_todo__moved_to__isnull=False)
+             .values_list("pk", "about_todo__moved_to"))
+    by_task: dict[int, list[int]] = {}
+    for pk, task_id in lines.iterator():
+        by_task.setdefault(task_id, []).append(pk)
+    for task_id, pks in by_task.items():
+        n += M.Message.objects.filter(pk__in=pks, about_task__isnull=True).update(about_task_id=task_id)
+    return n
+
+
+def heal_due_pairs(M: Models, batch: int = BATCH) -> int:
+    """Part 1 / X-19: the due pair re-derived from `due_at` wherever it doesn't belong to it (no rev: `due` is read
+    from `due_at` already, so no client sees a change)."""
+    n = 0
+    qs = M.Task.objects.filter(Q(due_at__isnull=False) | Q(due_date__isnull=False)).order_by("pk")
+    last = 0
+    while True:
+        rows = list(qs.filter(pk__gt=last).only("pk", "due_at", "due_date", "due_time")[:batch])
+        if not rows:
+            return n
+        last = rows[-1].pk
+        for task in rows:
+            if task_due.heal(task):
+                M.Task.objects.filter(pk=task.pk).update(due_date=task.due_date, due_time=task.due_time)
+                n += 1
+
+
+def _pending(M: Models) -> Iterable[Any]:
+    """Rows to look at: not moved yet, or moved but newer (by the member's clock) than their task."""
+    return (M.MemberTodo.objects.filter(Q(moved_to__isnull=True)
+                                        | Q(updated_at__gt=F("moved_to__client_updated_at"))
+                                        | Q(moved_to__client_updated_at__isnull=True))
+            .order_by("pk"))
+
+
+def move_todos(M: Models | None = None, *, now: datetime | None = None, batch: int = BATCH) -> MoveResult:
+    """
+    The idempotent to-do move (contract 9.1 items 1-2). Each row in its own transaction (a failure leaves every row
+    before it moved; running again picks up from there). A second run with nothing new changes nothing.
+    """
+    M = M or Models.real()
+    now = now or timezone.now()
+    result = MoveResult()
+    result.healed = heal_due_pairs(M, batch)
+    last = 0
+    while True:
+        rows = list(_pending(M).filter(pk__gt=last)[:batch])
+        if not rows:
+            break
+        last = rows[-1].pk
+        for row in rows:
+            try:
+                _move_one(M, row, now, result)
+            except IntegrityError:
+                # A legacy PUT made the same (member, client_id) task between our look and our insert: merge on
+                # the next look (this run, once more).
+                _move_one(M, row, now, result)
+    result.relinked = relink_lines(M)
+    result.changed_ids = sorted(set(result.changed_ids))
+    return result
+
+
+def unmove(M: Models) -> int:
+    """Migration C's reverse: delete the personal tasks the move made (`owner_can_read`, from a to-do), clear
+    `moved_to`. Tasks merged into a `private` one made by the new process are kept (only their link goes)."""
+    ids = list(M.MemberTodo.objects.filter(moved_to__isnull=False, moved_to__visibility=OWNER_CAN_READ)
+               .values_list("moved_to", flat=True))
+    M.Message.objects.filter(about_task_id__in=ids, about_todo__isnull=False).update(about_task=None)
+    M.MemberTodo.objects.filter(moved_to__isnull=False).update(moved_to=None)
+    deleted, _ = M.Task.objects.filter(pk__in=ids, kind=PERSONAL).delete()
+    return deleted

@@ -19,7 +19,7 @@ from rest_framework.test import APIClient
 
 from z_auth.models import User
 
-from .models import Device, Member, Message, MemberTodo, Task, TaskActivity, TaskPerson, TaskStep
+from .models import Device, Member, Message, Task, TaskActivity, TaskPerson, TaskStep
 from .owner_feed import feed
 from .task_undo import TASK_KEYS, UNDO_WINDOW
 from .test_member_todos import todo_url
@@ -359,7 +359,10 @@ class TodoLockTests(UndoCase):
         self.put(done_at, status="done")
         body = self.put(done_at + timedelta(minutes=6), status="open", title="Call Karan back").json()
         self.assertEqual((body["status"], body["title"]), ("done", "Call Karan back"))
-        self.assertEqual(MemberTodo.objects.get().done_at, done_at)
+        # v1.7 (TASK-06): the to-do is a personal task; its done time is the member's TaskPerson.done_at.
+        task = Task.objects.get(kind=Task.Kind.PERSONAL)
+        self.assertEqual(task.people.get().done_at, done_at)
+        self.assertEqual(datetime.fromisoformat(body["done_at"].replace("Z", "+00:00")), done_at)
 
     def test_reopen_inside_5_minutes_works(self) -> None:
         start = (timezone.now() - timedelta(minutes=10)).replace(microsecond=0)

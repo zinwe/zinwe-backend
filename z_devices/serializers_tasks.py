@@ -69,8 +69,12 @@ def v2_context(request: Any, viewer_member_id: int | None, tasks: list[Task]) ->
 
 
 def removal_json(row: TaskRemoval) -> dict[str, Any]:
-    """A removal tombstone (L22 b): the task left this caller's set without a delete. Same `id` as the task."""
-    return {"id": row.task_id, "rev": row.rev, "kind": row.kind, "deleted": True, "removed": row.reason,
+    """
+    A removal tombstone (L22 b): the task left this caller's set without a delete. Same `id` as the task. Shape frozen
+    by tasks C33 (DECISIONS L46): `{id, rev, kind, removed: true, reason, updated_at}`, `reason` in the 8 `task.removed`
+    words (deleted / unassigned / taken). No `deleted` key: that stays the personal-task delete flag of the Task JSON.
+    """
+    return {"id": row.task_id, "rev": row.rev, "kind": row.kind, "removed": True, "reason": row.reason,
             "updated_at": _iso(row.at)}
 
 

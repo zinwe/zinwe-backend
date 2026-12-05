@@ -727,6 +727,12 @@ def _create_personal(actor: Actor, *, title: Any, who: Any, note: Any, due: Any,
     fields = {**_check_source(actor, source), "created_via": _clean_via(actor, created_via)}
     if client_id is not None and Task.objects.filter(member=member, client_id=client_id).exists():
         raise TaskRefused("That task id is already used.", field="client_id")
+    if client_id is None:
+        # TASK-06 (contract 9.2): old agents know a to-do by its client id only (they drop one without), so a personal
+        # task made without one gets a server id, `s` + 31 hex characters, kept for good.
+        from .member_todos import server_client_id
+
+        client_id = server_client_id()
     now = timezone.now()
     try:
         with transaction.atomic():
