@@ -422,7 +422,7 @@ def reset_password(email: str, code: str, new_password: str) -> User:
         user.set_password(new_password)
         user.save(update_fields=["password"])
         _mark_email_verified(user)
-        Token.objects.filter(user=user).delete()
+        _revoke_owner_tokens(user, "password_changed")
         update_last_login(None, user)
         transaction.on_commit(lambda: track("auth.password_reset", {}, actor_email=user.email, ref=user))
         transaction.on_commit(lambda: send_password_changed(user, via_reset=True))
@@ -450,7 +450,7 @@ def change_password(user: User, current_password: str, new_password: str) -> Use
     with transaction.atomic():
         user.set_password(new_password)
         user.save(update_fields=["password"])
-        Token.objects.filter(user=user).delete()
+        _revoke_owner_tokens(user, "password_changed")
         transaction.on_commit(lambda: track("auth.password_changed", {}, actor_email=user.email, ref=user))
         transaction.on_commit(lambda: send_password_changed(user, via_reset=False))
     return user
@@ -495,12 +495,20 @@ def get_token(user: User) -> str:
     return token.key
 
 
+def _revoke_owner_tokens(user: User, reason: str, tokens: Any = None) -> None:
+    """Delete owner API tokens through `z_apps.revoke` (v1.7 BE-03, core §4.4), so their live sockets close too."""
+    from z_apps import revoke
+
+    revoke.owner_tokens(user, reason, tokens)
+
+
+@transaction.atomic
 def logout(user: User, token: Any) -> None:
     """Delete the token used for this request (or all the user's tokens for session auth)."""
     if isinstance(token, Token):
-        token.delete()
+        _revoke_owner_tokens(user, "signed_out", Token.objects.filter(pk=token.pk))
     else:
-        Token.objects.filter(user=user).delete()
+        _revoke_owner_tokens(user, "signed_out")
 
 
 # --- Plans ------------------------------------------------------------------

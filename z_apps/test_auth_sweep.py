@@ -24,7 +24,18 @@ Rules for a member route (M, M0, T·D·M, T·M), each one failing the sweep when
   member prefixes;
 - a member call is throttled only by `MemberScopedThrottle`: DRF's `ScopedRateThrottle` / `UserRateThrottle` key on
   `request.user.pk`, which is None for every `MemberPrincipal`, so all members of all companies would share one bucket;
-- on `T·D·M` a PC without a member is refused; on `T·M` every PC token is refused.
+- on `T·D·M` a PC without a member is refused; on `T·M` every PC token is refused;
+- a member session that hasn't accepted the current member notice gets 403 `consent_required`, except on the routes
+  core §4.5 keeps open (`CONSENT_EXEMPT`).
+
+K2 (DECISIONS L25) adds the other kinds of member-api T-AUTH, as path lists checked against the real views:
+- `DEVICE_ONLY` (only a PC token works: owner `Token`, owner cookie and staff `Token` are refused) and
+  `DEVICE_OR_OWNER` (the legacy mixed task / to-do / leave views: PC or owner). Any other `/api/devices/*` route is
+  owner-only: a PC token is refused there. A view that takes `DeviceTokenAuthentication` but is in neither list, or a
+  listed path whose view doesn't take it, fails the sweep;
+- staff routes (`STAFF_PREFIXES` + `STAFF_PATHS`): only a staff `Token` gets in; an ordinary owner (token or cookie),
+  a PC and a member are refused. A view with `IsAdminUser` outside the staff list, or a staff-listed view without it,
+  fails the sweep.
 """
 from __future__ import annotations
 
@@ -48,14 +59,23 @@ from z_auth.models import User
 from z_devices.models import Device, Member
 
 from . import _probe
-from ._testing import Company, make_company, member_tokens_that_fail
+from ._testing import Company, make_company, make_session, member_tokens_that_fail
 from .authentication import IsMemberActor, IsMemberApp, MemberPrincipal, MemberScopedThrottle, MemberTokenAuthentication
 from .models import MemberSession
 
 # member-api §3, route by route (path as Django prints the pattern) -> auth code (member-api §2.1).
 ROUTE_KINDS: dict[str, str] = {
-    # Rows land here with the lane that builds them, e.g. (K2) "api/member/auth/code/": "Pub",
-    # "api/member/auth/logout/": "M0", "api/member/me/": "M"; (K7) "api/push/device/": "T·M", ...
+    # K2: sign-in and sessions (member-api S1–S9). Later lanes add theirs in the same PR, e.g.
+    # "api/live/ticket/": "T·D·M" (K3), "api/push/device/": "T·M" (K7).
+    "api/member/auth/code/": "Pub",
+    "api/member/auth/verify/": "Pub",
+    "api/member/auth/select/": "Pub",
+    "api/member/auth/logout/": "M0",
+    "api/member/me/": "M",
+    "api/member/sessions/": "M",
+    "api/member/sessions/sign-out-all/": "M",
+    "api/member/sessions/<uuid:session_id>/": "M",
+    "api/member/consent/": "M",
     # be-tasks D3 (member-api T1, T2, T3 without place, T5): the one task API.
     "api/tasks/": "T·D·M",
     "api/tasks/<int:task_id>/": "T·D·M",
@@ -79,11 +99,69 @@ def _task_of(company: Company) -> dict[str, Any]:
 
 # Path kwargs for a member route with ids: filled from company A, so company B's member must get 404 (T-AUTH).
 ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
+    "api/member/sessions/<uuid:session_id>/": lambda c: {
+        "session_id": MemberSession.objects.filter(member=c.member).order_by("created_at").first().pk
+    },
     "api/tasks/<int:task_id>/": _task_of,
     "api/tasks/<int:task_id>/action/": _task_of,
     "api/tasks/<int:task_id>/chat/": _task_of,
     "api/tasks/<int:task_id>/chat/read/": _task_of,
 }
+# core §4.5: the member routes that stay open while a session hasn't accepted the current notice (path -> methods).
+CONSENT_EXEMPT: dict[str, set[str]] = {
+    "api/member/me/": {"get"},
+    "api/member/consent/": {"post"},
+    "api/member/auth/logout/": {"post"},
+    "api/member/sessions/": {"get"},
+    "api/member/sessions/<uuid:session_id>/": {"delete"},
+    "api/member/sessions/sign-out-all/": {"post"},
+    "api/app/version/": {"get"},
+    "api/push/device/": {"delete"},
+}
+
+# L25: the PC routes. Only a PC token (`IsDevice`): the Windows app's own calls.
+DEVICE_ONLY: set[str] = {
+    "api/devices/heartbeat/",
+    "api/devices/me/picture/",
+    "api/devices/todos/<str:client_id>/",
+    "api/devices/chat/",
+    "api/devices/chat/direct/",
+    "api/devices/chat/people/",
+    "api/devices/chat/<int:conversation_id>/",
+    "api/devices/chat/<int:conversation_id>/messages/",
+    "api/devices/chat/<int:conversation_id>/messages/<int:line_id>/",
+    "api/devices/chat/<int:conversation_id>/read/",
+    "api/devices/chat/<int:conversation_id>/report/",
+    "api/devices/chat/files/",
+    "api/devices/chat/files/serve-ticket/",
+    "api/devices/chat/files/shared/",
+    "api/devices/chat/files/<uuid:file_id>/",
+    "api/devices/chat/files/<uuid:file_id>/stop/",
+    "api/devices/chat/files/<uuid:file_id>/ticket/",
+    "api/devices/chat/files/<uuid:file_id>/thumb/",
+    "api/devices/messages/",
+    "api/devices/messages/read/",
+    "api/devices/feedback/",
+    "api/devices/issues/",
+    "api/devices/releases/<int:pk>/download/",
+    "api/devices/policy/current/",
+    "api/devices/policy/blocklist/",
+    "api/devices/events/upload/",
+    "api/devices/metrics/upload/",
+}
+# The legacy mixed views (`IsOwnerOrDevice`, tasks R3): a PC or the owner, never a member.
+DEVICE_OR_OWNER: set[str] = {
+    "api/devices/todos/",
+    "api/devices/tasks/",
+    "api/devices/tasks/<int:task_id>/",
+    "api/devices/tasks/<int:task_id>/action/",
+    "api/devices/tasks/<int:task_id>/chat/",
+    "api/devices/tasks/<int:task_id>/chat/read/",
+    "api/devices/leave/",
+}
+# L25: the staff routes (`IsAdminUser`): the admin console and the analytics summary.
+STAFF_PREFIXES = ("api/admin/",)
+STAFF_PATHS: set[str] = {"api/analytics/summary/"}
 
 MEMBER_KINDS = {"M", "M0", "T·D·M", "T·M"}
 MEMBER_ONLY_KINDS = {"M", "M0"}
@@ -142,6 +220,22 @@ def walk(patterns: list[Any], prefix: str = "", names: dict[str, Any] | None = N
 
 
 @dataclass
+class Classes:
+    """The non-member route kinds (L25). `None` in the Sweep = not checked (the engine tests on `_probe`)."""
+
+    device_only: set[str]
+    device_or_owner: set[str]
+    staff_prefixes: tuple[str, ...]
+    staff_paths: set[str]
+
+    def is_staff(self, path: str) -> bool:
+        return path.startswith(self.staff_prefixes) or path in self.staff_paths
+
+
+REAL_CLASSES = Classes(DEVICE_ONLY, DEVICE_OR_OWNER, STAFF_PREFIXES, STAFF_PATHS)
+
+
+@dataclass
 class Outcome:
     admitted: bool
     user: Any = None
@@ -167,9 +261,13 @@ class Sweep:
     """The engine: run against the real URLconf by the tests below, and against `_probe` to prove it catches leaks."""
 
     def __init__(self, routes: list[Route], kinds: dict[str, str], ids: dict[str, Callable[[Company], dict]],
-                 a: Company, b: Company, staff_token: str, failing: dict[str, tuple[str, str]]) -> None:
+                 a: Company, b: Company, staff_token: str, failing: dict[str, tuple[str, str]],
+                 no_consent_token: str, classes: Classes | None = None,
+                 consent_exempt: dict[str, set[str]] | None = None) -> None:
         self.routes, self.kinds, self.ids = routes, kinds, ids
         self.a, self.b, self.staff_token, self.failing = a, b, staff_token, failing
+        self.no_consent_token, self.classes = no_consent_token, classes
+        self.consent_exempt = CONSENT_EXEMPT if consent_exempt is None else consent_exempt
         self.factory = APIRequestFactory()
         self.problems: list[str] = []
 
@@ -187,6 +285,7 @@ class Sweep:
             "bare_device": (f"Device {a.bare_device_token}", None),
             "member": (f"Member {a.member_token}", None),
             "member_other": (f"Member {self.b.member_token}", None),
+            "member_no_consent": (f"Member {self.no_consent_token}", None),
         }
         for kind, (token, _code) in self.failing.items():
             out[kind] = (f"Member {token}", None)
@@ -232,6 +331,23 @@ class Sweep:
             if response.status_code != 401 or got.get("code") != code:
                 self.problems.append(f"{label}: {method.upper()} {route.path} -> {response.status_code} {got!r}, "
                                      f"wanted 401 code={code}")
+
+    def consent_refused(self, method: str, route: Route, header: str | None, kwargs: dict[str, Any]) -> None:
+        """A member who hasn't accepted the current notice: 403 `consent_required` (core §4.5)."""
+        out = self.admit(method, route, header, None, kwargs)
+        if out.admitted:
+            self.problems.append(f"member_no_consent: {method.upper()} {route.path} admitted a member who hasn't "
+                                 f"accepted the member notice")
+            return
+        response = self.dispatch(method, route, header, None, kwargs)
+        got = getattr(response, "data", {}) or {}
+        if response.status_code != 403 or got.get("code") != "consent_required":
+            self.problems.append(f"member_no_consent: {method.upper()} {route.path} -> {response.status_code} "
+                                 f"{got!r}, wanted 403 code=consent_required")
+
+    def admitted(self, label: str, method: str, route: Route, out: Outcome) -> None:
+        if not out.admitted:
+            self.problems.append(f"{label}: {method.upper()} {route.path} refused ({out.error!r})")
 
     def not_found(self, label: str, method: str, route: Route, header: str | None, user: Any,
                   kwargs: dict[str, Any]) -> None:
@@ -298,10 +414,40 @@ class Sweep:
         for path in self.kinds:
             if path not in seen:
                 self.problems.append(f"ROUTE_KINDS lists {path}, which is not a route")
+        if self.classes is not None:
+            self.static_classes(seen)
+
+    def static_classes(self, seen: set[str]) -> None:
+        """L25: every PC route and every staff route is in its list, and every listed path is that kind."""
+        from rest_framework.permissions import IsAdminUser
+
+        from z_devices.authentication import DeviceTokenAuthentication
+
+        c = self.classes
+        assert c is not None
+        device_listed = c.device_only | c.device_or_owner
+        for route in self.routes:
+            if route.cls is None:
+                continue
+            view = route.cls(**getattr(route.callback, "view_initkwargs", {}))
+            takes_device = any(isinstance(a, DeviceTokenAuthentication) for a in view.get_authenticators())
+            if takes_device and self.kinds.get(route.path) not in MEMBER_KINDS and route.path not in device_listed:
+                self.problems.append(f"{route.path}: takes a PC token but is in neither DEVICE_ONLY nor "
+                                     f"DEVICE_OR_OWNER")
+            if route.path in device_listed and not takes_device:
+                self.problems.append(f"{route.path}: listed as a PC route but takes no PC token")
+            staff_view = IsAdminUser in permission_types(view.get_permissions())
+            if staff_view and not c.is_staff(route.path):
+                self.problems.append(f"{route.path}: a staff view (IsAdminUser) outside the staff path lists")
+            if c.is_staff(route.path) and not staff_view:
+                self.problems.append(f"{route.path}: on the staff path list but not an IsAdminUser view")
+        for path in sorted(device_listed | c.staff_paths):
+            if path not in seen:
+                self.problems.append(f"{path}: listed as a PC or staff route, but it is not a route")
 
     def dynamic(self) -> None:
         creds = self.creds()
-        member_kinds = ["member", "member_other", *self.failing]
+        member_kinds = ["member", "member_other", "member_no_consent", *self.failing]
         for route in self.routes:
             if route.cls is None:
                 continue
@@ -327,6 +473,10 @@ class Sweep:
                 else:
                     if not outcomes["member"].admitted:
                         self.problems.append(f"member: {method.upper()} {route.path} refused a valid member")
+                    if method in self.consent_exempt.get(route.path, set()):
+                        self.admitted("member_no_consent", method, route, outcomes["member_no_consent"])
+                    else:
+                        self.consent_refused(method, route, creds["member_no_consent"][0], kwargs)
                     for k, (_token, code) in self.failing.items():
                         self.refused(k, method, route, *creds[k], kwargs, code=code)
                     if fill:
@@ -353,6 +503,30 @@ class Sweep:
                 if route.path.startswith("api/admin/") and outcomes["owner_token"].admitted and not anon.admitted:
                     self.problems.append(f"owner_token: {method.upper()} {route.path} admitted a non-staff owner")
 
+                if self.classes is not None and not anon.admitted:
+                    self.dynamic_classes(method, route, creds, outcomes, kwargs)
+
+    def dynamic_classes(self, method: str, route: Route, creds: dict[str, tuple[str | None, Any]],
+                        outcomes: dict[str, Outcome], kwargs: dict[str, Any]) -> None:
+        """L25: who gets into PC-only, legacy mixed, owner-only `/api/devices/*` and staff routes."""
+        c = self.classes
+        assert c is not None
+        path = route.path
+        if path in c.device_only:
+            self.admitted("device", method, route, outcomes["device"])
+            for k in ("owner_token", "owner_session", "staff_token"):
+                self.refused(k, method, route, *creds[k], kwargs)
+        elif path in c.device_or_owner:
+            for k in ("device", "owner_token"):
+                self.admitted(k, method, route, outcomes[k])
+        elif path.startswith("api/devices/") and self.kinds.get(path) not in MEMBER_KINDS:
+            for k in ("device", "bare_device"):  # owner-only: a PC token never gets in
+                self.refused(k, method, route, *creds[k], kwargs)
+        if c.is_staff(path):
+            self.admitted("staff_token", method, route, outcomes["staff_token"])
+            for k in ("owner_token", "owner_session", "device", "bare_device"):
+                self.refused(k, method, route, *creds[k], kwargs)
+
     def run(self) -> list[str]:
         self.static()
         self.dynamic()
@@ -367,9 +541,13 @@ class _SweepCase(TestCase):
         staff = User.objects.create_user("staff@zinwe.io", "pw-12345678", is_staff=True)
         cls.staff_token = Token.objects.create(user=staff).key
         cls.failing = member_tokens_that_fail("sweep")
+        # Company A's member on a second phone that hasn't accepted the member notice yet (core §4.5).
+        _, cls.no_consent_token = make_session(cls.a.member, consent_version="", consent_at=None)
 
-    def sweep(self, routes: list[Route], kinds: dict[str, str], ids: dict[str, Callable] | None = None) -> Sweep:
-        return Sweep(routes, kinds, ids or {}, self.a, self.b, self.staff_token, self.failing)
+    def sweep(self, routes: list[Route], kinds: dict[str, str], ids: dict[str, Callable] | None = None,
+              classes: Classes | None = None, consent_exempt: dict[str, set[str]] | None = None) -> Sweep:
+        return Sweep(routes, kinds, ids or {}, self.a, self.b, self.staff_token, self.failing, self.no_consent_token,
+                     classes, consent_exempt)
 
 
 class AuthSweepTests(_SweepCase):
@@ -378,11 +556,11 @@ class AuthSweepTests(_SweepCase):
     def test_every_route_refuses_callers_it_does_not_serve(self) -> None:
         routes = walk(get_resolver().url_patterns)
         self.assertGreater(len([r for r in routes if r.cls is not None]), 200)  # the walk really found the API
-        problems = self.sweep(routes, ROUTE_KINDS, ROUTE_IDS).run()
+        problems = self.sweep(routes, ROUTE_KINDS, ROUTE_IDS, REAL_CLASSES).run()
         self.assertEqual(problems, [], "\n".join(problems))
 
     def test_no_view_takes_a_member_token_unless_listed(self) -> None:
-        sweep = self.sweep(walk(get_resolver().url_patterns), ROUTE_KINDS, ROUTE_IDS)
+        sweep = self.sweep(walk(get_resolver().url_patterns), ROUTE_KINDS, ROUTE_IDS, REAL_CLASSES)
         sweep.static()
         self.assertEqual(sweep.problems, [], "\n".join(sweep.problems))
 
@@ -520,6 +698,95 @@ class SweepEngineTests(_SweepCase):
             problems = self.sweep(walk(_probe.urlpatterns), self.KINDS, self.IDS).run()
         self.assertIn("member: GET api/member/probe/ is throttled by ScopedRateThrottle, not MemberScopedThrottle "
                       "(shared 'None' bucket)", problems)
+
+
+class SweepConsentAndClassTests(_SweepCase):
+    """The K2 additions to the engine: the consent gate (core §4.5) and the PC / staff path lists (L25)."""
+
+    KINDS = SweepEngineTests.KINDS
+    IDS = SweepEngineTests.IDS
+
+    def test_a_member_route_without_the_consent_gate_is_flagged(self) -> None:
+        with mock.patch.object(_probe.MemberProbe, "permission_classes", [IsMemberApp]):
+            problems = self.sweep(walk(_probe.urlpatterns), self.KINDS, self.IDS).run()
+        self.assertIn("member_no_consent: GET api/member/probe/ admitted a member who hasn't accepted the member "
+                      "notice", problems)
+
+    def test_an_exempt_route_must_stay_open(self) -> None:
+        problems = self.sweep(walk(_probe.urlpatterns), self.KINDS, self.IDS,
+                              consent_exempt={"api/member/probe/": {"get"}}).run()
+        self.assertTrue(any(p.startswith("member_no_consent: GET api/member/probe/ refused") for p in problems),
+                        problems)
+
+    def _views(self) -> dict[str, Any]:
+        from rest_framework.authentication import TokenAuthentication
+        from rest_framework.permissions import IsAdminUser, IsAuthenticated
+        from rest_framework.response import Response as R
+
+        from z_devices.authentication import DeviceTokenAuthentication, IsDevice
+
+        def view(auth: list, perms: list) -> Any:
+            return type("V", (APIView,), {"authentication_classes": auth, "permission_classes": perms,
+                                          "get": lambda self, request: R({})}).as_view()
+
+        return {
+            "pc": view([DeviceTokenAuthentication], [IsDevice]),
+            "pc_or_anyone": view([DeviceTokenAuthentication, TokenAuthentication], [IsAuthenticated]),
+            "staff": view([TokenAuthentication], [IsAdminUser]),
+            "loose_staff": view([TokenAuthentication], [IsAuthenticated]),
+        }
+
+    def run_classes(self, patterns: list[Any], classes: Classes) -> list[str]:
+        return self.sweep(walk(patterns), {}, {}, classes).run()
+
+    def test_a_pc_route_missing_from_the_lists_is_flagged(self) -> None:
+        from django.urls import path
+
+        v = self._views()
+        problems = self.run_classes([path("api/devices/pc-probe/", v["pc"])], Classes(set(), set(), (), set()))
+        self.assertIn("api/devices/pc-probe/: takes a PC token but is in neither DEVICE_ONLY nor DEVICE_OR_OWNER",
+                      problems)
+
+    def test_a_listed_pc_route_must_take_a_pc_token_and_admit_one(self) -> None:
+        from django.urls import path
+
+        v = self._views()
+        problems = self.run_classes([path("api/devices/x/", v["staff"])],
+                                    Classes({"api/devices/x/"}, set(), (), set()))
+        self.assertIn("api/devices/x/: listed as a PC route but takes no PC token", problems)
+        self.assertTrue(any(p.startswith("device: GET api/devices/x/ refused") for p in problems), problems)
+        problems = self.run_classes([], Classes({"api/devices/gone/"}, set(), (), set()))
+        self.assertIn("api/devices/gone/: listed as a PC or staff route, but it is not a route", problems)
+
+    def test_a_pc_only_route_that_takes_an_owner_token_is_flagged(self) -> None:
+        from django.urls import path
+
+        v = self._views()
+        problems = self.run_classes([path("api/devices/pc-probe/", v["pc_or_anyone"])],
+                                    Classes({"api/devices/pc-probe/"}, set(), (), set()))
+        self.assertTrue(any(p.startswith("owner_token: GET api/devices/pc-probe/ admitted") for p in problems),
+                        problems)
+
+    def test_an_owner_only_devices_route_that_takes_a_pc_token_is_flagged(self) -> None:
+        from django.urls import path
+
+        v = self._views()
+        problems = self.run_classes([path("api/devices/owner-x/", v["pc_or_anyone"])],
+                                    Classes(set(), set(), (), set()))
+        self.assertTrue(any(p.startswith("device: GET api/devices/owner-x/ admitted") for p in problems), problems)
+
+    def test_staff_routes(self) -> None:
+        from django.urls import path
+
+        v = self._views()
+        classes = Classes(set(), set(), ("api/admin/",), set())
+        problems = self.run_classes([path("api/admin/ok/", v["staff"])], classes)
+        self.assertEqual(problems, [], problems)
+        problems = self.run_classes([path("api/staffy/", v["staff"])], classes)
+        self.assertIn("api/staffy/: a staff view (IsAdminUser) outside the staff path lists", problems)
+        problems = self.run_classes([path("api/admin/loose/", v["loose_staff"])], classes)
+        self.assertIn("api/admin/loose/: on the staff path list but not an IsAdminUser view", problems)
+        self.assertTrue(any(p.startswith("owner_token: GET api/admin/loose/ admitted") for p in problems), problems)
 
 
 class MemberThrottleHazardTests(TestCase):

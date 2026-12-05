@@ -158,10 +158,13 @@ def rotate_member_code(member: Member, email: bool = False) -> Member:
 
 @transaction.atomic
 def deactivate_member(member: Member) -> Member:
-    """Switch a member off and revoke their PCs, so each one must stop and re-enrol."""
+    """Switch a member off and revoke their PCs, so each one must stop and re-enrol. Their phone and member web
+    sessions end too, and every live socket of theirs closes (v1.7 BE-03, core §4.4 path 5)."""
+    from z_apps import revoke
+
     member.is_active = False
     member.save(update_fields=["is_active"])
-    revoked = member.devices.filter(is_revoked=False).update(is_revoked=True)
+    revoked = revoke.member(member, "member_inactive")["devices"]
     from z_chat.services import member_left
 
     member_left(member)  # v1.4: out of every group and direct chat (the others keep a read-only copy for 30 days)
@@ -554,6 +557,13 @@ def enroll_device(data: dict[str, Any], ip: str | None) -> tuple[Device, str, bo
 
     now = timezone.now()
     token = Device.new_token()
+    # v1.7 BE-03 (core §4.4 path 7): the old token's live socket closes before the token rotates (maybe to another
+    # member), so it never streams the new member's events.
+    existing = Device.objects.filter(owner=member.owner, machine_id=data["machine_id"]).first()
+    if existing is not None:
+        from z_apps import revoke
+
+        revoke.device_reenrolled(existing, existing.token_hash)
     # A hand-over belongs to the member it happened to: this PC may be joining as someone else. (Reinstalled for the
     # same member it keeps its place: Start day there is still a move back.)
     Device.objects.filter(owner=member.owner, machine_id=data["machine_id"]).exclude(member=member).update(

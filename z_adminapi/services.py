@@ -26,7 +26,6 @@ from django.db import transaction
 from django.db.models import Avg, Count, Max, Q, Sum
 from django.db.models.functions import TruncDate, TruncMonth
 from django.utils import timezone
-from rest_framework.authtoken.models import Token
 
 import nh3
 
@@ -263,11 +262,18 @@ def set_blocked(
     reason = " ".join((reason or "").split())
     if blocked and not reason:
         raise AdminActionError("Say why you're blocking this account.")
-    user.is_active = not blocked
-    user.save(update_fields=["is_active"])
+    from z_apps import revoke
+
+    with transaction.atomic():
+        user.is_active = not blocked
+        user.save(update_fields=["is_active"])
+        if blocked:
+            # Sign them out everywhere now, and close every live socket of the company (owner, PCs, phones). Member
+            # sessions stay: the session check refuses them while the account is blocked, an unblock brings them back.
+            revoke.owner_tokens(user, "blocked", delete_push=False)
+            revoke.company(user, "blocked")
     actor = staff.email if staff else ""
     if blocked:
-        Token.objects.filter(user=user).delete()  # sign them out everywhere now
         track(BLOCKED_EVENT, {"reason": reason, "emailed": email_customer}, actor_email=actor, ref=user)
         if email_customer:
             notification = notify(
@@ -331,9 +337,12 @@ def set_password(user: User, password: str, staff: User | None = None, email_cus
         validate_password(password, user)
     except DjangoValidationError as exc:
         raise AdminActionError(" ".join(exc.messages)) from exc
-    user.set_password(password)
-    user.save(update_fields=["password"])
-    Token.objects.filter(user=user).delete()
+    from z_apps import revoke
+
+    with transaction.atomic():
+        user.set_password(password)
+        user.save(update_fields=["password"])
+        revoke.owner_tokens(user, "password_set")
     track("admin.password_set", {"emailed": email_customer}, actor_email=staff.email if staff else "", ref=user)
     if email_customer:
         reset_url = f"{settings.ZINWE_APP_URL}/forgot-password"
@@ -379,6 +388,9 @@ def delete_customer(user: User) -> None:
             "Block it instead."
         )
     proofs = [p.proof for p in ManualPayment.objects.filter(subscription__owner=user) if p.proof]
+    from z_apps import revoke
+
+    revoke.company(user, "deleted")  # before the delete (core §4.4 path 12: a NOTIFY-only control)
     user.delete()
 
     def remove_files() -> None:

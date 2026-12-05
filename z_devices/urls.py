@@ -1,5 +1,7 @@
 from django.urls import include, path
 
+from z_apps import views as app_views
+
 from . import views, views_rules
 
 app_name = "z_devices"
@@ -49,6 +51,13 @@ urlpatterns = [
         name="member-tasks",
     ),
     path("members/<int:member_id>/todos/", views.MemberTodosView.as_view(), name="member-todos"),
+    # v1.7 BE-03 (core §4.3): the member's signed-in phones and browsers, and signing them out.
+    path("members/<int:member_id>/sessions/", app_views.OwnerMemberSessionsView.as_view(),
+         name="member-sessions"),
+    path("members/<int:member_id>/sessions/sign-out-all/", app_views.OwnerMemberSignOutAllView.as_view(),
+         name="member-sessions-sign-out-all"),
+    path("members/<int:member_id>/sessions/<uuid:session_id>/", app_views.OwnerMemberSessionView.as_view(),
+         name="member-session"),
     path("todos/", views.TodoListView.as_view(), name="todos"),
     path("todos/<str:client_id>/", views.DeviceTodoView.as_view(), name="todo-detail"),
     path("tasks/", views.TaskListView.as_view(), name="tasks"),

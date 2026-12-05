@@ -333,6 +333,7 @@ class OneTimeCode(models.Model):
         SIGNUP = "signup", "Sign-up"
         LOGIN = "login", "Sign-in"
         PASSWORD_RESET = "password_reset", "Password reset"
+        MEMBER_LOGIN = "member_login", "Member app sign-in"  # v1.7 BE-03 (z_apps sign-in, core §4.1)
 
     email = models.EmailField(help_text="Stored lowercased.")
     purpose = models.CharField(max_length=20, choices=Purpose.choices)

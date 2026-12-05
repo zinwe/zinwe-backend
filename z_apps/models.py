@@ -40,6 +40,7 @@ class MemberSession(models.Model):
         APP_ACCESS_OFF = "app_access_off", "App access turned off"
         MEMBER_INACTIVE = "member_inactive", "Member removed"
         TOO_MANY = "too_many", "Too many sessions"
+        MEMBER_CHANGED = "member_changed", "Member's company or email changed by staff"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     member = models.ForeignKey("z_devices.Member", on_delete=models.CASCADE, related_name="app_sessions")
@@ -96,6 +97,36 @@ class MemberAppAccess(models.Model):
 
     def __str__(self) -> str:
         return f"{self.member_id}: {'on' if self.enabled else 'off'}"
+
+
+class MemberPick(models.Model):
+    """
+    One email that belongs to several companies (core §4.1 step 2b, F-04): `verify` answers `{choose, pick_token}` and
+    the app sends the chosen `member_id` back with the token. A DB row, not a signed value, because prod runs 2 API
+    workers with per-process caches. **Single use** (`used_at` is set with a conditional UPDATE), bound to the email
+    and to the member ids that verify found. Rows older than a day are deleted by `run_jobs` (core §8).
+    """
+
+    PICK_TTL = timedelta(minutes=5)
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    email = models.EmailField()
+    member_ids = models.JSONField(default=list)
+    expires_at = models.DateTimeField()
+    used_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        verbose_name = "member company pick"
+
+    def __str__(self) -> str:
+        return f"{self.email} · {len(self.member_ids or [])} companies"
+
+
+# Revokes that say the member's state, not the session's: the session check answers these with the state's own code
+# while that state lasts (`app_access_off`, `member_inactive`, core §4.4 rows 4, 5); every other revoked session gets
+# the flat `session_revoked` first, so an old token learns nothing about the member or the company.
+STATE_REVOKE_REASONS = frozenset({MemberSession.RevokeReason.APP_ACCESS_OFF, MemberSession.RevokeReason.MEMBER_INACTIVE})
 
 
 def app_access_on(member_id: int) -> bool:

@@ -2,8 +2,9 @@
 BE-02 / TASK-04 (v1.7, be-tasks D3): `/api/tasks/` (contract tasks 2, 5, 6.4, 6.5, 7; C31 = DECISIONS L17-L22).
 
 Auth T·D·M (member-api 2.1, R3): owner `Token`, `Device` (a PC with a member), `Member` session. No session cookies.
-Permission `IsOwner | IsMemberActor`; every view branches on `z_apps.actor.actor(request).kind` with one arm per kind
-and nothing else (the actor rule, member-api 2.2). Throttle `device_tasks`: per PC for a `Device`, per member for a
+Permission `IsOwner | IsMemberActor` plus `ConsentGate` (core 4.5: a member session that hasn't accepted the current
+notice gets 403 consent_required); every view branches on `z_apps.actor.actor(request).kind` with one arm per kind and
+nothing else (the actor rule, member-api 2.2). Throttle `device_tasks`: per PC for a `Device`, per member for a
 `Member` session, none for the owner.
 
 Thin layer: the task service (`task_service`) decides who may see and do what; these views parse, call it and map its
@@ -33,6 +34,7 @@ from rest_framework.views import APIView
 
 from z_apps.actor import actor
 from z_apps.authentication import IsMemberActor, MemberScopedThrottle, MemberTokenAuthentication
+from z_apps.consent import ConsentGate
 from z_auth import entitlements as plan
 
 from . import task_service, work_tasks
@@ -118,7 +120,9 @@ class _TasksView(APIView):
     """T·D·M (member-api 2.1). Subclasses get `self.caller` (the service Actor) and the plan check in `initial`."""
 
     authentication_classes = [TokenAuthentication, DeviceTokenAuthentication, MemberTokenAuthentication]
-    permission_classes = [IsOwner | IsMemberActor]
+    # ConsentGate (core 4.5, K2): a member session that hasn't accepted the current member notice gets 403
+    # consent_required on every task route; the owner and a PC pass it.
+    permission_classes = [IsOwner | IsMemberActor, ConsentGate]
     throttle_scope = "device_tasks"
     # GET /api/tasks/ answers an empty list (not 403) to a PC or member session without the plan module.
     soft_plan_methods: tuple[str, ...] = ()
