@@ -24,7 +24,9 @@ Rules for a member route (M, M0, T·D·M, T·M), each one failing the sweep when
   member prefixes;
 - a member call is throttled only by `MemberScopedThrottle`: DRF's `ScopedRateThrottle` / `UserRateThrottle` key on
   `request.user.pk`, which is None for every `MemberPrincipal`, so all members of all companies would share one bucket;
-- on `T·D·M` a PC without a member is refused; on `T·M` every PC token is refused;
+- on `T·D·M` a PC without a member is refused, except on the live ticket and config (`NO_MEMBER_ANSWER`), where it is
+  let in only to hear `{"enabled": false, "reason": "no_member"}` and never gets a ticket (core §3.2); on `T·M` every
+  PC token is refused;
 - a member session that hasn't accepted the current member notice gets 403 `consent_required`, except on the routes
   core §4.5 keeps open (`CONSENT_EXEMPT`).
 
@@ -76,7 +78,13 @@ ROUTE_KINDS: dict[str, str] = {
     "api/member/sessions/sign-out-all/": "M",
     "api/member/sessions/<uuid:session_id>/": "M",
     "api/member/consent/": "M",
+    # K3: the live ticket and its cheap config check (member-api X3; Token without session cookies, core §3.1).
+    "api/live/ticket/": "T·D·M",
+    "api/live/config/": "T·D·M",
 }
+# core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
+# (it keeps polling) instead of 401/403, and never gets a ticket.
+NO_MEMBER_ANSWER: set[str] = {"api/live/ticket/", "api/live/config/"}
 # Path kwargs for a member route with ids: filled from company A, so company B's member must get 404 (T-AUTH).
 ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
     "api/member/sessions/<uuid:session_id>/": lambda c: {
@@ -239,11 +247,13 @@ class Sweep:
     def __init__(self, routes: list[Route], kinds: dict[str, str], ids: dict[str, Callable[[Company], dict]],
                  a: Company, b: Company, staff_token: str, failing: dict[str, tuple[str, str]],
                  no_consent_token: str, classes: Classes | None = None,
-                 consent_exempt: dict[str, set[str]] | None = None) -> None:
+                 consent_exempt: dict[str, set[str]] | None = None,
+                 no_member_answer: set[str] | None = None) -> None:
         self.routes, self.kinds, self.ids = routes, kinds, ids
         self.a, self.b, self.staff_token, self.failing = a, b, staff_token, failing
         self.no_consent_token, self.classes = no_consent_token, classes
         self.consent_exempt = CONSENT_EXEMPT if consent_exempt is None else consent_exempt
+        self.no_member_answer = NO_MEMBER_ANSWER if no_member_answer is None else no_member_answer
         self.factory = APIRequestFactory()
         self.problems: list[str] = []
 
@@ -320,6 +330,15 @@ class Sweep:
         if response.status_code != 403 or got.get("code") != "consent_required":
             self.problems.append(f"member_no_consent: {method.upper()} {route.path} -> {response.status_code} "
                                  f"{got!r}, wanted 403 code=consent_required")
+
+    def no_member(self, method: str, route: Route, header: str | None, kwargs: dict[str, Any]) -> None:
+        """A PC without a member on the live ticket / config: 200 `enabled: false`, `no_member`, no ticket (core §3.2)."""
+        response = self.dispatch(method, route, header, None, kwargs)
+        got = getattr(response, "data", {}) or {}
+        if (response.status_code != 200 or got.get("enabled") is not False or got.get("reason") != "no_member"
+                or "ticket" in got):
+            self.problems.append(f"bare_device: {method.upper()} {route.path} -> {response.status_code} {got!r}, "
+                                 f"wanted 200 enabled=false reason=no_member and no ticket")
 
     def admitted(self, label: str, method: str, route: Route, out: Outcome) -> None:
         if not out.admitted:
@@ -458,7 +477,9 @@ class Sweep:
                     if fill:
                         self.not_found("member_other", method, route, *creds["member_other"], kwargs)
                     self.member_throttles(method, route, outcomes["member"])
-                    if kind == "T·D·M":
+                    if kind == "T·D·M" and route.path in self.no_member_answer:
+                        self.no_member(method, route, creds["bare_device"][0], kwargs)
+                    elif kind == "T·D·M":
                         self.refused("bare_device", method, route, *creds["bare_device"], kwargs)
                     if kind == "T·M":
                         for k in ("device", "bare_device"):
@@ -521,9 +542,10 @@ class _SweepCase(TestCase):
         _, cls.no_consent_token = make_session(cls.a.member, consent_version="", consent_at=None)
 
     def sweep(self, routes: list[Route], kinds: dict[str, str], ids: dict[str, Callable] | None = None,
-              classes: Classes | None = None, consent_exempt: dict[str, set[str]] | None = None) -> Sweep:
+              classes: Classes | None = None, consent_exempt: dict[str, set[str]] | None = None,
+              no_member_answer: set[str] | None = None) -> Sweep:
         return Sweep(routes, kinds, ids or {}, self.a, self.b, self.staff_token, self.failing, self.no_consent_token,
-                     classes, consent_exempt)
+                     classes, consent_exempt, no_member_answer)
 
 
 class AuthSweepTests(_SweepCase):
@@ -539,6 +561,22 @@ class AuthSweepTests(_SweepCase):
         sweep = self.sweep(walk(get_resolver().url_patterns), ROUTE_KINDS, ROUTE_IDS, REAL_CLASSES)
         sweep.static()
         self.assertEqual(sweep.problems, [], "\n".join(sweep.problems))
+
+    def test_a_live_route_that_gives_a_pc_without_a_member_a_ticket_is_flagged(self) -> None:
+        from rest_framework.response import Response
+
+        from z_live.views import TicketView
+
+        def leaky_post(view: Any, request: Any) -> Any:
+            return Response({"enabled": True, "ticket": "x"})
+
+        routes = [r for r in walk(get_resolver().url_patterns) if r.path.startswith("api/live/")]
+        with self.settings(ZINWE_LIVE_DEFAULT="on"), mock.patch.object(TicketView, "post", leaky_post):
+            problems = self.sweep(routes, ROUTE_KINDS, ROUTE_IDS).run()
+        self.assertTrue(any(p.startswith("bare_device: POST api/live/ticket/") for p in problems), problems)
+        # Without the exception the same route must refuse the bare PC outright (the default T·D·M rule).
+        problems = self.sweep(routes, ROUTE_KINDS, ROUTE_IDS, no_member_answer=set()).run()
+        self.assertTrue(any(p.startswith("bare_device: POST api/live/ticket/ admitted") for p in problems), problems)
 
     def test_member_auth_is_never_a_default(self) -> None:
         from django.conf import settings

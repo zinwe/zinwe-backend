@@ -85,6 +85,7 @@ INSTALLED_APPS = [
     "z_versions",
     "z_chat",
     "z_apps",  # v1.7 BE-03 member sign-in (later BE-04 phone push, BE-07 app versions)
+    "z_live",  # v1.7 BE-01 live updates channel (outbox, switches, ticket; z_live.app is the socket process)
 ]
 
 MIDDLEWARE = [
@@ -146,6 +147,9 @@ else:
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": BASE_DIR / "db.sqlite3",
             "CONN_MAX_AGE": 0,
+            # v1.7 (core §9, §10.4 P5): the live process (z_live) is a second writer (delivery marks), so wait for a
+            # lock instead of failing at once with "database is locked".
+            "OPTIONS": {"timeout": 20},
         }
     }
 
@@ -283,6 +287,8 @@ REST_FRAMEWORK = {
         # never block them; signing out has its own bucket, so it always works (X-14).
         "member_session": "120/min",      # me / sessions list / consent
         "member_sign_out": "30/min",      # logout, sign out one session, sign out everywhere
+        # v1.7 BE-01 (core §3.12): live tickets and config checks, per subject (o<owner> / m<member>).
+        "live_ticket": "60/min",
     },
     # Adds `retry_after` (seconds) to every 429 body.
     "EXCEPTION_HANDLER": "z_main.exceptions.exception_handler",
@@ -479,6 +485,26 @@ ZINWE_MEMBER_CODE_INLINE = False
 # so an existing account's request answers as fast as an unknown email's. The test run sends them in the request,
 # so tests can read mail.outbox; the thread path has its own tests.
 ZINWE_OWNER_CODE_INLINE = sys.argv[1:2] == ["test"]
+
+# --- v1.7 BE-01 live updates channel (z_live, contract core.md §3, §7.1, §9) --------------------------------------
+# Global switch: False -> the ticket answers `server_off` and nothing is written to the outbox.
+ZINWE_LIVE_ENABLED = env_bool("ZINWE_LIVE_ENABLED", True)
+# Companies without their own switch row: "on" or "off" (core §7.2: off for the first prod release, on for dev and
+# local, set by the flavour env / start-local-env; then on for all).
+ZINWE_LIVE_DEFAULT = env_str("ZINWE_LIVE_DEFAULT", "off").strip().lower()
+# The live process's port (local 8200; servers: API port + 200, set by zinwe-server.sh).
+ZINWE_LIVE_PORT = int(env_str("ZINWE_LIVE_PORT", "8200") or 8200)
+# Base URL the ticket hands out for /live/ws and /live/poll when set (local dev); else the request's host.
+ZINWE_LIVE_PUBLIC_URL = env_str("ZINWE_LIVE_PUBLIC_URL", "").rstrip("/")
+# How long missed events are kept for a sleeping client (core Q5: 48 h).
+ZINWE_LIVE_RETENTION_HOURS = int(env_str("ZINWE_LIVE_RETENTION_HOURS", "48") or 48)
+# Chrome extension ids allowed as an Origin (`chrome-extension://<id>`), empty until v1.9 (F-05e).
+ZINWE_LIVE_EXTENSION_IDS = env_list("ZINWE_LIVE_EXTENSION_IDS", "")
+# emit's per-process switch cache (core §7.1: 60 s); 0 in the test run so a flipped switch counts at once.
+ZINWE_LIVE_SWITCH_CACHE_S = 0 if sys.argv[1:2] == ["test"] else 60
+# The privacy guard and the "inside a transaction" rule raise in the test run (core §3.14); elsewhere they log and the
+# offending row is dropped.
+ZINWE_LIVE_STRICT = sys.argv[1:2] == ["test"]
 
 ZINWE_DEVICE_HEARTBEAT_SECONDS = 60
 ZINWE_DEVICE_OFFLINE_AFTER_SECONDS = 3 * ZINWE_DEVICE_HEARTBEAT_SECONDS
