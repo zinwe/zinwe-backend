@@ -232,6 +232,10 @@ def send_message(
         read_by_owner=True,  # the admin wrote it
         about_task=about_task, about_todo=about_todo,
     )
+    if about_task is not None:
+        from .work_tasks import chat_changed
+
+        chat_changed(about_task.pk)  # F-16: a thread line changes the task's `chat` block, so `rev` goes up
     transaction.on_commit(
         lambda: track(
             "member.message_sent",
@@ -378,6 +382,10 @@ def reply_from_member(
         read_by_member=True,  # the member wrote it
         about_task=about_task, about_todo=about_todo,
     )
+    if about_task is not None:
+        from .work_tasks import chat_changed
+
+        chat_changed(about_task.pk)  # F-16: a thread line changes the task's `chat` block, so `rev` goes up
     transaction.on_commit(
         lambda: track("member.message_reply", {"member_id": member.id}, actor_email=member.email, ref=message)
     )

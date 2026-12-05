@@ -27,6 +27,7 @@ from z_devices.report_schedules import send_due as send_scheduled_reports
 from z_chat.files import prune_chat_files
 from z_chat.retention import prune_chat
 from z_devices.retention import prune_history
+from z_devices.task_gone import prune as prune_task_removals
 from z_marketing.outreach import send_pending as send_outreach
 from z_notification.retry import run as retry_failed_emails
 from z_payments.services import reconcile as check_online_payments
@@ -49,6 +50,7 @@ JOBS = (
     ("history clean-up", prune_history),
     ("chat clean-up", prune_chat),  # v1.4: team chat past each plan's chat_history_days + 30 days
     ("chat files clean-up", prune_chat_files),  # v1.5: chat files past 30 days marked (nothing on disk), unsent ones after 1 h
+    ("task removals clean-up", prune_task_removals),  # v1.7 (L22 b): removal tombstones past 90 days
     ("new version plan", make_version_plan),  # Thursday 03:00 IST: the week's feedback + issues -> plan, PDF to the founder
 )
 

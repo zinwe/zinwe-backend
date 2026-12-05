@@ -14,7 +14,7 @@ exceptions to the contract's answers:
 - TaskConflict (if_rev) and UndoRefused -> 409 {"code", "detail", "task"}
 
 Every call needs the account's plan module `team_chat`: the owner gets 403 (FeatureLocked); a PC or a member session
-gets an empty list on `GET /api/tasks/` (as the legacy device list does) and 403 elsewhere.
+gets an empty list on `GET /api/tasks/` (as the legacy device list does) and the same FeatureLocked 403 elsewhere.
 
 Not here (later be-tasks items): attachments (D5: `POST/DELETE …/attachments/`; `attachment_ids` on create answers
 403 files_need_pc for a member session, as the contract says, and 400 for the others until D5), the day board (D6:
@@ -83,11 +83,12 @@ def _feature_on(caller: Actor) -> bool:
 
 
 def _require_feature(caller: Actor) -> None:
-    """403 when the account's plan has no team tasks (FeatureLocked for the owner, as the legacy task views)."""
-    if caller.is_owner:
-        plan.require(caller.owner, plan.TEAM_CHAT)
-    elif not _feature_on(caller):
-        raise PermissionDenied("Tasks aren't on your team's plan.")
+    """
+    403 FeatureLocked when the account's plan has no team tasks, for every caller (the owner as the legacy task
+    views, a PC or member session as the device chat routes, `z_chat/views.py` `_DeviceView.conv`): one body with
+    the plan code and `module`, so a member client can tell a plan lock from any other 403 (contract 7, X-21).
+    """
+    plan.require(caller.owner, plan.TEAM_CHAT)
 
 
 def task_json(request: Request, caller: Actor, task: Task) -> dict[str, Any]:

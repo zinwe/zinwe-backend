@@ -18,8 +18,9 @@ from rest_framework import status
 from z_apps._testing import make_company, make_session
 
 from . import task_service
-from .models import Task, TaskPerson, TaskRemoval
+from .models import Device, Task, TaskPerson, TaskRemoval
 from .task_service import SYNC_OVERLAP
+from .work_tasks import TaskRefused
 from .test_task_service import ServiceCase
 from .test_plan_limits import PlanTestCase
 from .tests import MEMBERS_URL
@@ -324,8 +325,12 @@ class PlanGateApiTests(PlanTestCase):
             self.client.credentials(HTTP_AUTHORIZATION=header)
             page = self.client.get(API).json()
             self.assertEqual((page["results"], page["next_cursor"]), ([], None))
-            self.assertEqual(self.client.get(url(self.task_id)).status_code, 403)
-            self.assertEqual(self.client.post(API, {"title": "x", "who": {"me": True}}, format="json").status_code, 403)
+            # Review #4: the same plan body as the owner's, so a member client can tell a plan lock from other 403s.
+            for response in (self.client.get(url(self.task_id)),
+                             self.client.post(API, {"title": "x", "who": {"me": True}}, format="json"),
+                             self.client.post(url(self.task_id, "action/"), {"action": "start"}, format="json")):
+                self.assertEqual(response.status_code, 403, header)
+                self.assertEqual((response.json()["code"], response.json()["module"]), ("plan_feature", "team_chat"))
         self.assertEqual(Task.objects.count(), 1)
 
 
@@ -491,3 +496,199 @@ class SyncL22Tests(ApiCase):
         self.assertEqual([r.task_id for r in page["removed"]], [777])
         self.assertEqual(task_service.list_tasks(self.boss)["removed"], [])
         self.assertIsInstance(page["server_time"], datetime)
+
+
+# --- D3 review fixes ---------------------------------------------------------------------------------------------
+
+
+def _cursor(payload: dict[str, Any]) -> str:
+    import base64
+    import json
+
+    return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+
+
+class SyncWalkFixTests(ApiCase):
+    """Review #1/#9 (one server_time per walk), #2/#12 (crafted cursors), #10 (changed_since ignores status)."""
+
+    def make_at(self, title: str, minutes_ago: int, **kw: Any) -> Task:
+        task = self.assigned(title=title, **kw)
+        at = timezone.now() - timedelta(minutes=minutes_ago)
+        Task.objects.filter(pk=task.pk).update(created_at=at, updated_at=at, status_changed_at=at)
+        return task
+
+    def test_every_page_answers_page_ones_server_time_however_long_paging_takes(self) -> None:
+        from unittest import mock
+
+        for i in range(3):
+            self.make_at(f"t{i}", 10 - i)
+        self.as_owner()
+        first = self.ok(self.call("get", API, limit=1))
+        sent = first["results"][0]["id"]
+        # The owner edits the task page 1 already sent; the client loads the other pages 30 s later.
+        self.ok(self.call("patch", url(sent), {"title": "Edited after page 1"}))
+        later = timezone.now() + timedelta(seconds=30)
+        cursor, stamps = first["next_cursor"], [first["server_time"]]
+        with mock.patch("django.utils.timezone.now", return_value=later):
+            while cursor:
+                page = self.ok(self.call("get", API, limit=1, cursor=cursor))
+                stamps.append(page["server_time"])
+                cursor = page["next_cursor"]
+        self.assertEqual(len(stamps), 3)
+        self.assertEqual(set(stamps), {first["server_time"]})
+        # The next sync from the walk's server_time brings the edit (a per-page server_time lost it for good).
+        synced = self.ok(self.call("get", API, changed_since=stamps[-1]))["results"]
+        self.assertEqual([(t["id"], t["title"]) for t in synced if t["id"] == sent], [(sent, "Edited after page 1")])
+
+    def test_the_tombstone_pages_keep_the_walks_server_time(self) -> None:
+        mark = timezone.now() - timedelta(seconds=1)
+        self.assigned(title="kept")
+        for i in range(3):
+            TaskRemoval.objects.create(task_id=900000 + i, owner=self.owner, member=self.member, rev=5,
+                                       reason="unassigned", at=timezone.now())
+        self.as_member()
+        stamps, cursor = [], ""
+        for _ in range(10):
+            page = self.ok(self.call("get", API, changed_since=mark.isoformat(), limit=1, cursor=cursor))
+            stamps.append(page["server_time"])
+            cursor = page["next_cursor"]
+            if not cursor:
+                break
+        self.assertEqual(len(stamps), 4)
+        self.assertEqual(len(set(stamps)), 1)
+
+    def test_crafted_cursors_answer_400_never_500(self) -> None:
+        self.make_at("t0", 5)
+        self.make_at("t1", 4)
+        self.as_owner()
+        good = self.ok(self.call("get", API, limit=1))["server_time"]
+        when = timezone.now().isoformat()
+        bad = {"cursor": ["That cursor isn't valid."]}
+        for payload, since in (
+            ({"o": "newest", "s": good, "p": "t", "k": [0, "2026-13-45T00:00:00+00:00"], "i": 1}, None),
+            ({"o": "due", "s": good, "p": "t", "k": [0, "2026-02-30T10:00:00", "2026-01-01T00:00:00"], "i": 1}, None),
+            ({"o": "newest", "s": good, "p": "g", "a": "2026-13-45T00:00:00+00:00", "i": 1}, when),
+            ({"o": "newest", "s": good, "p": "g", "a": when}, when),  # a keyset time with no id
+            ({"o": "newest", "s": good, "p": "g", "a": when, "i": None}, when),
+            ({"o": "newest", "s": good, "p": "g", "a": None, "i": 5}, when),  # an id with no time
+            ({"o": "newest", "p": "t", "k": [0, when], "i": 1}, None),  # no server_time
+            ({"o": "newest", "s": "2026-13-45T00:00:00", "p": "t", "k": [0, when], "i": 1}, None),
+            ({"o": "newest", "s": 12, "p": "t", "k": [0, when], "i": 1}, None),
+        ):
+            query = {"cursor": _cursor(payload)}
+            if since:
+                query["changed_since"] = (timezone.now() - timedelta(minutes=1)).isoformat()
+            self.assertEqual(self.ok(self.call("get", API, **query), 400), bad, payload)
+        # The service raises the same plain refusal.
+        with self.assertRaises(TaskRefused):
+            task_service.list_tasks(self.boss, changed_since=timezone.now() - timedelta(minutes=1),
+                                    cursor=_cursor({"o": "newest", "s": good, "p": "g", "a": when}))
+
+    def test_a_delta_sync_returns_a_task_that_became_done_whatever_the_status(self) -> None:
+        task = self.assigned()
+        self.as_member()
+        mark = self.ok(self.call("get", API))["server_time"]
+        self.ok(self.call("post", url(task.pk, "action/"), {"action": "done"}))  # review: done for Asha
+        self.assertEqual(self.listed(), [])  # a full load of open tasks leaves it out
+        synced = self.ok(self.call("get", API, changed_since=mark))["results"]  # default status=open
+        self.assertEqual([(t["id"], t["status"]) for t in synced], [(task.pk, "review")])
+        self.assertEqual([t["id"] for t in self.ok(self.call("get", API, changed_since=mark, status="done"))
+                          ["results"]], [task.pk])
+        self.as_owner()
+        mark = self.ok(self.call("get", API))["server_time"]
+        self.ok(self.call("post", url(task.pk, "action/"), {"action": "approve"}))  # done for the owner
+        synced = self.ok(self.call("get", API, changed_since=mark))["results"]
+        self.assertEqual([(t["id"], t["status"]) for t in synced], [(task.pk, "approved")])
+        # ...and an open task still comes back to a status=done delta sync.
+        fresh = self.assigned(title="fresh")
+        self.assertIn(fresh.pk, [t["id"] for t in self.ok(self.call("get", API, changed_since=mark, status="done"))
+                                 ["results"]])
+
+    def test_a_sync_older_than_the_tombstone_keep_asks_for_a_full_load(self) -> None:
+        from .task_gone import KEEP
+
+        self.as_owner()
+        too_old = (timezone.now() - KEEP - timedelta(minutes=1)).isoformat()
+        body = self.ok(self.call("get", API, changed_since=too_old), 400)
+        self.assertEqual(list(body), ["changed_since"])
+        recent = (timezone.now() - KEEP + timedelta(minutes=1)).isoformat()
+        self.ok(self.call("get", API, changed_since=recent))
+
+
+class RemovalPruneTests(ApiCase):
+    """Review #5/#14: removal tombstones are pruned after task_gone.KEEP by run_jobs."""
+
+    def test_prune_deletes_only_rows_past_keep(self) -> None:
+        from z_main.management.commands.run_jobs import JOBS
+
+        from . import task_gone
+
+        now = timezone.now()
+        old = TaskRemoval.objects.create(task_id=1, owner=self.owner, member=self.member, rev=2, reason="taken",
+                                         at=now - task_gone.KEEP - timedelta(hours=1))
+        kept = TaskRemoval.objects.create(task_id=2, owner=self.owner, member=None, rev=2, reason="deleted",
+                                          at=now - task_gone.KEEP + timedelta(hours=1))
+        self.assertEqual(task_gone.prune(now, dry_run=True).deleted, 1)
+        self.assertTrue(TaskRemoval.objects.filter(pk=old.pk).exists())
+        result = task_gone.prune(now)
+        self.assertEqual(result.deleted, 1)
+        self.assertIn("1 removal tombstone(s)", result.summary())
+        self.assertEqual(list(TaskRemoval.objects.values_list("pk", flat=True)), [kept.pk])
+        self.assertIn(task_gone.prune, [job for _, job in JOBS])
+
+
+class CreatedViaFixTests(ApiCase):
+    """Review #14: a member can't label a task with an owner app (dashboard, business) or a server label."""
+
+    def test_member_callers_name_member_apps_only(self) -> None:
+        for token_kind in ("member", "device"):
+            if token_kind == "member":
+                self.as_member()
+            else:
+                self.as_device(self.token)
+            for via in ("dashboard", "business", "whatsapp", "repeat", "legacy"):
+                self.assertEqual(self.ok(self.call("post", API, {"title": "x", "who": {"me": True},
+                                                                  "created_via": via}), 400),
+                                 {"created_via": ["Say which app made the task."]}, (token_kind, via))
+            for via in ("member_app", "member_web", "windows", "extension", "android", "voice", "chat"):
+                made = self.ok(self.call("post", API, {"title": via, "who": {"me": True}, "created_via": via}), 201)
+                self.assertEqual(made["created_via"], via)
+        self.as_owner()
+        self.assertEqual(self.ok(self.call("post", API, {"title": "x", "who": {"member_ids": [self.member.pk]},
+                                                          "created_via": "business"}), 201)["created_via"], "business")
+
+
+class ChatRevFixTests(ApiCase):
+    """Review #11 (F-16): a new thread line changes the Task JSON `chat` block, so `rev` goes up on every path."""
+
+    def rev(self, task: Task) -> int:
+        return Task.objects.get(pk=task.pk).rev
+
+    def test_task_chat_lines_bump_rev_for_owner_and_member(self) -> None:
+        task = self.assigned()
+        self.as_owner()
+        before = self.ok(self.call("get", url(task.pk)))
+        self.ok(self.call("post", url(task.pk, "chat/"), {"body": "Any news?"}), 201)
+        after = self.ok(self.call("get", url(task.pk)))
+        self.assertGreater(after["rev"], before["rev"])
+        self.assertEqual((before["chat"]["count"], after["chat"]["count"]), (0, 1))
+        self.as_member()
+        self.ok(self.call("post", url(task.pk, "chat/"), {"body": "On it."}), 201)
+        self.assertGreater(self.rev(task), after["rev"])
+        # A read mark changes only the reader's unread count: no bump.
+        held = self.rev(task)
+        self.ok(self.call("post", url(task.pk, "chat/read/")))
+        self.assertEqual(self.rev(task), held)
+
+    def test_chat_lines_about_a_task_bump_rev_too(self) -> None:
+        from . import services
+
+        task = self.assigned()
+        held = self.rev(task)
+        services.send_message(self.owner, self.member, title="", body="About the invoice", severity="info",
+                              about_task=task)
+        self.assertEqual(self.rev(task), held + 1)
+        services.reply_from_member(Device.objects.get(member=self.member), "Sent it", about_task_id=task.pk)
+        self.assertEqual(self.rev(task), held + 2)
+        services.send_message(self.owner, self.member, title="", body="Plain line", severity="info")
+        self.assertEqual(self.rev(task), held + 2)

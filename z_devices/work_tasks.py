@@ -1065,10 +1065,21 @@ def post_task_chat(task: Task, body: str, member: Member | None) -> Message:
         read_by_owner=not mine, read_by_member=mine, about_task=task,
     )
     mark_task_chat_read(task, member, at=line.created_at)
-    Task.objects.filter(pk=task.pk).update(updated_at=timezone.now())
+    chat_changed(task.pk)
     if mine:
         web_push.announce(task.owner_id, "chat", [line.pk])
     return line
+
+
+def chat_changed(task_id: int) -> None:
+    """
+    A new line in the task's thread changes its Task JSON `chat` block (count, last) for everyone, so `rev` goes up
+    with `updated_at` (F-16): a client that holds the old rev drops nothing newer (R2) and a `changed_since` sync
+    returns it. Called by every path that writes a thread line (task chat, the owner's and the member's chat lines
+    `about_task`). A read mark only moves the reader's own `chat.unread` and bumps nothing (contract 8: clients
+    reload unread counts over REST).
+    """
+    Task.objects.filter(pk=task_id).update(updated_at=timezone.now(), rev=F("rev") + 1)
 
 
 def mark_task_chat_read(task: Task, member: Member | None, at: datetime | None = None) -> None:

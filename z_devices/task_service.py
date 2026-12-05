@@ -35,7 +35,7 @@ from django.utils import timezone
 from z_analytics.services import track
 from z_auth.models import User
 
-from . import task_due, task_undo, work_tasks
+from . import task_due, task_gone, task_undo, work_tasks
 from .models import Device, Member, Message, Task, TaskPerson, TaskRemoval, TaskStep
 from .work_tasks import TaskRefused
 
@@ -224,7 +224,12 @@ def _bad_cursor() -> TaskRefused:
 
 
 def _decode_cursor(cursor: str | None, order: str) -> dict[str, Any] | None:
-    """None (first page), {"phase": "tasks", "values": [...], "id": n} or {"phase": "gone", "at": dt|None, "id": n}."""
+    """
+    None (first page), {"phase": "tasks", "values": [...], "id": n, "server_time": dt} or
+    {"phase": "gone", "at": dt|None, "id": n|None, "server_time": dt}. `server_time` is page 1's (the "s" key): every
+    page of one walk answers the same `server_time`, so a row that changes after page 1 sent it is still inside the
+    client's next `changed_since` window however long the paging takes (L22 a).
+    """
     if not cursor:
         return None
     try:
@@ -233,12 +238,18 @@ def _decode_cursor(cursor: str | None, order: str) -> dict[str, Any] | None:
         raise _bad_cursor() from None
     if not isinstance(data, dict) or data.get("o") != order:
         raise _bad_cursor()  # a cursor only continues the order it was made for
+    server_time = _parse_key_time(data.get("s"))
     last_id = data.get("i")
     if last_id is not None and (not isinstance(last_id, int) or isinstance(last_id, bool)):
         raise _bad_cursor()
     if data.get("p") == "g":
-        at = _parse_key_time(data.get("a")) if data.get("a") is not None else None
-        return {"phase": "gone", "at": at, "id": last_id}
+        if data.get("a") is None:
+            if last_id is not None:
+                raise _bad_cursor()
+            return {"phase": "gone", "at": None, "id": None, "server_time": server_time}
+        if last_id is None:  # a keyset position needs both the time and the id of the last row
+            raise _bad_cursor()
+        return {"phase": "gone", "at": _parse_key_time(data["a"]), "id": last_id, "server_time": server_time}
     keys = _KEYS[order]
     values = data.get("k")
     if data.get("p") != "t" or not isinstance(values, list) or len(values) != len(keys) or last_id is None:
@@ -255,13 +266,16 @@ def _decode_cursor(cursor: str | None, order: str) -> dict[str, Any] | None:
             out.append(value)
         else:
             raise _bad_cursor()
-    return {"phase": "tasks", "values": out, "id": last_id}
+    return {"phase": "tasks", "values": out, "id": last_id, "server_time": server_time}
 
 
 def _parse_key_time(value: Any) -> datetime:
     from django.utils.dateparse import parse_datetime
 
-    parsed = parse_datetime(value) if isinstance(value, str) else None
+    try:  # a well-formed but impossible time ("2026-13-45T…") raises ValueError
+        parsed = parse_datetime(value) if isinstance(value, str) else None
+    except ValueError:
+        parsed = None
     if parsed is None:
         raise _bad_cursor()
     return parsed if timezone.is_aware(parsed) else parsed.replace(tzinfo=dt_timezone.utc)
@@ -348,10 +362,11 @@ def list_tasks(
     GET tasks. Legacy: the v1.6 lists as they were (owner `status` + `member`, newest activity first, max 300; device:
     open + approved 7 days) -> {"results": [Task]}. v1.7: {"results", "removed", "next_cursor", "server_time"}
     (contract 7, C31): `scope` all / assigned / personal, `status` open / done / all for the viewer, `order` newest /
-    due / updated (done always after open, L17), `changed_since` (updated at or after it; adds tombstones: deleted
-    personal tasks in `results`, removal tombstones in `removed`, L22 b), keyset `cursor`, `limit` <= 300 (tasks and
-    removal tombstones together). `server_time` = the query time minus SYNC_OVERLAP (L22 a): the value a client sends
-    back as its next `changed_since`.
+    due / updated (done always after open, L17), `changed_since` (updated at or after it, whatever `status` says;
+    adds tombstones: deleted personal tasks in `results`, removal tombstones in `removed`, L22 b; older than
+    task_gone.KEEP -> 400 on `changed_since`, the client loads the full list), keyset `cursor`, `limit` <= 300 (tasks
+    and removal tombstones together). `server_time` = page 1's query time minus SYNC_OVERLAP (L22 a), the same on
+    every page of one cursor walk: the value a client sends back as its next `changed_since`.
     """
     if legacy:
         if actor.is_owner:
@@ -367,7 +382,17 @@ def list_tasks(
         raise TaskRefused("Pick newest, due or updated.", field="order")
     limit = max(1, min(int(limit or LIST_LIMIT_DEFAULT), LIST_LIMIT_MAX))
     position = _decode_cursor(cursor, order)
-    server_time = timezone.now() - SYNC_OVERLAP
+    # Page 1 sets the walk's server_time; later pages answer the same one (from the cursor), never their own.
+    server_time = position["server_time"] if position is not None else timezone.now() - SYNC_OVERLAP
+    stamp = server_time.isoformat()
+    if changed_since is not None:
+        if changed_since < server_time - task_gone.KEEP:
+            # Removal tombstones older than task_gone.KEEP are pruned, so a sync from before then could miss one.
+            raise TaskRefused(f"That sync is older than {task_gone.KEEP.days} days. Load the full list again.",
+                              field="changed_since")
+        # A delta sync returns every task that changed, whatever its status: a client that holds a task as open must
+        # learn it became done for the viewer (it places the task by its status); `status` only filters full loads.
+        status = "all"
 
     tasks: list[Task] = []
     next_cursor: str | None = None
@@ -389,7 +414,8 @@ def list_tasks(
         if len(rows) > limit:
             rows = rows[:limit]
             last = rows[-1]
-            next_cursor = _encode_cursor({"o": order, "p": "t", "k": _key_values(order, last), "i": last["pk"]})
+            next_cursor = _encode_cursor({"o": order, "s": stamp, "p": "t", "k": _key_values(order, last),
+                                          "i": last["pk"]})
         found = {t.pk: t for t in work_tasks.with_details(Task.objects.filter(pk__in=[r["pk"] for r in rows]))}
         tasks = [found[r["pk"]] for r in rows if r["pk"] in found]
         if next_cursor is not None or changed_since is None:
@@ -405,7 +431,7 @@ def list_tasks(
     if changed_since is not None:
         if room <= 0:  # the tasks filled this page exactly: the tombstones start on the next one
             if _removal_qs(actor, changed_since, scope).exists():
-                next_cursor = _encode_cursor({"o": order, "p": "g", "a": None, "i": None})
+                next_cursor = _encode_cursor({"o": order, "s": stamp, "p": "g", "a": None, "i": None})
         else:
             # One row more than fits tells whether another page follows. A row left out because its task is visible
             # again (an undone take) still moves the keyset on, so paging never stalls on it.
@@ -419,7 +445,8 @@ def list_tasks(
             gone = [r for r in raw if r.task_id not in back]
             if more:
                 last_row = raw[-1]
-                next_cursor = _encode_cursor({"o": order, "p": "g", "a": last_row.at.isoformat(), "i": last_row.pk})
+                next_cursor = _encode_cursor({"o": order, "s": stamp, "p": "g", "a": last_row.at.isoformat(),
+                                              "i": last_row.pk})
     return {"results": tasks, "removed": gone, "next_cursor": next_cursor, "server_time": server_time}
 
 
@@ -529,10 +556,20 @@ def _can_see_line(actor: Actor, kind: str, line_id: int) -> bool:
     return conv is not None and chat.visible_lines(conv, row).filter(pk=line_id).exists()
 
 
+# The apps a member (a PC or a member session) can make a task from. The owner's apps (dashboard, business) and the
+# server's own labels (repeat, legacy) are refused, so a member's task never claims an app they can't use.
+MEMBER_VIAS = frozenset({
+    Task.Via.MEMBER_APP, Task.Via.MEMBER_WEB, Task.Via.WINDOWS, Task.Via.EXTENSION, Task.Via.ANDROID, Task.Via.VOICE,
+    Task.Via.CHAT,
+})
+
+
 def _clean_via(actor: Actor, via: Any) -> str:
     if not via:
         return actor.default_via()
     if via not in Task.Via.values or via in (Task.Via.REPEAT, Task.Via.LEGACY):
+        raise TaskRefused("Say which app made the task.", field="created_via")
+    if not actor.is_owner and via not in MEMBER_VIAS:
         raise TaskRefused("Say which app made the task.", field="created_via")
     return str(via)
 
