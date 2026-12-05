@@ -142,6 +142,27 @@ def device_reenrolled(device: Any, old_token_hash: str, *, old_member_id: int | 
     _control("session_revoked", device.owner_id, f"m{member_id}", [device_sid(device.pk, old_token_hash)], reason)
 
 
+def device_links(queryset: QuerySet, reason: str) -> int:
+    """
+    Unlink the PCs in `queryset` from their member (core C41 / DECISIONS L53: staff moved the member to another
+    company, so their PCs, enrolled in the old company, must stop acting for them). Each PC keeps its enrolment as a PC
+    without a member (its next live ticket answers `no_member`); its open socket, on the member's subject, is closed
+    like a re-enrol (path 7b). Returns how many PCs were unlinked.
+    """
+    with transaction.atomic():
+        rows = list(queryset.filter(member__isnull=False).values_list("pk", "owner_id", "member_id", "token_hash"))
+        if not rows:
+            return 0
+        Device = apps.get_model("z_devices", "Device")
+        Device.objects.filter(pk__in=[r[0] for r in rows]).update(member=None)
+        by_member: dict[tuple[int, int], list[str]] = defaultdict(list)
+        for pk, owner_id, member_id, token_hash in rows:
+            by_member[(owner_id, member_id)].append(device_sid(pk, token_hash))
+        for (owner_id, member_id), sids in by_member.items():
+            _control("session_revoked", owner_id, f"m{member_id}", sids, reason)
+    return len(rows)
+
+
 # --- a member as a whole ------------------------------------------------------------------------------------------
 
 

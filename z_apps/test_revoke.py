@@ -310,7 +310,36 @@ class MemberAdminPathTests(_Case):
         self.session.refresh_from_db()
         self.assertEqual(self.session.revoke_reason, "member_changed")
         self.assertEqual([c[2:] for c in self.controls("session_revoked")],
-                         [(f"m{self.c.member.pk}", [f"s{self.session.pk.hex}"], "member_changed")])
+                         [(f"m{self.c.member.pk}", [f"s{self.session.pk.hex}"], "member_changed"),
+                          (f"m{self.c.member.pk}", [revoke.device_sid(self.pc.pk, self.pc.token_hash)],
+                           "member_changed")])
+
+    def test_moving_a_member_to_another_company_unlinks_their_pcs_l53(self) -> None:
+        # DECISIONS L53 / core C41: the PC enrolled in the old company stops acting for the member who moved. It keeps
+        # its enrolment (a PC without a member), its socket on the member's subject closes, and it can no longer
+        # call member-only PC routes for them.
+        other = make_company("other")
+        member = Member.objects.get(pk=self.c.member.pk)
+        member.owner = other.owner
+        self.save(member, "owner")
+        self.pc.refresh_from_db()
+        self.assertIsNone(self.pc.member_id)
+        self.assertFalse(self.pc.is_revoked)
+        self.assertIn((self.c.owner.pk, f"m{self.c.member.pk}", [revoke.device_sid(self.pc.pk, self.pc.token_hash)],
+                       "member_changed"), [c[1:] for c in self.controls("session_revoked")])
+        # The new company's own PC for this member (if staff moved one too) is left alone.
+        self.assertEqual(Device.objects.filter(owner=other.owner, member__isnull=False).count(), 1)
+
+    def test_a_pc_already_in_the_new_company_keeps_its_member_l53(self) -> None:
+        other = make_company("other2")
+        moved_pc = Device.objects.get(pk=self.pc.pk)
+        Device.objects.filter(pk=moved_pc.pk).update(owner=other.owner)
+        member = Member.objects.get(pk=self.c.member.pk)
+        member.owner = other.owner
+        self.save(member, "owner")
+        self.pc.refresh_from_db()
+        self.assertEqual(self.pc.member_id, self.c.member.pk)
+        self.assertEqual(len(self.controls("session_revoked")), 1)  # the phone only
 
     def test_a_new_email_signs_out_their_phones(self) -> None:
         member = Member.objects.get(pk=self.c.member.pk)
@@ -319,6 +348,7 @@ class MemberAdminPathTests(_Case):
         self.assert_member_refused(self.c.member_token, "session_revoked")
         self.pc.refresh_from_db()
         self.assertFalse(self.pc.is_revoked)  # the PC is not a sign-in by email
+        self.assertEqual(self.pc.member_id, self.c.member.pk)  # ... and stays linked (L53 is about a company move)
 
     def test_switching_the_member_off_is_path_5(self) -> None:
         member = Member.objects.get(pk=self.c.member.pk)

@@ -7,6 +7,8 @@ Side effects (analytics + notifications) are explicit calls scheduled with
 """
 from __future__ import annotations
 
+import logging
+import threading
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -14,7 +16,7 @@ from django.conf import settings
 from django.contrib.auth import authenticate, password_validation
 from django.contrib.auth.models import update_last_login
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, close_old_connections, connection, transaction
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
 
@@ -25,6 +27,8 @@ from z_notification.services import notify
 from . import otp
 from .models import EarlyAccessRegistration as EAR
 from .models import OneTimeCode, Plan, PlanActivation, Subscription, User
+
+logger = logging.getLogger("zinwe.auth")
 
 PLATFORM_LABELS = {"windows": "Windows", "linux": "Linux", "macos": "macOS"}
 CONCERN_LABELS = {
@@ -249,11 +253,58 @@ def _issue_and_send(email: str, purpose: str, ip: str | None, recipient: User | 
     The code row is written whether or not anyone receives it, so cooldowns
     and hourly caps can't reveal whether an account exists. Raises
     `otp.OtpThrottled`.
+
+    The email itself goes out after commit on a background thread (`_start_code_send`), and a thread starts for
+    every request, recipient or not: an existing account's answer is no slower than an unknown email's, so response
+    times can't tell either (the same fix as the member codes, `z_apps.services._start_send`; DECISIONS L49–L53).
     """
     code = otp.issue_code(email, purpose, ip=ip)
-    if recipient is not None:
-        first_name = _first_name(recipient)
-        transaction.on_commit(lambda: send_code_email(email, purpose, code, first_name))
+    first_name = _first_name(recipient) if recipient is not None else None
+    transaction.on_commit(lambda: _start_code_send(email, purpose, code, first_name), robust=True)
+
+
+# Sends at once in this process; above this the send runs in the request (logged), never dropped.
+MAX_CODE_SEND_THREADS = 16
+_code_send_slots = threading.BoundedSemaphore(MAX_CODE_SEND_THREADS)
+
+
+def _start_code_send(email: str, purpose: str, code: str, first_name: str | None) -> None:
+    """After commit: one background thread per request (as `z_devices.web_push`), which emails the code when there is
+    a recipient (`first_name` set). `ZINWE_OWNER_CODE_INLINE` (the test run) sends in the request."""
+    if getattr(settings, "ZINWE_OWNER_CODE_INLINE", False):
+        send_code_if_recipient(email, purpose, code, first_name)
+        return
+    if not _code_send_slots.acquire(blocking=False):
+        logger.warning("Sign-in code sent in the request: %s sends are already running", MAX_CODE_SEND_THREADS)
+        send_code_if_recipient(email, purpose, code, first_name)
+        return
+    try:
+        threading.Thread(target=_send_code_in_background, args=(email, purpose, code, first_name),
+                         name="owner-code", daemon=True).start()
+    except BaseException:
+        _code_send_slots.release()
+        raise
+
+
+def _send_code_in_background(email: str, purpose: str, code: str, first_name: str | None) -> None:
+    try:
+        close_old_connections()
+        send_code_if_recipient(email, purpose, code, first_name)
+    finally:
+        _code_send_slots.release()
+        connection.close()
+
+
+def send_code_if_recipient(email: str, purpose: str, code: str, first_name: str | None) -> bool:
+    """Email the code when the request had a recipient. Never raises (the owner just asks for a new code)."""
+    if first_name is None:
+        return False
+    try:
+        send_code_email(email, purpose, code, first_name)
+        return True
+    except Exception:  # noqa: BLE001 -- the request already answered
+        logger.exception("Sign-in code email failed")
+        return False
 
 
 def _code_recipient(email: str, purpose: str) -> User | None:

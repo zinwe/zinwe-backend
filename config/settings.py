@@ -475,6 +475,10 @@ ZINWE_MEMBER_CONSENT_VERSION = env_str("ZINWE_MEMBER_CONSENT_VERSION", "2026-10-
 # Member sign-in codes are emailed from a background thread, so an eligible member's step 1 answers as fast as any
 # other email (z_apps.services._start_send). Tests set this to send in the request.
 ZINWE_MEMBER_CODE_INLINE = False
+# The owner's emailed codes (sign-up, sign-in, password reset) go out the same way (z_auth.services._start_code_send),
+# so an existing account's request answers as fast as an unknown email's. The test run sends them in the request,
+# so tests can read mail.outbox; the thread path has its own tests.
+ZINWE_OWNER_CODE_INLINE = sys.argv[1:2] == ["test"]
 
 ZINWE_DEVICE_HEARTBEAT_SECONDS = 60
 ZINWE_DEVICE_OFFLINE_AFTER_SECONDS = 3 * ZINWE_DEVICE_HEARTBEAT_SECONDS

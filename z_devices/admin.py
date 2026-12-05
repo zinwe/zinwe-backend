@@ -37,7 +37,8 @@ class MemberAdmin(admin.ModelAdmin):
         """v1.7 BE-03 (core §4.4): staff edits go through z_apps.revoke like the owner's own actions. Switching the
         member off ends every session, PC and live socket of theirs (path 5); moving them to another company or
         changing their email signs out their phones and member web (`member_changed`), which belonged to the old
-        company / address."""
+        company / address. A move to another company also unlinks the PCs enrolled in the old company (L53); an email
+        change keeps them (a PC is not bound to the email)."""
         from django.db import transaction
 
         from z_apps import revoke
@@ -55,6 +56,10 @@ class MemberAdmin(admin.ModelAdmin):
             elif old["owner_id"] != obj.owner_id or (old["email"] or "").lower() != (obj.email or "").lower():
                 revoke.member_sessions(MemberSession.objects.filter(member=obj),
                                        MemberSession.RevokeReason.MEMBER_CHANGED)
+                if old["owner_id"] != obj.owner_id:
+                    # L53 (core C41): the PCs enrolled in the old company stop acting for the member who moved.
+                    revoke.device_links(Device.objects.filter(member=obj).exclude(owner_id=obj.owner_id),
+                                        MemberSession.RevokeReason.MEMBER_CHANGED)
 
 
 @admin.register(EnrollmentKey)
