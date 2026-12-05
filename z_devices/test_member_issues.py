@@ -20,7 +20,7 @@ ADMIN = "/api/admin/issues/"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 
 
-class IssueSourceTests(DeviceTestCase):
+class IssueCase(DeviceTestCase):
     def setUp(self) -> None:
         super().setUp()
         cache.clear()  # throttle counters
@@ -38,6 +38,8 @@ class IssueSourceTests(DeviceTestCase):
         self.client.force_authenticate(staff)
         return staff
 
+
+class IssueSourceTests(IssueCase):
     def test_member_report_with_a_screenshot(self) -> None:
         response = self.client.post(URL, {
             "description": "  Tasks list is empty  ", "page": "Tasks", "context": {"viewport": "380x640", "secret": "x"},
@@ -114,3 +116,55 @@ class IssueSourceTests(DeviceTestCase):
                          [("Asha Rao", "owner@acme.in")])
         self.assertEqual(members["counts"]["new"], 1)
         self.assertEqual(self.client.get(ADMIN, {"source": "robot"}).status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class IssueKindTests(IssueCase):
+    """v1.6 HOME-01: a member's report can be a problem (default), a question ("Ask support") or an idea."""
+
+    def test_old_tray_without_kind_is_a_problem_and_the_answer_is_unchanged(self) -> None:
+        response = self.client.post(URL, {"description": "Tray froze"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.content)
+        self.assertEqual(list(response.json()), ["id"])
+        self.assertEqual(Issue.objects.get().kind, "problem")
+
+    def test_each_kind(self) -> None:
+        for kind in ("problem", "question", "idea"):
+            response = self.client.post(URL, {"description": f"A {kind}", "kind": kind}, format="json")
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.content)
+            self.assertEqual(Issue.objects.get(pk=response.json()["id"]).kind, kind)
+
+    def test_bad_kind_and_blank_words(self) -> None:
+        response = self.client.post(URL, {"description": "x", "kind": "bogus"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("kind", response.json())
+        for kind, message in (("question", "Tell us what you need."), ("idea", "Tell us what you need."),
+                              ("problem", "Tell us what went wrong."), (None, "Tell us what went wrong.")):
+            body = {"description": " "} if kind is None else {"description": " ", "kind": kind}
+            response = self.client.post(URL, body, format="json")
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(response.json()["description"], [message], kind)
+        self.assertFalse(Issue.objects.exists())
+
+    def test_throttle_is_still_10_an_hour(self) -> None:
+        for i in range(10):
+            kind = ("problem", "question", "idea")[i % 3]
+            self.assertEqual(self.client.post(URL, {"description": f"n{i}", "kind": kind}, format="json").status_code,
+                             status.HTTP_201_CREATED)
+        self.assertEqual(self.client.post(URL, {"description": "one more", "kind": "idea"}, format="json").status_code,
+                         status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_admin_inbox_carries_kind_and_the_badge_counts_every_kind(self) -> None:
+        self.client.post(URL, {"description": "Question", "kind": "question"}, format="json")
+        self.client.post(URL, {"description": "Idea", "kind": "idea"}, format="json")
+        self.as_owner()
+        self.client.post("/api/auth/issues/", {"description": "Owner problem"}, format="json")
+        # The member's reports stay invisible to the owner, whatever their kind.
+        self.assertEqual([r["description"] for r in self.client.get("/api/auth/issues/").json()], ["Owner problem"])
+        self.as_staff()
+        rows = self.client.get(ADMIN).json()["rows"]
+        self.assertEqual(sorted((r["description"], r["kind"]) for r in rows),
+                         [("Idea", "idea"), ("Owner problem", "problem"), ("Question", "question")])
+        self.assertEqual(self.client.get("/api/admin/badges/").json()["issues_new"], 3)
+        issue = Issue.objects.get(kind="idea")
+        self.assertEqual(self.client.patch(f"{ADMIN}{issue.pk}/", {"status": "looking"}, format="json").json()["kind"],
+                         "idea")

@@ -26,6 +26,8 @@ TASK_KEYS = {
     # v1.4 team tasks (additive)
     "member", "mode", "in_order", "repeat", "next_on", "group_id", "repeat_of_id", "people", "cantdo_note",
     "reopen_note", "nudged_at", "chat",
+    # v1.6 TASK-03 (additive)
+    "rev", "my_undo",
 }
 # The device's view adds its own block.
 DEVICE_TASK_KEYS = TASK_KEYS | {"me"}
@@ -96,7 +98,9 @@ class CreateTaskTests(TaskTestCase):
                             for s in body["steps"]))
         self.assertEqual([(a["by"], a["action"]) for a in body["activity"]], [("owner", "created")])
         # v1.4 adds who did it (member_id / member_name, null for the owner).
-        self.assertEqual(set(body["activity"][0]), {"at", "by", "action", "note", "member_id", "member_name"})
+        # v1.6 adds the row's id and its undo window (TASK-03).
+        self.assertEqual(set(body["activity"][0]),
+                         {"at", "by", "action", "note", "member_id", "member_name", "id", "undo_until", "undone_at"})
 
         message = Message.objects.get(pk=body["message_id"])
         self.assertEqual(message.kind, "task")

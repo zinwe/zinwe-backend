@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 from datetime import timedelta
+from typing import Any
 
 from django.conf import settings
 from django.db import models
@@ -461,6 +462,8 @@ class Task(models.Model):
     nudged_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    # v1.6 (TASK-03): +1 on every save, never down. Clients drop an answer whose rev is not newer than the one they hold.
+    rev = models.PositiveIntegerField(default=1, db_default=1)
 
     class Meta:
         ordering = ["-updated_at", "-id"]
@@ -471,6 +474,17 @@ class Task(models.Model):
 
     def __str__(self) -> str:
         return f"{self.title} -> {self.member} ({self.status})"
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        """Every save of an existing task bumps `rev` in the database (F() + 1, so a stale copy can't move it down)."""
+        if self._state.adding:
+            return super().save(*args, **kwargs)
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None and "rev" not in update_fields:
+            kwargs["update_fields"] = [*update_fields, "rev"]
+        self.rev = models.F("rev") + 1
+        super().save(*args, **kwargs)
+        self.rev = type(self).objects.filter(pk=self.pk).values_list("rev", flat=True).first() or 1
 
     @property
     def is_open(self) -> bool:
@@ -548,6 +562,12 @@ class TaskActivity(models.Model):
     member = models.ForeignKey(Member, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     action = models.CharField(max_length=16)
     note = models.TextField(blank=True, max_length=1000)
+    # v1.6 (TASK-03, task_undo.py): an undoable action (done, finished, approved, reopened, cancelled) can be undone
+    # by the same person until `undo_until` (at + 5 min). `before` / `after` are the state snapshots it changed.
+    undo_until = models.DateTimeField(null=True, blank=True)
+    undone_at = models.DateTimeField(null=True, blank=True)
+    before = models.JSONField(null=True, blank=True)
+    after = models.JSONField(null=True, blank=True)
 
     class Meta:
         ordering = ["at", "id"]

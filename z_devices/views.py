@@ -306,8 +306,9 @@ class DeviceFeedbackView(APIView):
 class DeviceIssueView(APIView):
     """
     POST /api/devices/issues/ (Device auth) -- Report an issue from the member's Zinwe window (F-13): {description,
-    page?, context?, screenshot_b64?} -> 201 {id}. It goes to the Zinwe team's Issues inbox, filed under the company
-    it came from; the owner doesn't see it, and nobody emails the member about it.
+    page?, context?, screenshot_b64?, kind?} -> 201 {id}. It goes to the Zinwe team's Issues inbox, filed under the
+    company it came from; the owner doesn't see it, and nobody emails the member about it. v1.6 (HOME-01): kind =
+    problem (default, older trays) | question ("Ask support") | idea ("Request a feature").
     """
 
     authentication_classes = [DeviceTokenAuthentication]
@@ -330,7 +331,7 @@ class DeviceIssueView(APIView):
             **v["context"], "app": "Zinwe window", "agent_version": device.agent_version, "platform": device.os_version,
         }
         issue = Issue(
-            owner=device.owner, source=Issue.Source.MEMBER, member=device.member, device=device,
+            owner=device.owner, source=Issue.Source.MEMBER, kind=v["kind"], member=device.member, device=device,
             description=v["description"], page=v["page"] or "Zinwe window", context=context, contact_ok=False,
         )
         if v.get("screenshot_b64"):
@@ -1212,14 +1213,17 @@ class TaskDetailView(_TaskView):
 class TaskActionView(_TaskView):
     """
     POST /api/devices/tasks/<id>/action/ -> Task
-    - owner: {action: approve|reopen|cancel|restore|nudge|reply|reassign|move_due, note?, member_id?, from_member_id?,
-      due_at?}
-    - device (a member on the task): {action: seen|start|tick|untick|help|cantdo|finish|accept|done|note, note?,
-      step_id?, step_done?}
+    - owner: {action: approve|reopen|cancel|restore|nudge|reply|reassign|move_due|undo, note?, member_id?,
+      from_member_id?, due_at?, undo_of?}
+    - device (a member on the task): {action: seen|start|tick|untick|help|cantdo|finish|accept|done|note|undo, note?,
+      step_id?, step_done?, undo_of?}
+    v1.6 undo (TASK-03): the same person's done / finish / approve / reopen / cancel, within 5 minutes. A refused undo
+    is 409 {code: nothing_to_undo|undo_not_yours|undo_locked|undo_conflict, detail, task} (task = the caller's Task now).
     """
 
     def post(self, request: Request, task_id: int) -> Response:
-        from .serializers import TaskDeviceActionSerializer, TaskOwnerActionSerializer
+        from .serializers import TaskDeviceActionSerializer, TaskOwnerActionSerializer, TaskSerializer, task_context
+        from .task_undo import UndoRefused
 
         device = _is_device(request)
         task = _task_for(request, task_id)
@@ -1229,15 +1233,24 @@ class TaskActionView(_TaskView):
         try:
             if device:
                 task = work_tasks.member_action(
-                    request.auth, task, data["action"], data["note"], data["step_id"], data["step_done"]
+                    request.auth, task, data["action"], data["note"], data["step_id"], data["step_done"],
+                    undo_of=data["undo_of"],
                 )
             else:
                 task = work_tasks.owner_action(
                     request.user, task, data["action"], data["note"], member_id=data["member_id"],
-                    due_at=data["due_at"], from_member_id=data["from_member_id"],
+                    due_at=data["due_at"], from_member_id=data["from_member_id"], undo_of=data["undo_of"],
                 )
         except work_tasks.TaskRefused as exc:
             return _refused(exc)
+        except UndoRefused as exc:
+            now = _task_for(request, task_id)
+            caller = request.auth if device else None
+            return Response(
+                {"code": exc.code, "detail": exc.detail,
+                 "task": TaskSerializer(now, context=task_context(request, caller, [now])).data},
+                status=status.HTTP_409_CONFLICT,
+            )
         return _task_response(request, task)
 
 

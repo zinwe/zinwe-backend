@@ -793,7 +793,7 @@ class IssueRowSerializer(serializers.ModelSerializer):
         model = Issue
         fields = [
             "id", "description", "page", "context", "contact_ok", "status", "reply", "replied_at", "resolved_at",
-            "created_at", "customer", "has_screenshot", "source", "member_name", "reporter_email",
+            "created_at", "customer", "has_screenshot", "source", "member_name", "reporter_email", "kind",
         ]
 
     def get_has_screenshot(self, obj: Issue) -> bool:

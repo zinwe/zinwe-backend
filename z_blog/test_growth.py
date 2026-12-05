@@ -26,7 +26,7 @@ class GrowthTests(SeriesTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.show = self.make_series(drip_enabled=True)
-        past = timezone.now() - timedelta(days=30)
+        past = MONDAY_IST_10 - timedelta(days=30)  # fixed to the test Monday, not today
         self.eps = []
         for n in range(1, 4):
             a = self.make_episode(self.show["id"], publish=False, title=f"Episode number {n}", tags="usb drives, pen drive")

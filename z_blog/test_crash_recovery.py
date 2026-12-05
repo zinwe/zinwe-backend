@@ -98,7 +98,7 @@ class DripCrashTests(SeriesTestCase):
     def setUp(self) -> None:
         super().setUp()
         show = self.make_series(drip_enabled=True)
-        published = timezone.now() - timedelta(days=30)
+        published = MONDAY_IST_10 - timedelta(days=30)  # fixed to the test Monday, not today (was a date bomb after 25 Nov)
         for n in range(1, 4):
             a = self.make_episode(show["id"], publish=False, title=f"Episode number {n}", newsletter_subject=f"Subject {n}")
             self.client.post(f"{STAFF}{a['id']}/publish/", {"at": (published + timedelta(minutes=n)).isoformat()}, format="json")

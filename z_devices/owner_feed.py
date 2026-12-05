@@ -103,8 +103,11 @@ def _approval_item(w: WorkLog) -> dict[str, Any]:
 def _task_rows(owner: User, prefs: NotificationPrefs, ent: Entitlements) -> QuerySet:
     if not (prefs.tasks and ent.has(plan.TEAM_CHAT)):
         return TaskActivity.objects.none()
-    # FR-20: a member asked for help on a task, or finished one (it now waits for the owner's OK).
-    return TaskActivity.objects.filter(task__owner=owner, by="member", action__in=TASK_ACTIONS).select_related(
+    # FR-20: a member asked for help on a task, or finished one (it now waits for the owner's OK). v1.6: not one they
+    # undid (TASK-03).
+    return TaskActivity.objects.filter(
+        task__owner=owner, by="member", action__in=TASK_ACTIONS, undone_at__isnull=True
+    ).select_related(
         "task__member", "member"
     )
 

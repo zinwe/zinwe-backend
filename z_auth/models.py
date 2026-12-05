@@ -1059,7 +1059,15 @@ class Issue(models.Model):
     F-13: members report from their Zinwe window too (`source=member`: `owner` is their company's owner, `member` /
     `device` who sent it; the owner doesn't see it), and staff from the admin app (`source=staff`: no owner, the
     staff user is `reporter`). Only the team reads those.
+
+    v1.6 (HOME-01): `kind` -- a member's report from their Zinwe window can also be a question for the Zinwe team or a
+    feature request (problem is the default, and what every older report and every owner/staff report is).
     """
+
+    class Kind(models.TextChoices):
+        PROBLEM = "problem", "Problem"
+        QUESTION = "question", "Question"
+        IDEA = "idea", "Feature request"
 
     class Source(models.TextChoices):
         OWNER = "owner", "Owner dashboard"
@@ -1074,6 +1082,9 @@ class Issue(models.Model):
 
     owner = models.ForeignKey("z_auth.User", null=True, blank=True, on_delete=models.CASCADE, related_name="issues")
     source = models.CharField(max_length=10, choices=Source.choices, default=Source.OWNER, db_index=True)
+    kind = models.CharField(
+        max_length=10, choices=Kind.choices, default=Kind.PROBLEM, db_default=Kind.PROBLEM, db_index=True
+    )
     member = models.ForeignKey(
         "z_devices.Member", on_delete=models.SET_NULL, null=True, blank=True, related_name="issues"
     )
