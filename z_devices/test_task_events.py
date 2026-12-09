@@ -264,3 +264,84 @@ class LegacyPathTests(EventCase):
         self.clear()
         self.assertEqual(move_todos().changed_ids, [])
         self.assertEqual(self.rows(), [])
+
+
+class ReviewFixEventTests(EventCase):
+    """be-tasks D5-D7 review (wave 4): findings 1, 11, 13."""
+
+    def test_a_window_delete_the_move_reapplies_is_task_removed_finding_1(self) -> None:
+        row = MemberTodo.objects.create(owner=self.owner, member=self.member, client_id="bbbbbbbb22222222",
+                                        title="Window to-do", updated_at=stamp(-30))
+        move_todos()
+        task = Task.objects.get(member=self.member, client_id="bbbbbbbb22222222")
+        self.clear()
+        # The v1.6 process deletes the row in the deploy window; the post-switch move runs again.
+        MemberTodo.objects.filter(pk=row.pk).update(deleted_at=stamp(-1), updated_at=stamp(-1), title="")
+        result = move_todos()
+        self.assertEqual((result.reapplied, result.changed_ids), (1, [task.pk]))
+        self.assertEqual(self.rows("task.upsert"), [])
+        removed = self.rows("task.removed")
+        self.assertEqual({(r.recipient, r.data["reason"]) for r in removed}, {(self.o, "deleted"), (self.a, "deleted")})
+        self.assertEqual({r.data["rev"] for r in removed}, {Task.objects.get(pk=task.pk).rev})
+
+    def test_a_merged_delete_is_removed_and_a_row_made_deleted_sends_nothing_finding_1(self) -> None:
+        from .test_member_todos import todo_url
+
+        self.as_device(self.token)
+        made = self.client.put(todo_url("cccccccc33333333"), {"title": "Made by the new process",
+                                                              "updated_at": stamp(-5).isoformat()}, format="json")
+        self.assertEqual(made.status_code, 201, made.content)
+        MemberTodo.objects.create(owner=self.owner, member=self.member, client_id="cccccccc33333333", title="",
+                                  updated_at=stamp(-1), deleted_at=stamp(-1))  # the old process deleted it later
+        MemberTodo.objects.create(owner=self.owner, member=self.member, client_id="dddddddd44444444", title="",
+                                  updated_at=stamp(-2), deleted_at=stamp(-2))  # deleted before anyone saw a task
+        self.clear()
+        result = move_todos()
+        self.assertEqual((result.merged, result.created), (1, 1))
+        self.assertEqual(self.rows("task.upsert"), [])
+        merged = Task.objects.get(member=self.member, client_id="cccccccc33333333")
+        self.assertIsNotNone(merged.deleted_at)
+        # The merged task is the new process's private one: Asha's devices drop it, the owner hears nothing.
+        self.assertEqual([(r.recipient, r.data["task_id"]) for r in self.rows("task.removed")], [(self.a, merged.pk)])
+
+    def test_a_respread_moves_and_sends_the_other_tiles_finding_11(self) -> None:
+        a, b = self.assigned(title="a"), self.assigned(title="b")
+        place(self.boss, a.pk, "next")
+        from .models import TaskPlacement
+
+        TaskPlacement.objects.filter(task=a).update(rank="0" * 29 + "1")
+        old = TaskPlacement.objects.get(task=a).updated_at
+        self.clear()
+        with transaction.atomic():
+            place(self.boss, b.pk, "next")  # before a: the lane is spread again
+        moved = TaskPlacement.objects.get(task=a)
+        self.assertGreater(moved.updated_at, old)
+        sent = {r.data["task_id"]: r.data for r in self.rows("task.placed")}
+        self.assertEqual(set(sent), {a.pk, b.pk})
+        self.assertEqual({r.recipient for r in self.rows("task.placed")}, {self.o})
+        self.assertEqual(sent[a.pk]["board"]["rank"], moved.rank)
+        self.assertEqual(sent[a.pk]["updated_at"], moved.updated_at.isoformat().replace("+00:00", "Z"))
+
+    def test_a_file_that_grows_too_old_updates_its_task_finding_13(self) -> None:
+        task = self.assigned()
+        device = Device.objects.get(member=self.member)
+        pc = Actor.for_device(device)
+        live, stopped = (ChatFile.objects.create(owner=self.owner, by_member=self.member, name=f"{n}.pdf", size=1,
+                                                 kind="document", holder=f"d{device.pk}") for n in ("live", "stop"))
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.attach(pc, task.pk, live.pk)
+            task_service.attach(pc, task.pk, stopped.pk)
+        with transaction.atomic():
+            files.stop(ChatFile.objects.get(pk=stopped.pk))
+        ChatFile.objects.filter(task=task).update(expires_at=timezone.now() - timedelta(minutes=1))
+        rev = Task.objects.get(pk=task.pk).rev
+        self.clear()
+        result = files.prune_chat_files()
+        self.assertEqual((result.expired, result.failed), (2, []))
+        self.assertEqual(Task.objects.get(pk=task.pk).rev, rev + 1)
+        self.assertEqual(self.reasons(), {(self.o, "edited"), (self.a, "edited")})
+        states = {a["name"]: a["state"] for a in self.rows("task.upsert")[0].data["task"]["attachments"]}
+        self.assertEqual(states, {"live.pdf": "old", "stop.pdf": "stopped"})
+        self.clear()
+        files.prune_chat_files()  # nothing new grew old: nothing sent
+        self.assertEqual(self.rows(), [])

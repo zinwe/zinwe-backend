@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone as dt_timezone
@@ -43,6 +44,8 @@ from z_auth.models import User
 from . import task_due, task_events, task_gone, task_undo, work_tasks
 from .models import Device, Member, Message, Task, TaskActivity, TaskPerson, TaskPlacement, TaskRemoval, TaskStep
 from .work_tasks import TaskRefused
+
+logger = logging.getLogger(__name__)
 
 S = Task.Status
 K = Task.Kind
@@ -1083,7 +1086,7 @@ def delete(actor: Actor, task_id: int) -> None:
     task_due.set_pair(task, None, None)
     task.save()
     TaskStep.objects.filter(task=task).delete()
-    _stop_files(task, now)
+    _stop_files(task, task.deleted_at)
     work_tasks._log(task, BY_MEMBER, "deleted", at=now, member=actor.member)
     # D7: the member (+ the owner when it could read the task) drop it; the tombstone stays for syncs.
     task_events.removed(task, [task.member_id], "deleted", rev=task.rev, owner_too=True)
@@ -1096,7 +1099,7 @@ def delete(actor: Actor, task_id: int) -> None:
 # (`Device`) or the owner's browser can hold one, so a `Member` session gets 403 files_need_pc on attach (R4); it may
 # still remove a file it added and download through the member file routes (member-api F3-F5).
 
-FILES_PER_TASK = 20  # L38
+FILES_PER_TASK = 20  # L38: files that can still be opened (stopped, lost or too old ones don't count)
 FILES_NEED_PC = "Add files from the Zinwe app on your PC."
 FILE_KINDS = ("image", "document", "file")  # L38: no video on tasks in v1.7 (and no audio: voice notes are chat)
 FILE_TYPE_REFUSED = "This type of file can't go on a task."
@@ -1117,6 +1120,17 @@ def _file_task(actor: Actor, task_id: int) -> Task:
     return task
 
 
+def _usable_files(qs: QuerySet, now: datetime) -> QuerySet:
+    """The files whose `state` is `ok` (z_chat.files.state): not stopped, not gone, not too old. Only these count
+    towards FILES_PER_TASK (L38): a task whose files ran out after 30 days takes new ones (review finding 4)."""
+    from z_chat import files
+
+    return qs.filter(stopped_at__isnull=True, gone_at__isnull=True, deleted_at__isnull=True).filter(
+        Q(expires_at__gt=now)
+        | Q(expires_at__isnull=True, created_at__gt=now - timedelta(days=files.FILE_KEEP_DAYS))
+    )
+
+
 def _attach(actor: Actor, task: Task, file_id: Any) -> Any:
     """Claim the caller's own unattached registration and put it on the task (inside the caller's transaction)."""
     from z_chat import files
@@ -1130,9 +1144,9 @@ def _attach(actor: Actor, task: Task, file_id: Any) -> Any:
     locked = Task.objects.select_for_update().get(pk=task.pk)
     from z_chat.models import ChatFile
 
-    if ChatFile.objects.filter(task=locked).count() >= FILES_PER_TASK:
-        raise TaskRefused(f"A task holds at most {FILES_PER_TASK} files.", field="file_id")
     now = timezone.now()
+    if _usable_files(ChatFile.objects.filter(task=locked), now).count() >= FILES_PER_TASK:
+        raise TaskRefused(f"A task holds at most {FILES_PER_TASK} files.", field="file_id")
     updated = ChatFile.objects.filter(pk=f.pk, attached_at__isnull=True).update(
         task=locked, task_added_by=actor.by, attached_at=now,
         expires_at=f.expires_at or f.created_at + timedelta(days=files.FILE_KEEP_DAYS),
@@ -1194,11 +1208,13 @@ def detach(actor: Actor, task_id: int, file_id: Any) -> Task:
     return _require(actor, task_id, legacy=False)
 
 
-def _stop_files(task: Task, now: datetime) -> None:
-    """A deleted personal task's files stop being shared (no event: the task itself is removed)."""
+def _stop_files(task: Task, deleted_at: datetime) -> None:
+    """A deleted personal task's files stop being shared (no event: the task itself is removed). Stamped with the
+    task's `deleted_at`, so an old agent's Undo (a newer legacy PUT) brings them back with the task
+    (`todo_move.apply_save`, review finding 10)."""
     from z_chat.models import ChatFile
 
-    ChatFile.objects.filter(task=task, stopped_at__isnull=True).update(stopped_at=now, thumb=None)
+    ChatFile.objects.filter(task=task, stopped_at__isnull=True).update(stopped_at=deleted_at, thumb=None)
 
 
 # --- Day board (D6: contract 6.3, TD6, DECISIONS L37) ------------------------------------------------------------
@@ -1206,10 +1222,16 @@ def _stop_files(task: Task, now: datetime) -> None:
 # Lanes are per viewer and for one day (`TaskPlacement`, `viewer_member` null = the owner). A placement from another
 # day is ignored: the board starts fresh each day from the due dates. Moving Today <-> Next only places the tile; the
 # due date never changes (L37). Dragging to Done is the matching action, with its 5-minute undo; dragging out of Done
-# is that undo (after it: a member 409 undo_locked, the owner reopens).
+# is that undo (after it: a member 409 undo_locked, the owner reopens or restores).
+#
+# The owner's board holds assigned tasks only: the owner has no action on a personal task (contract 2), so a personal
+# tile could never be dropped on Done (review finding 3). Board writes of one viewer are serialized
+# (`_lock_board`), so two drops at once never get the same rank (review findings 5, 9).
 
 LANES = ("today", "next", "done")
-DAY_BOARD_MAX = 500
+DAY_BOARD_MAX = 500  # open tiles in one answer (newest first); past it the oldest open tiles are left out (logged)
+DAY_BOARD_DONE_MAX = 100  # Done tiles, counted apart, so a full board never pushes the Done lane out (finding 6)
+BOARD_LOCK_OWNER, BOARD_LOCK_MEMBER = 0x7A42, 0x7A43  # pg_advisory_xact_lock(kind, viewer id) namespaces
 RANK_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 RANK_MAX = 32  # TaskPlacement.rank
 
@@ -1312,8 +1334,11 @@ def day_board(actor: Actor, *, scope: str = "all", member_id: int | None = None,
     """
     GET tasks/?view=day (contract 6.3): open tasks + tasks done today for the viewer, each with `board`. Order: Today,
     Next, Done; inside Today and Next the tiles without a placement first, newest first (6.1), then placed tiles by
-    `rank`; Done by the time it became done, newest first. The whole board in one answer (at most 500 tiles, no
-    cursor). Returns {"results", "boards": {task_id: board}, "server_time"}.
+    `rank`; Done by the time it became done, newest first. The whole board in one answer (no cursor). Returns {"results", "boards": {task_id: board}, "server_time", "truncated"}.
+
+    Caps (review finding 6): at most DAY_BOARD_MAX open tiles (the newest; `truncated` True and a warning logged when
+    more exist) and, apart from them, at most DAY_BOARD_DONE_MAX tiles done today, so the Done lane always shows.
+    The owner's board has assigned tasks only (finding 3).
     """
     from .work_time import day_start, work_zone
 
@@ -1323,14 +1348,23 @@ def day_board(actor: Actor, *, scope: str = "all", member_id: int | None = None,
     today = board_day(actor.owner, now)
     start = day_start(today, work_zone(actor.owner))
     qs = visible(actor)
+    if actor.is_owner:
+        qs = qs.filter(kind=K.ASSIGNED)
     if scope != "all":
         qs = qs.filter(kind=scope)
     if member_id is not None:
         qs = qs.filter(work_tasks._for_member(member_id))
     if group_id is not None:
         qs = qs.filter(group_id=group_id)
-    qs = _ordered(actor, qs, "all", "newest").filter(Q(_done=0) | Q(_done=1, _sort__gte=start))
-    ids = list(qs.values_list("pk", flat=True)[:DAY_BOARD_MAX])
+    qs = _ordered(actor, qs, "all", "newest")
+    open_ids = list(qs.filter(_done=0).values_list("pk", flat=True)[:DAY_BOARD_MAX + 1])
+    truncated = len(open_ids) > DAY_BOARD_MAX
+    if truncated:
+        open_ids = open_ids[:DAY_BOARD_MAX]
+        logger.warning("day board of %s %s holds more than %s open tasks: the oldest are left out",
+                       "owner" if actor.is_owner else "member", actor.member_id or actor.owner.pk, DAY_BOARD_MAX)
+    done_ids = list(qs.filter(_done=1, _sort__gte=start).values_list("pk", flat=True)[:DAY_BOARD_DONE_MAX])
+    ids = open_ids + done_ids
     found = {t.pk: t for t in work_tasks.with_details(Task.objects.filter(pk__in=ids))}
     tasks = [found[i] for i in ids if i in found]  # newest first inside open, latest done first inside done
     placed = _placements(actor, ids, today)
@@ -1352,38 +1386,99 @@ def day_board(actor: Actor, *, scope: str = "all", member_id: int | None = None,
         ranked = sorted((t for t in lanes[lane] if boards[t.pk]["placed"]), key=lambda t: (boards[t.pk]["rank"], t.pk))
         out += loose + ranked  # Python's string order (never the database collation, 9.4 T1)
     out += lanes["done"]
-    return {"results": out, "boards": boards, "server_time": now - SYNC_OVERLAP}
+    return {"results": out, "boards": boards, "server_time": now - SYNC_OVERLAP, "truncated": truncated}
+
+
+def _lock_board(actor: Actor) -> None:
+    """
+    Serialize the board writes of one viewer, inside the caller's transaction (review findings 5, 9). Without it two
+    drops at once (a double drag, a phone and a PC) read the same lane, compute the same rank and both write it, or
+    both insert the same placement (IntegrityError -> 500). PostgreSQL: a transaction-scoped advisory lock on (owner |
+    member, viewer id), so nothing else waits on it. SQLite (tests, local) already lets one writer in at a time;
+    `_save_placement` still copes with an insert race there.
+    """
+    from django.db import connection
+
+    if connection.vendor != "postgresql":
+        return
+    kind, viewer = (BOARD_LOCK_OWNER, actor.owner.pk) if actor.is_owner else (BOARD_LOCK_MEMBER, actor.member_id)
+    with connection.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(CAST(%s AS integer), CAST(%s AS integer))", [kind, viewer])
+
+
+def _lane_rows(actor: Actor, task: Task, lane: str, today: date) -> list[TaskPlacement]:
+    """This viewer's other placed tiles of `lane` for today, in board order (rank, then id: Python's string order)."""
+    rows = TaskPlacement.objects.select_for_update().filter(day=today, lane=lane).exclude(task_id=task.pk)
+    rows = rows.filter(viewer_member__isnull=True) if actor.is_owner else rows.filter(viewer_member=actor.member)
+    return sorted(rows, key=lambda r: (r.rank, r.task_id))
+
+
+def _rank_after(ordered: list[TaskPlacement], index: int | None) -> str | None:
+    """A key right after `ordered[index]` (first when None), or None when the neighbours hold the same key (a tie left
+    by an older race: no key fits between them, finding 9) or the key grew too long."""
+    low = ordered[index].rank if index is not None else None
+    nxt = ordered[index + 1] if index is not None and index + 1 < len(ordered) else (
+        ordered[0] if index is None and ordered else None)
+    high = nxt.rank if nxt is not None else None
+    if low is not None and high is not None and low >= high:
+        return None
+    rank = rank_between(low, high)
+    return rank if len(rank) <= RANK_MAX - 2 else None
+
+
+def _respread(actor: Actor, lane: str, ordered: list[TaskPlacement]) -> None:
+    """Fresh, evenly spread keys for the lane (order kept). Each re-ranked tile moves its `updated_at` and sends
+    `task.placed` to the viewer's own sessions, so they don't keep the old keys (review finding 11)."""
+    now = timezone.now()
+    viewer = None if actor.is_owner else actor.member
+    for row, key in zip(ordered, spread_ranks(len(ordered))):
+        TaskPlacement.objects.filter(pk=row.pk).update(rank=key, updated_at=now)
+        row.rank, row.updated_at = key, now
+    tasks = Task.objects.in_bulk([row.task_id for row in ordered])
+    for row in ordered:
+        if row.task_id in tasks:
+            task_events.placed(tasks[row.task_id], viewer, {"lane": lane, "rank": row.rank, "placed": True}, now)
 
 
 def _new_rank(actor: Actor, task: Task, lane: str, after_id: int | None, today: date) -> str:
     """The rank that puts `task` right after `after_id` among this viewer's placed tiles of `lane` (first when
-    `after_id` is None or a tile without a placement). Keys grown too long are spread again (order kept)."""
-    rows = TaskPlacement.objects.select_for_update().filter(day=today, lane=lane).exclude(task_id=task.pk)
-    rows = rows.filter(viewer_member__isnull=True) if actor.is_owner else rows.filter(viewer_member=actor.member)
-    ordered = sorted(rows, key=lambda r: (r.rank, r.task_id))
+    `after_id` is None or a tile without a placement). Keys grown too long, or two neighbours with the same key, make
+    the lane spread again first (order kept). The caller holds `_lock_board`."""
+    ordered = _lane_rows(actor, task, lane, today)
     index = next((i for i, r in enumerate(ordered) if r.task_id == after_id), None) if after_id is not None else None
-    low = ordered[index].rank if index is not None else None
-    nxt = ordered[index + 1] if index is not None and index + 1 < len(ordered) else (
-        ordered[0] if index is None and ordered else None)
-    rank = rank_between(low, nxt.rank if nxt is not None else None)
-    if len(rank) <= RANK_MAX - 2:
+    rank = _rank_after(ordered, index)
+    if rank is not None:
         return rank
-    # Respread the lane, then place again.
-    for row, key in zip(ordered, spread_ranks(len(ordered))):
-        TaskPlacement.objects.filter(pk=row.pk).update(rank=key)
-        row.rank = key
-    low = ordered[index].rank if index is not None else None
-    nxt = ordered[index + 1] if index is not None and index + 1 < len(ordered) else (
-        ordered[0] if index is None and ordered else None)
-    return rank_between(low, nxt.rank if nxt is not None else None)
+    _respread(actor, lane, ordered)
+    rank = _rank_after(ordered, index)
+    if rank is None:  # fresh keys are distinct and at most a few characters: never reached
+        raise RuntimeError("day board: no rank after a respread")
+    return rank
+
+
+def _save_placement(task: Task, viewer: Member | None, values: dict[str, Any]) -> TaskPlacement:
+    """Insert or update this viewer's placement. An insert that lost a race (the same task and viewer inserted at
+    once, a database without `_lock_board`) updates the row the other request made, never a 500 (finding 5)."""
+    try:
+        with transaction.atomic():
+            row, _ = TaskPlacement.objects.update_or_create(task=task, viewer_member=viewer, defaults=values)
+            return row
+    except IntegrityError:
+        row = TaskPlacement.objects.select_for_update().get(task=task, viewer_member=viewer)
+        for name, value in values.items():
+            setattr(row, name, value)
+        row.save()
+        return row
 
 
 def place(actor: Actor, task_id: int, lane: Any, after_id: Any = None) -> dict[str, Any]:
     """
     PUT tasks/<id>/place/ {lane, after_id} (contract 6.3, 7). Today / Next: this viewer's placement for today only,
     never the due date (L37); `task.placed` to the viewer's own subject. Done: the matching action with undo (member
-    `done`, owner `approve`, personal `done`). Out of Done: `undo` inside the window; after it a member gets 409
-    undo_locked (UndoRefused), the owner reopens. Answer {task_id, board, updated_at} (+ `task` when an action ran).
+    `done`, owner `approve`, personal `done`). Out of Done: `undo` inside the window; after it, or when the tile was
+    closed by someone else, a member gets 409 undo_locked (UndoRefused), the owner reopens (restores a cancelled
+    one). The owner's board has no personal tasks: placing one is 403 (finding 3). Answer {task_id, board,
+    updated_at} (+ `task` when an action ran).
     """
     if lane not in LANES:
         raise TaskRefused("Pick today, next or done.", field="lane")
@@ -1392,8 +1487,11 @@ def place(actor: Actor, task_id: int, lane: Any, after_id: Any = None) -> dict[s
     task = _require(actor, task_id, legacy=False)
     if not actor.is_owner and actor.member is None:
         raise TaskNotFound()
+    if actor.is_owner and task.kind == K.PERSONAL:
+        raise TaskForbidden(f"Only {work_tasks.first_name(task.member.name)} works on their own task.")
     acted = False
     with transaction.atomic():
+        _lock_board(actor)
         if lane == "done":
             if not _is_done_for(actor, task):
                 act(actor, task.pk, "approve" if actor.is_owner else "done")
@@ -1411,8 +1509,7 @@ def place(actor: Actor, task_id: int, lane: Any, after_id: Any = None) -> dict[s
         today = board_day(actor.owner)
         rank = _new_rank(actor, task, lane, after_id, today)
         viewer = None if actor.is_owner else actor.member
-        row, _ = TaskPlacement.objects.update_or_create(task=task, viewer_member=viewer,
-                                                        defaults={"lane": lane, "rank": rank, "day": today})
+        row = _save_placement(task, viewer, {"lane": lane, "rank": rank, "day": today})
         board = {"lane": row.lane, "rank": row.rank, "placed": True}
         task_events.placed(task, viewer, board, row.updated_at)
     answer: dict[str, Any] = {"task_id": task.pk, "board": board, "updated_at": row.updated_at}
@@ -1421,10 +1518,32 @@ def place(actor: Actor, task_id: int, lane: Any, after_id: Any = None) -> dict[s
     return answer
 
 
+def _locked_tile(task: Task) -> task_undo.UndoRefused:
+    """409 undo_locked for a member's drag out of Done that has no undo of theirs to run (the same words as
+    `task_undo.undo` after the 5 minutes)."""
+    if task.kind == K.PERSONAL:
+        return task_undo.UndoRefused("undo_locked", "This task is done and locked.")
+    return task_undo.UndoRefused(
+        "undo_locked", f"This task is locked. Ask {work_tasks.owner_first_name(task.owner)} to reopen it.")
+
+
 def _drag_back(actor: Actor, task: Task) -> None:
-    """Out of Done: the caller's undo inside its window; the owner reopens after it (contract 6.3)."""
+    """
+    Out of Done (contract 6.3). A member: their own undo inside its window; any other refusal goes to the caller
+    (undo_locked, undo_conflict...). A tile someone else closed (the owner approved or cancelled, a teammate settled
+    an any/all task) leaves the member nothing to undo: that is 409 undo_locked too, the code 6.3 names for "no way
+    back but asking the owner" (review finding 2). The owner: their undo inside the window, else reopen, or restore
+    for a cancelled task (reopen refuses a cancelled one, finding 12).
+    """
     if not actor.is_owner:
-        act(actor, task.pk, "undo")  # UndoRefused (409 undo_locked / undo_conflict...) goes to the caller
+        try:
+            act(actor, task.pk, "undo")
+        except task_undo.UndoRefused as exc:
+            if exc.code != "nothing_to_undo":
+                raise
+            raise _locked_tile(task) from None
+        if _is_done_for(actor, _require(actor, task.pk, legacy=False)):
+            raise _locked_tile(task)  # their undo was used already (a repeat): still done, nothing to run
         return
     try:
         act(actor, task.pk, "undo")
@@ -1432,7 +1551,7 @@ def _drag_back(actor: Actor, task: Task) -> None:
         pass
     fresh = _require(actor, task.pk, legacy=False)
     if _is_done_for(actor, fresh):
-        act(actor, task.pk, "reopen")
+        act(actor, task.pk, "restore" if fresh.status == S.CANCELLED else "reopen")
 
 
 # --- Task JSON helpers (v2 fields; the serializer of D3 reads these) -------------------------------------------

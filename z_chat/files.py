@@ -636,7 +636,12 @@ class FilePruneResult:
 
 def prune_chat_files(now: datetime | None = None, dry_run: bool = False) -> FilePruneResult:
     """Too old (FILE_KEEP_DAYS): marked (deleted_at) and the preview dropped; the row stays so the line says "Not
-    shared any more". Registrations never attached within an hour: deleted. No disk work: there is nothing on disk."""
+    shared any more". Registrations never attached within an hour: deleted. No disk work: there is nothing on disk.
+
+    A task whose file went from `ok` to `old` here gets `rev` + 1 and `task.upsert` (reason `edited`),
+    in the same transaction, as a stop or a lost file does (`_line_changed`): clients holding the task see the file as
+    no longer available without a reload (review finding 13). Stopped or lost files keep showing that state (it wins
+    over `old`), so they send nothing."""
     now = now or timezone.now()
     result = FilePruneResult()
     old = ChatFile.objects.filter(deleted_at__isnull=True, expires_at__lte=now)
@@ -646,8 +651,25 @@ def prune_chat_files(now: datetime | None = None, dry_run: bool = False) -> File
     if not dry_run:
         try:
             with transaction.atomic():
+                task_ids = sorted(set(old.filter(task__isnull=False, stopped_at__isnull=True, gone_at__isnull=True)
+                                      .values_list("task_id", flat=True)))
                 old.update(deleted_at=now, thumb=None)
                 stale.delete()
+                _tasks_files_expired(task_ids, now)
         except Exception as exc:  # noqa: BLE001 -- reported, the other jobs carry on
             result.failed.append(repr(exc))
     return result
+
+
+def _tasks_files_expired(task_ids: list[int], now: datetime) -> None:
+    """D5/D7: tasks whose files grew too old: `rev` + 1, `task.upsert` (reason `edited`, actor null: nobody did it)."""
+    if not task_ids:
+        return
+    from django.db.models import F
+
+    from z_devices import task_events
+    from z_devices.models import Task
+
+    for task_id in task_ids:
+        if Task.objects.filter(pk=task_id).update(rev=F("rev") + 1, updated_at=now):
+            task_events.upsert(task_id, "edited", None)

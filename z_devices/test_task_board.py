@@ -7,9 +7,16 @@ undo (a member 409 after 5 minutes, the owner reopens).
 from __future__ import annotations
 
 import random
+import threading
 from datetime import date, timedelta
+from typing import Any
+from unittest import skipUnless
 
+from django.db import connection
+from django.test import TransactionTestCase
 from django.utils import timezone
+
+from z_apps._testing import make_company
 
 from . import task_service
 from .models import Task, TaskActivity, TaskPerson, TaskPlacement
@@ -220,3 +227,137 @@ class RankKeyTests(ApiCase):
 
     def test_board_day_is_the_work_zone_date(self) -> None:
         self.assertIsInstance(board_day(self.owner), date)
+
+
+class BoardReviewFixTests(BoardCase):
+    """be-tasks D5-D7 review (wave 4): findings 2, 3, 5, 6, 9, 12."""
+
+    def test_member_drag_out_of_a_tile_someone_else_closed_is_undo_locked_finding_2(self) -> None:
+        task = self.assigned()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.boss, task.pk, "cancel")
+        self.as_member()
+        body = self.put(task, "today", code=409)  # Asha has nothing of her own to undo
+        self.assertEqual(body["code"], "undo_locked")
+        self.assertIn("reopen", body["detail"])
+        self.assertEqual(body["task"]["status"], "cancelled")
+        self.assertEqual(Task.objects.get(pk=task.pk).status, Task.Status.CANCELLED)
+
+    def test_member_drag_out_after_her_undo_was_used_is_undo_locked_finding_2(self) -> None:
+        task = self.assigned()
+        self.as_member()
+        self.put(task, "done")
+        self.put(task, "today")  # her undo, used
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.boss, task.pk, "cancel")
+        self.assertEqual(self.put(task, "next", code=409)["code"], "undo_locked")
+        self.assertFalse(TaskPlacement.objects.filter(task=task, lane="next").exists())
+
+    def test_owner_board_has_no_personal_tasks_and_placing_one_is_403_finding_3(self) -> None:
+        own = self.personal(self.asha, title="readable to-do")
+        Task.objects.filter(pk=own.pk).update(visibility=Task.Visibility.OWNER_CAN_READ)
+        work = self.assigned(title="assigned")
+        self.assertEqual(set(self.lanes(self.boss)), {work.pk})
+        self.assertEqual(day_board(self.boss, scope="personal")["results"], [])
+        self.assertIn(own.pk, self.lanes(self.asha))  # still on Asha's own board
+        self.as_owner()
+        for lane in ("today", "next", "done"):
+            self.assertEqual(self.call("put", url(own.pk, "place/"), {"lane": lane}).status_code, 403)
+        self.assertFalse(TaskPlacement.objects.filter(task=own).exists())
+        self.assertEqual(Task.objects.get(pk=own.pk).status, Task.Status.TODO)
+
+    def test_owner_drags_a_cancelled_tile_back_after_the_window_restores_it_finding_12(self) -> None:
+        task = self.assigned()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.boss, task.pk, "cancel")
+        self.expire_undo(task)
+        self.as_owner()
+        back = self.put(task, "today")
+        self.assertNotEqual(back["task"]["status"], "cancelled")
+        self.assertEqual(back["board"], {"lane": "today", "rank": back["board"]["rank"], "placed": True})
+        self.assertTrue(TaskActivity.objects.filter(task=task, action="restored").exists())
+
+    def test_tied_neighbours_are_spread_before_placing_between_them_finding_9(self) -> None:
+        a, b, c = (self.assigned(title=t) for t in "abc")
+        place(self.boss, a.pk, "next")
+        place(self.boss, b.pk, "next", a.pk)
+        TaskPlacement.objects.filter(task__in=[a, b]).update(rank="i")  # the tie an old race left
+        place(self.boss, c.pk, "next", a.pk)  # between a and b
+        ranks = dict(TaskPlacement.objects.values_list("task_id", "rank"))
+        self.assertLess(ranks[a.pk], ranks[c.pk])
+        self.assertLess(ranks[c.pk], ranks[b.pk])
+        self.assertEqual(self.order(self.boss), [a.pk, c.pk, b.pk])
+        d = self.assigned(title="d")
+        place(self.boss, d.pk, "next", c.pk)  # and later drops still land where they were dropped
+        self.assertEqual(self.order(self.boss), [a.pk, c.pk, d.pk, b.pk])
+
+    def test_an_insert_race_updates_the_other_row_never_500_finding_5(self) -> None:
+        from unittest import mock
+
+        from django.db import IntegrityError
+
+        task = self.assigned()
+        place(self.boss, task.pk, "today")  # the row the other request made
+        with mock.patch.object(TaskPlacement.objects, "update_or_create", side_effect=IntegrityError("dup")):
+            answer = place(self.boss, task.pk, "next")
+        self.assertEqual(answer["board"]["lane"], "next")
+        self.assertEqual(list(TaskPlacement.objects.values_list("lane", flat=True)), ["next"])
+
+    def test_the_cap_keeps_the_done_lane_and_logs_finding_6(self) -> None:
+        from unittest import mock
+
+        done = self.personal(self.asha, title="done today")
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.asha, done.pk, "done")
+        opened = [self.personal(self.asha, title=f"open {i}") for i in range(3)]
+        with mock.patch.object(task_service, "DAY_BOARD_MAX", 2), \
+                self.assertLogs("z_devices.task_service", "WARNING"):
+            board = day_board(self.asha)
+        ids = [t.pk for t in board["results"]]
+        self.assertEqual(ids, [opened[2].pk, opened[1].pk, done.pk])  # the newest open ones, and Done still shows
+        self.assertTrue(board["truncated"])
+        self.assertFalse(day_board(self.asha)["truncated"])
+
+
+@skipUnless(connection.vendor == "postgresql", "PostgreSQL only: the advisory lock and READ COMMITTED races")
+class PlaceRaceTests(TransactionTestCase):
+    """Findings 5 and 9 on the real database: two drops at once for one viewer never share a rank, and two writes of
+    the same placement never answer 500 (`_lock_board`)."""
+
+    def setUp(self) -> None:
+        self.company = make_company("boardrace")
+        self.boss = task_service.Actor.for_owner(self.company.owner)
+        self.tasks = [task_service.create(self.boss, title=f"Race {i}",
+                                          who={"member_ids": [self.company.member.pk]})[0] for i in range(2)]
+
+    def race(self, calls: list[tuple[int, str]]) -> list[Any]:
+        barrier = threading.Barrier(len(calls))
+        out: list[Any] = [None] * len(calls)
+
+        def run(i: int, task_id: int, lane: str) -> None:
+            try:
+                barrier.wait(timeout=10)
+                out[i] = place(self.boss, task_id, lane)
+            except Exception as exc:  # noqa: BLE001 -- the test reads it
+                out[i] = exc
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=run, args=(i, *call)) for i, call in enumerate(calls)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        return out
+
+    def test_two_drops_into_an_empty_lane_get_different_ranks(self) -> None:
+        out = self.race([(self.tasks[0].pk, "next"), (self.tasks[1].pk, "next")])
+        self.assertFalse([o for o in out if isinstance(o, Exception)], out)
+        ranks = list(TaskPlacement.objects.values_list("rank", flat=True))
+        self.assertEqual(len(ranks), 2)
+        self.assertEqual(len(set(ranks)), 2, ranks)
+
+    def test_the_same_placement_twice_at_once_is_one_row(self) -> None:
+        out = self.race([(self.tasks[0].pk, "today"), (self.tasks[0].pk, "next")])
+        self.assertFalse([o for o in out if isinstance(o, Exception)], out)
+        self.assertEqual(TaskPlacement.objects.filter(task=self.tasks[0]).count(), 1)

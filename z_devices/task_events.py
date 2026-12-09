@@ -9,11 +9,12 @@ viewer. This module is the task side's glue, called by every task write path:
 - `upsert(task_id, reason, actor, rev_before)`: `task.upsert` to the owner (assigned; personal only when
   `owner_can_read`) and every person on the task, when the Task JSON changed (`rev` moved past `rev_before`).
   Callers: `task_service` create / edit / act / attachments / place-to-Done, the legacy to-do `PUT` / `DELETE`
-  (`member_todos`), the post-switch `move_todos` (reason `moved`) and a file on a task that stops or goes
-  (`z_chat.files`).
+  (`member_todos`), a file on a task that stops, goes or grows too old (`z_chat.files`).
+- `moved(task_ids, quiet)`: the post-switch `move_todos`: `task.upsert` (reason `moved`), or `task.removed` (reason
+  `deleted`) for a task deleted now.
 - `removed(task, member_ids, reason, rev, owner_too)`: `task.removed` to the people who lost the task (+ the owner on a
   delete it could see). Called by `task_gone.record` (any-mode take, reassign, the undone approve's repeat copy) and by
-  the personal-task deletes.
+  the personal-task deletes (and `moved` for a delete the move re-applied).
 - `placed(...)`: `task.placed` to the viewer's own subject only.
 - `chat_line(line)`: a task thread line = `task.chat.message.new` AND `admin_chat.message.new` (L7), through
   `z_devices.services.line_posted` (be-core K5), which the admin chat POSTs with `about_task` use too.
@@ -86,15 +87,27 @@ def upsert(task_id: int, reason: str, actor: Any, rev_before: int | None = None)
     return True
 
 
-def upsert_many(task_ids: Iterable[int], reason: str, actor_of: Any = None) -> int:
-    """One `task.upsert` per task (e.g. reason `moved`); `actor_of(task)` -> the actor (default: the task's member)."""
+def moved(task_ids: Iterable[int], quiet: Iterable[int] = ()) -> int:
+    """
+    The post-switch `move_todos` (contract 9.1 item 3): one event per task it made or changed. A task that is not
+    deleted gets `task.upsert` (reason `moved`, actor = its member). A deleted one (a delete re-applied from the deploy
+    window, or merged into a task the new process made) gets `task.removed` (reason `deleted`, + the owner when it
+    could read it), as the personal-task delete sends (tasks 8; review finding 1), unless it is in `quiet` (made
+    already deleted: no client ever saw it). Returns the number of tasks an event went out for.
+    """
+    quiet = set(quiet)
     n = 0
     for task_id in task_ids:
         task = Task.objects.select_related("member").filter(pk=task_id).first()
         if task is None:
             continue
-        actor = actor_of(task) if actor_of is not None else member_actor(task.member)
-        n += int(upsert(task_id, reason, actor))
+        if task.deleted_at is not None:
+            if task_id in quiet or not _streaming(task.owner_id):
+                continue
+            removed(task, [task.member_id], "deleted", rev=task.rev, owner_too=True)
+            n += 1
+            continue
+        n += int(upsert(task_id, "moved", member_actor(task.member)))
     return n
 
 

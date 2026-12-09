@@ -228,3 +228,69 @@ class FileAccessTests(FileCase):
             login()
             thumb = self.ok(self.call("get", url(task.pk)))["attachments"][0]["thumb_url"]
             self.assertIn(routes[route] + str(f.pk), thumb)
+
+
+class FileReviewFixTests(FileCase):
+    """be-tasks D5-D7 review (wave 4): findings 4 and 10."""
+
+    def test_only_files_that_still_open_count_towards_twenty_finding_4(self) -> None:
+        task = self.assigned()
+        made = [self.owner_file(name=f"f{i}.pdf") for i in range(FILES_PER_TASK)]
+        for f in made:
+            self.attach(self.boss, task, f)
+        with self.assertRaisesMessage(TaskRefused, "at most 20"):
+            task_service.attach(self.boss, task.pk, self.owner_file().pk)
+        ChatFile.objects.filter(pk__in=[f.pk for f in made[:3]]).update(
+            expires_at=timezone.now() - timedelta(minutes=1))  # 30 days are over (L38)
+        ChatFile.objects.filter(pk=made[3].pk).update(stopped_at=timezone.now())
+        ChatFile.objects.filter(pk=made[4].pk).update(gone_at=timezone.now())
+        for _ in range(5):
+            self.attach(self.boss, task, self.owner_file())
+        with self.assertRaisesMessage(TaskRefused, "at most 20"):
+            task_service.attach(self.boss, task.pk, self.owner_file().pk)
+        self.assertEqual(ChatFile.objects.filter(task=task).count(), FILES_PER_TASK + 5)
+
+    def test_an_old_agents_undo_of_a_legacy_delete_brings_the_files_back_finding_10(self) -> None:
+        from .test_member_todos import CLIENT_ID, stamp, todo_url
+
+        self.as_device(self.token)
+        made = self.client.put(todo_url(), {"title": "Pay the rent", "updated_at": stamp(-10).isoformat()},
+                               format="json")
+        self.assertEqual(made.status_code, 201, made.content)
+        task = Task.objects.get(member=self.member, client_id=CLIENT_ID)
+        kept, sender_stopped = self.pc_file(name="lease.pdf"), self.pc_file(name="old.pdf")
+        self.attach(self.asha_pc, task, kept)
+        self.attach(self.asha_pc, task, sender_stopped)
+        ChatFile.objects.filter(pk=sender_stopped.pk).update(stopped_at=timezone.now() - timedelta(minutes=8))
+        # (Attaching moved the task's client time to now (X-18): the PC's later writes are newer.)
+        gone = self.client.delete(todo_url(), {"updated_at": stamp(1).isoformat()}, format="json")
+        self.assertIn(gone.status_code, (200, 204), gone.content)
+        self.assertEqual(files.state(ChatFile.objects.get(pk=kept.pk)), files.STATE_STOPPED)
+        # A second, newer delete moves the stamp along with deleted_at.
+        self.client.delete(todo_url(), {"updated_at": stamp(2).isoformat()}, format="json")
+        # The PC's Undo: the same to-do again, newer.
+        back = self.client.put(todo_url(), {"title": "Pay the rent", "updated_at": stamp(3).isoformat()},
+                               format="json")
+        self.assertEqual(back.status_code, 200, back.content)
+        task.refresh_from_db()
+        self.assertIsNone(task.deleted_at)
+        self.assertEqual(files.state(ChatFile.objects.get(pk=kept.pk)), files.STATE_OK)
+        self.assertEqual(files.state(ChatFile.objects.get(pk=sender_stopped.pk)), files.STATE_STOPPED)
+        self.assertIsNotNone(task_service.get_task(self.asha_pc, task.pk))
+
+    def test_a_legacy_undo_after_a_v17_delete_brings_the_files_back_finding_10(self) -> None:
+        from .test_member_todos import CLIENT_ID, stamp, todo_url
+
+        self.as_device(self.token)
+        self.client.put(todo_url(), {"title": "Book the venue", "updated_at": stamp(-10).isoformat()}, format="json")
+        task = Task.objects.get(member=self.member, client_id=CLIENT_ID)
+        f = self.pc_file()
+        self.attach(self.asha_pc, task, f)
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.delete(self.asha_pc, task.pk)
+        self.assertEqual(files.state(ChatFile.objects.get(pk=f.pk)), files.STATE_STOPPED)
+        later = (timezone.now() + timedelta(minutes=1)).replace(microsecond=0)
+        back = self.client.put(todo_url(), {"title": "Book the venue", "updated_at": later.isoformat()},
+                               format="json")
+        self.assertEqual(back.status_code, 200, back.content)
+        self.assertEqual(files.state(ChatFile.objects.get(pk=f.pk)), files.STATE_OK)

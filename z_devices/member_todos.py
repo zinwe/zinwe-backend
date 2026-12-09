@@ -206,7 +206,8 @@ def _log(task: Task, device: Device, applied: todo_move.Applied, now: datetime, 
 def delete_todo(device: Device, client_id: str, updated_at: datetime) -> Task:
     """
     DELETE todos/<client_id>/. The member's words go: the title, date and steps are erased. The task stays, marked
-    deleted, so their other PCs learn of it and a late edit can't bring it to life. Undo on the PC sends it again, newer.
+    deleted, so their other PCs learn of it and a late edit can't bring it to life. Undo on the PC sends it again, newer
+    (`save_todo`), which brings the task back with the files the delete stopped (review finding 10).
     """
     at = todo_move.when(updated_at)
     task = _locked(device, client_id)
@@ -217,10 +218,8 @@ def delete_todo(device: Device, client_id: str, updated_at: datetime) -> Task:
     now = timezone.now()
     if todo_move.apply_delete(todo_move.Models.real(), task, at, now).changed:
         task.activity.create(at=now, by=Task.By.MEMBER, member_id=device.member_id, action="deleted")
-        from z_chat.models import ChatFile
-
-        ChatFile.objects.filter(task=task, stopped_at__isnull=True).update(stopped_at=now, thumb=None)
-        # The member's devices (+ the owner when it could read it) drop it; the tombstone stays for syncs.
+        # `apply_delete` stopped its files (stamped with `deleted_at`, so the PC's Undo shares them again). The
+        # member's devices (+ the owner when it could read it) drop it; the tombstone stays for syncs.
         task_events.removed(task, [task.member_id], "deleted", rev=task_events.rev_of(task.pk), owner_too=True)
     return legacy_row(task)
 
