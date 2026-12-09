@@ -1097,9 +1097,9 @@ class PrivateTaskLineTests(_Case):
         self.assertEqual(ids, [f"chat-{shown.pk}"])
         self.assertEqual([m["data"]["id"] for m in self.sent()], [f"chat-{shown.pk}"])
         self.assertNotIn("private words", json.dumps(self.sent()))
-        # Without the v1.7 task fields (before be-tasks B) the rule matches nothing: every line still goes.
-        self.assertEqual(len(owner_feed.items_for(self.owner, "chat", [hidden.pk, shown.pk])),
-                         1 if {"kind", "visibility"} <= {f.name for f in Task._meta.get_fields()} else 2)
+        # Without the mock the real rule (be-tasks B fields) finds no private personal task here (an assigned task):
+        # every line still goes. The real-field case is the test below.
+        self.assertEqual(len(owner_feed.items_for(self.owner, "chat", [hidden.pk, shown.pk])), 2)
 
     def test_a_private_personal_task_line_after_the_tasks_merge(self) -> None:
         from z_devices import owner_feed

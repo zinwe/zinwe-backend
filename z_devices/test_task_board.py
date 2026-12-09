@@ -13,10 +13,10 @@ from typing import Any
 from unittest import skipUnless
 
 from django.db import connection
-from django.test import TransactionTestCase
 from django.utils import timezone
 
 from z_apps._testing import make_company
+from z_auth._testing import CommitTestCase
 
 from . import task_service
 from .models import Task, TaskActivity, TaskPerson, TaskPlacement
@@ -320,7 +320,7 @@ class BoardReviewFixTests(BoardCase):
 
 
 @skipUnless(connection.vendor == "postgresql", "PostgreSQL only: the advisory lock and READ COMMITTED races")
-class PlaceRaceTests(TransactionTestCase):
+class PlaceRaceTests(CommitTestCase):
     """Findings 5 and 9 on the real database: two drops at once for one viewer never share a rank, and two writes of
     the same placement never answer 500 (`_lock_board`)."""
 
