@@ -358,16 +358,26 @@ def _task_render(task: Any, members: dict[str, Any], build: Callable[[dict[str, 
     return render
 
 
-def task_upsert(task: Any, reason: str, actor: Any) -> int:
+def task_upsert(task: Any, reason: str, actor: Any, added: Iterable[int] | None = None) -> int:
+    """`task.upsert` + the member phone push (BE-04). `added` = the member ids a `people_changed` / `reassigned`
+    gave the task to (only they hear "New task from …"; a reassign without it reads the newest activity)."""
     subjects = task_audience(task)
     members = _members_by_subject(task_people_ids(task), task.owner_id)
     rev = getattr(task, "rev", None)
     who = _actor_json(actor)
     render = _task_render(task, members, lambda body: {"task_id": task.pk, "rev": rev, "reason": reason,
                                                        "actor": who, "task": body})
-    _push("task_changed", task, reason, who)
+    _push("task_changed", task, reason, who, added)
     return emit(task.owner_id, "task.upsert", subjects, render, ref=f"task:{task.pk}",
                 ids={"task_id": task.pk, "rev": rev}, guard=_task_guard(task))
+
+
+def task_push(task: Any, reason: str, actor: Any, added: Iterable[int] | None = None) -> None:
+    """The member phone push of a task change **without** the live event, for a write path that doesn't call
+    `task_upsert` because live is off for the company (be-tasks `task_events.upsert` returns at its `_streaming`
+    check): phone pushes never depend on the live switch (core §5.2). Call it inside the saving transaction, instead
+    of `task_upsert` (never both: that would queue the push twice)."""
+    _push("task_changed", task, reason, _actor_json(actor), added)
 
 
 def task_removed(task: Any, members: Iterable[Any], reason: str) -> int:

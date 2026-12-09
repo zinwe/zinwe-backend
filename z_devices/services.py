@@ -1013,11 +1013,13 @@ def decide_break(owner: User, log: WorkLog, decision: str, note: str = "") -> Wo
             severity=Message.Severity.INFO,
         )
         # v1.7 BE-04 (core §5.2): the member's phone hears the answer (`approval`; never for leave, DECISIONS L11).
-        # Sent after commit; building it never fails the decision.
+        # Sent after commit; building it never fails the decision. In a savepoint (as `z_live.events._push`): on
+        # PostgreSQL a swallowed DB error would otherwise leave the decision's transaction aborted.
         try:
             from z_apps import member_feed
 
-            member_feed.approval_answered(log)
+            with transaction.atomic():
+                member_feed.approval_answered(log)
         except Exception:  # noqa: BLE001
             if getattr(settings, "ZINWE_LIVE_STRICT", False):
                 raise

@@ -306,6 +306,10 @@ REST_FRAMEWORK = {
 CORS_ALLOWED_ORIGINS = env_list(
     "CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
 )
+# v1.7 BE-07 (core §6): browser clients send `X-Zinwe-App` (web/1.7.0, member web), so it must pass the preflight.
+from corsheaders.defaults import default_headers as _cors_default_headers  # noqa: E402
+
+CORS_ALLOW_HEADERS = (*_cors_default_headers, "x-zinwe-app")
 
 # --- Deployment security ----------------------------------------------------
 # Off by default so local dev and plain-HTTP servers work. Turn DJANGO_HTTPS on
@@ -521,7 +525,10 @@ ZINWE_FCM_PROJECT_ID = env_str("ZINWE_FCM_PROJECT_ID", "")
 ZINWE_FCM_SERVICE_ACCOUNT_FILE = env_str("ZINWE_FCM_SERVICE_ACCOUNT_FILE", "")
 # Which sender: "" = the FCM HTTP v1 sender when configured; "stub" = the in-memory stub (tests, local runs).
 ZINWE_FCM_SENDER = env_str("ZINWE_FCM_SENDER", "")
-# Phone pushes go out on a background thread after commit, like web push; the test run sends them in the request.
+# The stub is honoured only with DEBUG or in the test run; anywhere else "stub" is ignored (push off) and logged.
+ZINWE_FCM_STUB_ALLOWED = DEBUG or sys.argv[1:2] == ["test"]
+# Phone pushes go out after commit on a bounded queue (8 sender threads, like web push's 8 at once); the test run
+# sends them in the request.
 ZINWE_PHONE_PUSH_INLINE = sys.argv[1:2] == ["test"]
 
 # --- v1.7 BE-07 minimum app version (z_apps.versions, core §6) -------------------------------------------------------

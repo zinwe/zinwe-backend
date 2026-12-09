@@ -2,7 +2,9 @@
 The Firebase Cloud Messaging sender behind one small interface (BE-04, contract `core.md` §5.4).
 
 `sender()` answers the sender to use, or None when phone push is off:
-- `ZINWE_FCM_SENDER = "stub"` -> `STUB`, an in-memory sender that records each message (tests, local runs);
+- `ZINWE_FCM_SENDER = "stub"` -> `STUB`, an in-memory sender that records the last 200 messages. Honoured only
+  where `ZINWE_FCM_STUB_ALLOWED` is on (DEBUG or the test run): set by mistake on dev or prod it is ignored and logged,
+  so chat and task text never pile up in a process's memory;
 - `ZINWE_FCM_PROJECT_ID` + `ZINWE_FCM_SERVICE_ACCOUNT_FILE` set -> `HttpV1Sender` (the owner's Firebase project, per
   flavour; the deploy uploads the service account file, it is never in a repo and never read by an agent);
 - otherwise None: `PushSettings.enabled` is false and nothing is sent (same "off until set" rule as web push).
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -26,8 +29,12 @@ logger = logging.getLogger("zinwe.apps.push")
 FCM_URL = "https://fcm.googleapis.com/v1/projects/{project}/messages:send"
 SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 TIMEOUT_SECONDS = 5
-# FCM's answers that mean "this token is dead: delete the row" (core §5.4).
-GONE_CODES = {"UNREGISTERED", "INVALID_ARGUMENT"}
+STUB_KEEP = 200             # the stub keeps only the newest messages
+# FCM's answer that means "this token is dead: delete the row" (core §5.4). `INVALID_ARGUMENT` counts only when FCM
+# names the token (`fieldViolations` on `message.token`): the same code also means a bad payload (too big, a bad
+# field), and a bare 404 `NOT_FOUND` means a wrong project id; neither may wipe every phone's row.
+GONE_CODE = "UNREGISTERED"
+TOKEN_FIELD = "message.token"
 
 
 @dataclass(frozen=True)
@@ -46,10 +53,10 @@ class Sender(Protocol):
 
 @dataclass
 class StubSender:
-    """Records every message; `fail_next` lets a test answer the next sends with given results."""
+    """Records the newest `STUB_KEEP` messages; `fail_next` lets a test answer the next sends with given results."""
 
     name: str = "stub"
-    sent: list[dict[str, Any]] = field(default_factory=list)
+    sent: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=STUB_KEEP))
     fail_next: list[SendResult] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -122,19 +129,50 @@ def _error_code(response: Any) -> str:
     return str(error.get("status") or "")
 
 
+def _names_the_token(response: Any) -> bool:
+    """FCM's `google.rpc.BadRequest` detail blames the registration token (`fieldViolations[].field`)."""
+    try:
+        body = response.json()
+    except Exception:  # noqa: BLE001
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    for detail in details or []:
+        if not isinstance(detail, dict):
+            continue
+        for violation in detail.get("fieldViolations") or []:
+            if isinstance(violation, dict) and str(violation.get("field") or "") == TOKEN_FIELD:
+                return True
+    return False
+
+
 def _gone(response: Any) -> bool:
+    """Delete the row only on `UNREGISTERED`, or `INVALID_ARGUMENT` on the token (core §5.4). Everything else (a bare
+    404, a payload `INVALID_ARGUMENT`, 5xx) is logged and the row kept."""
     code = _error_code(response)
-    return response.status_code == 404 or code in GONE_CODES
+    if code == GONE_CODE:
+        return True
+    return code == "INVALID_ARGUMENT" and _names_the_token(response)
 
 
 _http_sender: dict[tuple[str, str], HttpV1Sender] = {}
+_stub_warned: list[bool] = []
+
+
+def _warn_stub_once() -> None:
+    if not _stub_warned:
+        _stub_warned.append(True)
+        logger.warning("ZINWE_FCM_SENDER=stub ignored: only for DEBUG or the test run; phone push is off")
 
 
 def sender() -> Sender | None:
     """The sender to use now, or None when phone push is off (core §5.1 `enabled: false`)."""
     choice = (getattr(settings, "ZINWE_FCM_SENDER", "") or "").strip().lower()
     if choice == "stub":
-        return STUB
+        if getattr(settings, "ZINWE_FCM_STUB_ALLOWED", False):
+            return STUB
+        _warn_stub_once()
+        return None
     project = (getattr(settings, "ZINWE_FCM_PROJECT_ID", "") or "").strip()
     path = (getattr(settings, "ZINWE_FCM_SERVICE_ACCOUNT_FILE", "") or "").strip()
     if choice == "off" or not (project and path):

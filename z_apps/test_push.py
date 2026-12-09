@@ -249,12 +249,13 @@ class MessageShapeTests(TestCase):
     def test_a_chat_push(self) -> None:
         item = push.Item("chat", "chat-12-10241", "Karan · Design team", "Can you check the logo?", "/chat/g/12",
                          "chat-g12")
-        self.assertEqual(push.fcm_message("tok", "m34", item, quiet=False, preview=True), {
+        self.assertEqual(push.fcm_message("tok", "m34", item, quiet=False, preview=True, cursor="10241"), {
             "token": "tok",
             "android": {"priority": "high", "ttl": "14400s", "collapse_key": "chat-g12",
                         "notification": {"channel_id": "chat", "tag": "chat-g12", "title": "Karan · Design team",
                                          "body": "Can you check the logo?"}},
-            "data": {"v": "1", "kind": "chat", "id": "chat-12-10241", "link": "/chat/g/12", "subject": "m34"},
+            "data": {"v": "1", "kind": "chat", "id": "chat-12-10241", "link": "/chat/g/12", "cursor": "10241",
+                     "subject": "m34"},
         })
 
     def test_quiet_preview_off_and_rings(self) -> None:
@@ -271,12 +272,12 @@ class MessageShapeTests(TestCase):
         item = push.Item("approval", "approval-981", "Karan wants to take a break", "Lunch · back by 2",
                          "/app/activity?member=34", "approval-981",
                          approval={"type": "break", "id": 981, "actions": ["approve", "decline"]})
-        msg = push.fcm_message("tok", "o12", item, quiet=False, preview=True)
+        msg = push.fcm_message("tok", "o12", item, quiet=False, preview=True, cursor="10241")
         self.assertEqual(msg, {
             "token": "tok",
             "android": {"priority": "high", "ttl": "14400s", "collapse_key": "approval-981"},
             "data": {"v": "1", "kind": "approval", "id": "approval-981", "link": "/app/activity?member=34",
-                     "subject": "o12", "channel": "approval", "title": "Karan wants to take a break",
+                     "cursor": "10241", "subject": "o12", "channel": "approval", "title": "Karan wants to take a break",
                      "body": "Lunch · back by 2",
                      "approval": "{\"type\":\"break\",\"id\":981,\"actions\":[\"approve\",\"decline\"]}"},
         })
@@ -727,10 +728,10 @@ class SenderTests(TestCase):
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer bearer-x")
         self.assertEqual(kwargs["timeout"], 5)
         gone = Answer(404, {"error": {"status": "NOT_FOUND", "details": [{"errorCode": "UNREGISTERED"}]}})
-        bad = Answer(400, {"error": {"status": "INVALID_ARGUMENT"}})
+        bad = Answer(400, {"error": {"status": "INVALID_ARGUMENT"}})  # no field named: a payload problem
         busy = Answer(503, {"error": {"status": "UNAVAILABLE"}})
         with mock.patch.object(fcm.HttpV1Sender, "_token", return_value="b"):
-            for answer, want in ((gone, (False, True, "UNREGISTERED")), (bad, (False, True, "INVALID_ARGUMENT")),
+            for answer, want in ((gone, (False, True, "UNREGISTERED")), (bad, (False, False, "INVALID_ARGUMENT")),
                                  (busy, (False, False, "UNAVAILABLE"))):
                 with mock.patch("requests.post", return_value=answer):
                     r = sender.send(message)
@@ -752,3 +753,420 @@ class FeedOnlyMembersTests(_Case):
         group = chat.create_group(self.owner, "Design", "", [self.karan.pk])
         self.committed(events.chat_line_new, chat.post(group, "hi", self.karan, group.people.get(member=self.karan)))
         self.assertFalse(any(m["token"] == "tok-owner" for m in self.sent()))
+
+
+# --- wave 4 review fixes (be-push-k7k8) ------------------------------------------------------------------------------------
+
+
+class DueRemindersOffTheTestPathTests(_Case):
+    """Finding 1: the due reminders are sent inside `run_jobs` itself, also with the background queue on."""
+
+    @override_settings(ZINWE_PHONE_PUSH_INLINE=False)
+    def test_more_than_eight_members_all_get_their_reminder(self) -> None:
+        now = local(9, 11)
+        for n in range(12):
+            member = Member.objects.create(owner=self.owner, name=f"Person {n}", email=f"p{n}@acme.in")
+            session, _ = make_session(member)
+            PushDevice.objects.create(owner=self.owner, subject=f"m{member.pk}", member=member, session=session,
+                                      app="zinwe", install_id=f"phone-{n}", fcm_token=f"tok-p{n}")
+            task = work_tasks.create_task(self.owner, member, f"Report {n}")
+            Task.objects.filter(pk=task.pk).update(due_at=local(9, 23, 59))
+        with mock.patch.object(push.sends, "submit") as queued:
+            result = push.send_due_reminders(now)  # no on-commit capture: nothing may wait for a commit or a thread
+        queued.assert_not_called()
+        self.assertEqual(result.day, 12)
+        self.assertEqual(sorted(self.tokens()), sorted(f"tok-p{n}" for n in range(12)))
+
+
+class QueueTests(_Case):
+    """Finding 1 / 3: a burst waits for one of the 8 senders instead of being dropped."""
+
+    @override_settings(ZINWE_PHONE_PUSH_INLINE=False)
+    def test_a_burst_is_queued_not_dropped(self) -> None:
+        import threading
+
+        done: list[int] = []
+        gate = threading.Event()
+        lock = threading.Lock()
+
+        def job(n: int) -> None:
+            gate.wait(5)
+            with lock:
+                done.append(n)
+
+        for n in range(30):
+            push._start(job, n)  # 30 > 8 senders: the rest wait in the queue
+        gate.set()
+        push.sends.join()
+        self.assertEqual(sorted(done), list(range(30)))
+        self.assertEqual(push.sends.workers, push.MAX_THREADS)
+
+
+class AnnounceFilterTests(_Case):
+    """Finding 3: an event upload queues nothing that has nobody to reach."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.pc = Device.objects.filter(member=self.karan).first()
+
+    def event(self, severity: str, device: Any = None) -> int:
+        return DeviceEvent.objects.create(device=device or self.pc, client_id=uuid.uuid4(), type="usb.blocked",
+                                          severity=severity, occurred_at=timezone.now(), data={}).pk
+
+    def queued(self, kind: str, ids: list[int]) -> int:
+        with self.captureOnCommitCallbacks() as callbacks:
+            with transaction.atomic():
+                push.announce(self.owner.pk, kind, ids)
+        return len(callbacks)
+
+    def test_nothing_queued_without_a_business_phone_or_a_critical_alert(self) -> None:
+        self.assertEqual(self.queued("alert", [self.event("warning")]), 0)
+        self.assertEqual(self.queued("chat", [1]), 0)
+        bare = Device.objects.filter(owner=self.owner, member__isnull=True).first()
+        self.assertEqual(self.queued("alert", [self.event("critical", bare)]), 0)  # nobody's own PC
+        self.assertEqual(self.queued("alert", [self.event("critical")]), 1)        # Karan's PC: his send only
+        self.owner_phone()
+        self.assertEqual(self.queued("alert", [self.event("warning")]), 1)         # the owner's send only
+        self.assertEqual(self.queued("alert", [self.event("critical")]), 2)
+
+
+class FcmGoneTests(TestCase):
+    """Findings 2 / 17: only a dead token deletes the row (core §5.4)."""
+
+    class Answer:
+        def __init__(self, status: int, body: Any) -> None:
+            self.status_code, self._body = status, body
+
+        def json(self) -> Any:
+            return self._body
+
+    def gone(self, status: int, body: Any) -> bool:
+        sender = fcm.HttpV1Sender("zinwe-dev", "fcm.json")
+        with mock.patch.object(fcm.HttpV1Sender, "_token", return_value="b"), \
+                mock.patch("requests.post", return_value=self.Answer(status, body)):
+            return sender.send({"token": "t"}).gone
+
+    def test_which_answers_delete_the_row(self) -> None:
+        fcm_error = {"@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", "errorCode": "INVALID_ARGUMENT"}
+
+        def bad_request(field: str) -> dict[str, Any]:
+            return {"@type": "type.googleapis.com/google.rpc.BadRequest",
+                    "fieldViolations": [{"field": field, "description": "Invalid value"}]}
+
+        unregistered = {"error": {"status": "NOT_FOUND", "details": [
+            {"@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", "errorCode": "UNREGISTERED"}]}}
+        self.assertTrue(self.gone(404, unregistered))
+        self.assertTrue(self.gone(400, {"error": {"status": "INVALID_ARGUMENT",
+                                                  "details": [fcm_error, bad_request("message.token")]}}))
+        # A wrong ZINWE_FCM_PROJECT_ID: a bare 404, no FCM error code.
+        self.assertFalse(self.gone(404, {"error": {"code": 404, "status": "NOT_FOUND",
+                                                   "message": "Requested entity was not found."}}))
+        self.assertFalse(self.gone(404, "<html>Not Found</html>"))
+        # A payload problem: too big, a bad field.
+        self.assertFalse(self.gone(400, {"error": {"status": "INVALID_ARGUMENT", "details": [fcm_error]}}))
+        self.assertFalse(self.gone(400, {"error": {"status": "INVALID_ARGUMENT",
+                                                   "details": [fcm_error, bad_request("message.data")]}}))
+        self.assertFalse(self.gone(400, {"error": {"status": "INVALID_ARGUMENT",
+                                                   "details": [fcm_error, bad_request("message.android.ttl")]}}))
+
+
+@override_settings(ZINWE_LIVE_ENABLED=True, ZINWE_LIVE_DEFAULT="off")
+class TaskPushWithLiveOffTests(_Case):
+    """Finding 4: the task push seam for a write path that skips `task_upsert` while live is off."""
+
+    def test_task_push_sends_without_a_live_event(self) -> None:
+        from z_live.models import LiveEvent
+
+        self.phones()
+        task = work_tasks.create_team_task(self.owner, [self.karan, self.priya], "Ship v2")
+        self.committed(events.task_push, task, "created", {"kind": "owner", "member_id": None, "name": "Ananya"})
+        self.assertEqual(sorted(self.tokens()), ["tok-karan", "tok-priya"])
+        self.assertFalse(LiveEvent.objects.exists())
+        push.clear_pacing()
+        fcm.STUB.clear()
+        self.committed(events.task_upsert, task, "action:nudge", {"kind": "owner"})  # live off: still pushed
+        self.assertEqual(sorted(self.tokens()), ["tok-karan", "tok-priya"])
+
+
+class CorsTests(TestCase):
+    """Finding 5: a browser client may send `X-Zinwe-App` cross-origin (core §6)."""
+
+    def test_the_preflight_allows_the_app_header(self) -> None:
+        from django.conf import settings
+
+        origin = settings.CORS_ALLOWED_ORIGINS[0]
+        r = self.client.options(SETTINGS, HTTP_ORIGIN=origin, HTTP_ACCESS_CONTROL_REQUEST_METHOD="GET",
+                                HTTP_ACCESS_CONTROL_REQUEST_HEADERS="authorization, x-zinwe-app")
+        self.assertEqual(r.status_code, 200)
+        allowed = {h.strip().lower() for h in r["Access-Control-Allow-Headers"].split(",")}
+        self.assertIn("x-zinwe-app", allowed)
+        self.assertIn("authorization", allowed)
+
+
+@override_settings(ZINWE_LIVE_ENABLED=True, ZINWE_LIVE_DEFAULT="on")
+class RingTests(_Case):
+    """Findings 6 / 14: in quiet hours members ring only for a high-priority task the owner gives them (V10)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.phones()
+        self.pc = Device.objects.filter(member=self.karan).first()
+
+    def channels(self) -> list[str]:
+        return [m["android"]["notification"]["channel_id"] for m in self.sent()]
+
+    def test_only_a_given_high_priority_task_rings(self) -> None:
+        urgent = work_tasks.create_task(self.owner, self.karan, "Server down", priority="high")
+        owner = {"kind": "owner"}
+        with mock.patch("z_apps.push.is_quiet", return_value=True):
+            self.committed(events.task_upsert, urgent, "created", owner)
+            for reason in ("action:approve", "action:cancel", "action:nudge", "action:reopen"):
+                push.clear_pacing()
+                self.committed(events.task_upsert, urgent, reason, owner)
+        self.assertEqual(self.channels(), ["task", "quiet", "quiet", "quiet", "quiet"])
+
+    def test_a_member_critical_alert_and_a_due_reminder_are_quiet(self) -> None:
+        critical = DeviceEvent.objects.create(device=self.pc, client_id=uuid.uuid4(), type="usb.blocked",
+                                              severity="critical", occurred_at=timezone.now(), data={})
+        urgent = work_tasks.create_task(self.owner, self.karan, "Server down", priority="high")
+        Task.objects.filter(pk=urgent.pk).update(due_at=local(9, 21, 30))
+        with mock.patch("z_apps.push.is_quiet", return_value=True):
+            self.committed(web_push.announce, self.owner.pk, "alert", [critical.pk])
+            with self.captureOnCommitCallbacks(execute=True):
+                push.send_due_reminders(local(9, 21))
+        kinds = {m["data"]["id"]: m["android"]["notification"]["channel_id"] for m in self.sent()}
+        self.assertEqual(kinds, {f"alert-{critical.pk}": "quiet", f"due-{urgent.pk}-{self.karan.pk}": "quiet"})
+
+
+@override_settings(ZINWE_LIVE_ENABLED=True, ZINWE_LIVE_DEFAULT="on")
+class AddedPeopleTests(_Case):
+    """Finding 7: adding or reassigning people tells only the people who were added."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.phones()
+        self.task = work_tasks.create_team_task(self.owner, [self.karan, self.priya], "Ship v2")
+
+    def test_people_changed_reaches_only_the_added(self) -> None:
+        self.committed(events.task_upsert, self.task, "people_changed", {"kind": "owner"}, [self.priya.pk])
+        self.assertEqual(self.tokens(), ["tok-priya"])
+        self.assertEqual(self.sent()[0]["android"]["notification"]["title"], "New task from Ananya")
+        push.clear_pacing()
+        fcm.STUB.clear()
+        self.committed(events.task_upsert, self.task, "people_changed", {"kind": "owner"})  # nobody known: nobody
+        self.assertEqual(self.sent(), [])
+
+    def test_a_reassign_reaches_the_new_person_from_the_activity(self) -> None:
+        from z_devices.models import TaskActivity
+
+        TaskActivity.objects.create(task=self.task, by="owner", action="reassigned", note="Karan to Priya",
+                                    member=self.priya)
+        self.committed(events.task_upsert, self.task, "reassigned", {"kind": "owner"})
+        self.assertEqual(self.tokens(), ["tok-priya"])
+
+    def test_a_given_high_priority_task_rings_for_the_added_person(self) -> None:
+        Task.objects.filter(pk=self.task.pk).update(priority="high")
+        self.task.refresh_from_db()
+        with mock.patch("z_apps.push.is_quiet", return_value=True):
+            self.committed(events.task_upsert, self.task, "people_changed", {"kind": "owner"}, [self.karan.pk])
+        self.assertEqual([(m["token"], m["android"]["notification"]["channel_id"]) for m in self.sent()],
+                         [("tok-karan", "task")])
+
+
+@override_settings(ZINWE_LIVE_ENABLED=True, ZINWE_LIVE_DEFAULT="on")
+class CursorTests(_Case):
+    """Finding 8: `data.cursor` = the newest live event id when the push goes (core §5.4)."""
+
+    def test_the_cursor_covers_the_pushed_event(self) -> None:
+        from z_live.models import LiveEvent
+
+        self.phones()
+        group = chat.create_group(self.owner, "Design", "", [self.karan.pk, self.priya.pk])
+        self.committed(events.chat_line_new, chat.post(group, "hello team", None))
+        newest = LiveEvent.objects.order_by("-id").values_list("id", flat=True).first()
+        self.assertIsNotNone(newest)
+        self.assertEqual({m["data"]["cursor"] for m in self.sent()}, {str(newest)})
+        self.owner_phone()
+        reply = Message.objects.create(owner=self.owner, member=self.karan, sender="member", body="Done")
+        fcm.STUB.clear()
+        self.committed(web_push.announce, self.owner.pk, "chat", [reply.pk])
+        self.assertTrue(self.sent()[0]["data"]["cursor"].isdigit())
+
+
+class DecisionSavepointTests(_Case):
+    """Finding 9: a DB error while building the answer's push never fails the break decision."""
+
+    @override_settings(ZINWE_LIVE_STRICT=False)
+    def test_a_broken_push_builder_keeps_the_decision(self) -> None:
+        from django.db import connection
+
+        pc = Device.objects.filter(member=self.karan).first()
+        log = WorkLog.objects.create(owner=self.owner, device=pc, member=self.karan, state="on_break",
+                                     reason="Lunch", approval="pending", at=timezone.now())
+
+        def broken(_log: Any) -> None:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT * FROM no_such_table_for_push")
+
+        biz = self.api(f"Token {self.c.owner_token}", BIZ)
+        with mock.patch("z_apps.member_feed.approval_answered", side_effect=broken), \
+                self.assertLogs("zinwe.apps.push", "ERROR"):
+            r = biz.post(f"/api/devices/work-log/{log.pk}/decision/", {"decision": "approved"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        log.refresh_from_db()
+        self.assertEqual(log.approval, "approved")
+
+
+class StubGuardTests(TestCase):
+    """Findings 10 / 16: the stub only for DEBUG or the test run, and it never grows without limit."""
+
+    def test_stub_refused_outside_debug_and_tests(self) -> None:
+        fcm._stub_warned.clear()
+        with self.settings(ZINWE_FCM_SENDER="stub", ZINWE_FCM_STUB_ALLOWED=False):
+            with self.assertLogs("zinwe.apps.push", "WARNING") as logs:
+                self.assertIsNone(fcm.sender())
+            self.assertIn("stub ignored", "\n".join(logs.output))
+            self.assertFalse(push.enabled())
+        with self.settings(ZINWE_FCM_SENDER="stub", ZINWE_FCM_STUB_ALLOWED=True):
+            self.assertIs(fcm.sender(), fcm.STUB)
+
+    def test_the_stub_keeps_only_the_newest(self) -> None:
+        fcm.STUB.clear()
+        for n in range(fcm.STUB_KEEP + 50):
+            fcm.STUB.send({"token": f"t{n}"})
+        self.assertEqual(len(fcm.STUB.sent), fcm.STUB_KEEP)
+        self.assertEqual(fcm.STUB.sent[-1]["token"], f"t{fcm.STUB_KEEP + 49}")
+        fcm.STUB.clear()
+
+
+@override_settings(ZINWE_LIVE_ENABLED=True, ZINWE_LIVE_DEFAULT="on")
+class PreviewOffTitleTests(_Case):
+    """Finding 11: with "Show the message" off, no title carries a task name or a message subject."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.phones()
+        for member in (self.karan, self.priya):
+            PushPrefs.objects.create(member=member, preview=False)
+
+    def titles(self) -> list[str]:
+        return [m["android"]["notification"]["title"] for m in self.sent()]
+
+    def bodies(self) -> list[str]:
+        return [m["android"]["notification"]["body"] for m in self.sent()]
+
+    def test_task_line_admin_line_and_due_soon(self) -> None:
+        task = work_tasks.create_team_task(self.owner, [self.karan, self.priya], "Secret merger plan")
+        self.committed(events.task_chat_line, work_tasks.post_task_chat(task, "on it", self.priya))
+        line = self.committed(send_message, self.owner, self.karan, title="Salary revision", severity="info",
+                              body="Please call me")
+        self.committed(events.admin_line_new, line)
+        Task.objects.filter(pk=task.pk).update(due_at=local(9, 11, 40))
+        with self.captureOnCommitCallbacks(execute=True):
+            push.send_due_reminders(local(9, 11))
+        text = " | ".join(self.titles() + self.bodies())
+        for secret in ("Secret merger", "Salary revision", "on it", "Please call me"):
+            self.assertNotIn(secret, text)
+        self.assertIn("Priya Shah", self.titles())
+        self.assertIn("Ananya", self.titles())
+        self.assertIn("Task due at 11:40", self.titles())
+
+    def test_preview_on_keeps_the_full_title(self) -> None:
+        PushPrefs.objects.filter(member=self.karan).update(preview=True)
+        task = work_tasks.create_team_task(self.owner, [self.karan, self.priya], "Ship v2")
+        self.committed(events.task_chat_line, work_tasks.post_task_chat(task, "on it", self.priya))
+        self.assertEqual(self.titles(), ["Priya Shah · Ship v2"])
+
+
+class PrivateTaskLineTests(_Case):
+    """Finding 12: a member's line on a private personal task never reaches the owner (D3, C32 guard c)."""
+
+    def test_the_owner_feed_drops_lines_the_rule_names(self) -> None:
+        from z_devices import owner_feed
+
+        self.owner_phone()
+        task = work_tasks.create_task(self.owner, self.karan, "Mine only")
+        hidden = Message.objects.create(owner=self.owner, member=self.karan, sender="member", body="private words",
+                                        about_task=task)
+        shown = Message.objects.create(owner=self.owner, member=self.karan, sender="member", body="Done")
+        from django.db.models import Q
+
+        with mock.patch("z_devices.owner_feed._private_task_lines", return_value=Q(about_task_id=task.pk)):
+            ids = [i["id"] for i in owner_feed.items_for(self.owner, "chat", [hidden.pk, shown.pk])]
+            self.committed(web_push.announce, self.owner.pk, "chat", [hidden.pk, shown.pk])
+        self.assertEqual(ids, [f"chat-{shown.pk}"])
+        self.assertEqual([m["data"]["id"] for m in self.sent()], [f"chat-{shown.pk}"])
+        self.assertNotIn("private words", json.dumps(self.sent()))
+        # Without the v1.7 task fields (before be-tasks B) the rule matches nothing: every line still goes.
+        self.assertEqual(len(owner_feed.items_for(self.owner, "chat", [hidden.pk, shown.pk])),
+                         1 if {"kind", "visibility"} <= {f.name for f in Task._meta.get_fields()} else 2)
+
+    def test_a_private_personal_task_line_after_the_tasks_merge(self) -> None:
+        from z_devices import owner_feed
+
+        names = {f.name for f in Task._meta.get_fields()}
+        if not {"kind", "visibility"} <= names:
+            self.skipTest("Task.kind / visibility arrive with be-tasks migration B")
+        task = Task.objects.create(owner=self.owner, member=self.karan, title="Mine only", kind="personal",
+                                   visibility="private")
+        open_task = Task.objects.create(owner=self.owner, member=self.karan, title="Shared", kind="personal",
+                                        visibility="owner_can_read")
+        hidden = Message.objects.create(owner=self.owner, member=self.karan, sender="member", body="x",
+                                        about_task=task)
+        shown = Message.objects.create(owner=self.owner, member=self.karan, sender="member", body="y",
+                                       about_task=open_task)
+        ids = [i["id"] for i in owner_feed.items_for(self.owner, "chat", [hidden.pk, shown.pk])]
+        self.assertEqual(ids, [f"chat-{shown.pk}"])
+
+
+class RegisterRaceTests(_Case):
+    """Findings 15 / 18: a registration race is a 409 without the token in any log; one phone per member session;
+    a token too long for the unique index is a 400."""
+
+    def put(self, fcm_token: str = "tok-race", install: str = "k-phone") -> Any:
+        return self.api(f"Member {self.c.member_token}").put(
+            DEVICE, {"app": "zinwe", "install_id": install, "fcm_token": fcm_token}, format="json")
+
+    def test_a_race_is_tried_again_once(self) -> None:
+        from django.db import IntegrityError
+
+        real = push._register
+        calls: list[int] = []
+
+        def first_clashes(*args: Any) -> Any:
+            calls.append(1)
+            if len(calls) == 1:
+                raise IntegrityError("Key (fcm_token)=(tok-race) already exists.")
+            return real(*args)
+
+        with mock.patch("z_apps.push._register", side_effect=first_clashes) as reg:
+            self.assertEqual(self.put().status_code, 200)
+        self.assertEqual(reg.call_count, 2)
+        self.assertTrue(PushDevice.objects.filter(fcm_token="tok-race").exists())
+
+    def test_a_second_clash_is_a_409_that_logs_no_token(self) -> None:
+        from django.db import IntegrityError
+
+        with mock.patch("z_apps.push._register",
+                        side_effect=IntegrityError("Key (fcm_token)=(tok-race) already exists.")), \
+                self.assertNoLogs("django.request", "ERROR"):
+            r = self.put()
+        self.assertEqual((r.status_code, r.json()["code"]), (409, "busy"))
+        self.assertNotIn("tok-race", r.content.decode())
+
+    def test_a_token_longer_than_the_index_allows_is_refused(self) -> None:
+        r = self.put(fcm_token="x" * 1025)
+        self.assertEqual((r.status_code, list(r.json())), (400, ["fcm_token"]))
+        self.assertEqual(self.put(fcm_token="x" * 1024).status_code, 200)
+
+    def test_one_phone_per_member_session(self) -> None:
+        self.put("tok-1", "install-1")
+        self.put("tok-2", "install-2")
+        self.put("tok-3", "install-3")
+        self.assertEqual(list(PushDevice.objects.filter(member=self.karan).values_list("install_id", flat=True)),
+                         ["install-3"])
+        # Another session of the same member keeps its own phone.
+        _, other = make_session(self.karan)
+        self.member_phone(other, "tablet", "tok-tablet")
+        self.assertEqual(sorted(PushDevice.objects.filter(member=self.karan).values_list("install_id", flat=True)),
+                         ["install-3", "tablet"])

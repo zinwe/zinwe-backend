@@ -4,7 +4,8 @@ settings) or the owner's `Token` (the Zinwe Business app, the dashboard's Notifi
 a session cookie.
 
 - `PUT /api/push/device/ {app, install_id, fcm_token, app_version, locale}` -> 200 `{id, settings}`; 400 when `app`
-  doesn't match the token kind (`zinwe` <-> Member, `zinwe_business` <-> owner Token).
+  doesn't match the token kind (`zinwe` <-> Member, `zinwe_business` <-> owner Token); 409 `{code: "busy"}` when two
+  registrations of the same phone or token raced twice (the app tries again).
 - `DELETE /api/push/device/ {app, install_id}` -> 204 (sign-out). Open while consent is pending and never version
   gated (core §4.5, §6).
 - `GET` / `PATCH /api/push/settings/` -> PushSettings.
@@ -46,7 +47,8 @@ class _PushView(APIView):
 class DeviceSerializer(serializers.Serializer):
     app = serializers.ChoiceField(choices=["zinwe", "zinwe_business"])
     install_id = serializers.CharField(max_length=64)
-    fcm_token = serializers.CharField(max_length=4096)
+    # FCM tokens are about 160 characters; 1024 keeps the unique index far below PostgreSQL's ~2.7 KB row limit.
+    fcm_token = serializers.CharField(max_length=1024)
     app_version = serializers.CharField(max_length=32, required=False, allow_blank=True, default="")
     locale = serializers.CharField(max_length=16, required=False, allow_blank=True, default="")
 
@@ -78,6 +80,9 @@ class PushDeviceView(_PushView):
                                 v["locale"], platform=(header.platform if header and header.platform else "android"))
         except push.WrongApp as exc:
             return Response({"app": [str(exc)]}, status=status.HTTP_400_BAD_REQUEST)
+        except push.Busy:
+            # Two registrations of this phone at once; nothing of the request is echoed (the token stays out of logs).
+            return Response({"code": "busy", "detail": "Try again."}, status=status.HTTP_409_CONFLICT)
         return Response({"id": row.pk, "settings": _settings_for(who)})
 
     def delete(self, request: Request) -> Response:

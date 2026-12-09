@@ -11,9 +11,12 @@ Where pushes come from:
   task thread lines, owner task changes), by `decide_break` (their break / log-out ask answered), by `announce()`
   for **critical** alerts on their own PC (L40), and by the hourly due reminders (§5.6, `send_due_reminders`).
 
-Sending (§5.4): after commit, on a background thread (at most 8 at once in a process, a push is dropped above that),
-5 s timeout, no retry. A dead token (FCM `UNREGISTERED` / `INVALID_ARGUMENT`, or 404) deletes the row; other errors
-are logged by status and code only, never the token or the text. An undo sends nothing (callers never queue one).
+Sending (§5.4): after commit, on a bounded queue drained by 8 sender threads (at most 8 at once in a process; a burst
+waits in the queue, only a full queue of 1000 drops and logs), 5 s timeout, no retry. The hourly due reminders are
+sent in the `run_jobs` process itself (it exits when done, so nothing may be left on a queue). Owner sends are queued
+only when the owner has a Business app phone, member alert sends only when a critical alert came in. A dead token
+(FCM `UNREGISTERED`, or `INVALID_ARGUMENT` on the token) deletes the row; other errors are logged by status and code
+only, never the token or the text. An undo sends nothing (callers never queue one).
 
 Skipped (§5.2): the sender themselves; a chat the member muted; a kind switched off; app access off, a session that
 is revoked, idle or without the current member notice (§4.5); a plan without the member apps' module (team chat);
@@ -21,9 +24,12 @@ an inactive company account; an inactive member. Pacing: per recipient and conve
 per 10 s, per process.
 
 Quiet hours (§5.3, L40): delivered at once on the silent `quiet` channel, never held back. Only "Needs you" rings
-inside quiet hours: critical PC alerts (owners and members) and a high-priority task given to a member (the v2.0
-`quiet.ring` defaults, specs/v20.md V10). `preview: false` blanks the text (§5.4); "Show the message" is on by
-default (L40).
+inside quiet hours, at the v2.0 `quiet.ring` defaults (specs/v20.md V10): critical PC alerts for owners (`["alert"]`)
+and, for members, a high-priority task the owner gives them (`["task_high"]`: created, reassigned or people added to
+it). A member's critical alert and a due reminder are quiet inside quiet hours until V10 adds the switch.
+`preview: false` blanks the text, the title too where it carries a task name or a message subject (§5.4); "Show the
+message" is on by default (L40). `data.cursor` = the newest live event id when the push is sent, so the app can catch
+up on open (§5.4).
 """
 from __future__ import annotations
 
@@ -36,8 +42,10 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable
 
 from django.conf import settings
-from django.db import IntegrityError, close_old_connections, connection, transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
+
+from z_auth.send_queue import SendQueue
 
 from . import fcm
 
@@ -46,7 +54,8 @@ logger = logging.getLogger("zinwe.apps.push")
 KINDS = ("chat", "task", "approval", "alert")
 MEMBER_KINDS = KINDS  # L40: members get `alert` (critical alerts on their own PC), writable, default on
 QUIET_MODES = ("work_hours", "custom", "off")
-MAX_THREADS = 8
+MAX_THREADS = 8                      # sender threads (core §5.4 "max 8 at once")
+MAX_WAITING = 1000                   # pushes waiting for a sender; above that one is dropped and logged
 TTL = "14400s"                       # 4 h, same as web push (core §5.4)
 PACE_SECONDS = 10                    # per recipient and conversation / task (core §5.2)
 ALERT_PUSH_EVERY = timedelta(minutes=30)  # owners' non-critical alerts, like web push
@@ -55,7 +64,7 @@ MAX_OWNER_DEVICES = 10
 BLANK = {"chat": "New message", "task": "Task updated", "approval": "New request", "alert": "New alert"}
 BLANK_MEMBER_APPROVAL = "Your request was answered"
 
-_slots = threading.BoundedSemaphore(MAX_THREADS)
+sends = SendQueue("phone-push", workers=MAX_THREADS, maxsize=MAX_WAITING, logger="zinwe.apps.push")
 _pace_lock = threading.Lock()
 _paced: dict[tuple[str, str], float] = {}
 
@@ -80,6 +89,7 @@ class Item:
     rings: bool = False              # rings inside quiet hours ("Needs you", L40)
     approval: dict[str, Any] | None = None  # owner approval: data-only with actions (core §5.5)
     blank: str = ""                  # the body when `preview` is off (default: BLANK[kind])
+    blank_title: str = ""            # the title when `preview` is off (default: the title, which then carries no text)
 
 
 def short(text: str, limit: int = 140) -> str:
@@ -87,22 +97,24 @@ def short(text: str, limit: int = 140) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def fcm_message(token: str, subject: str, item: Item, *, quiet: bool, preview: bool) -> dict[str, Any]:
-    """The FCM HTTP v1 `message` (core §5.4, §5.5)."""
+def fcm_message(token: str, subject: str, item: Item, *, quiet: bool, preview: bool,
+                cursor: str = "0") -> dict[str, Any]:
+    """The FCM HTTP v1 `message` (core §5.4, §5.5). `cursor` = the live event id the app catches up to on open."""
     channel = "quiet" if quiet and not item.rings else item.kind
     body = item.body if preview else (item.blank or BLANK.get(item.kind, "Open Zinwe"))
+    title = item.title if preview else (item.blank_title or item.title)
     priority = "normal" if channel == "quiet" else "high"
-    data = {"v": "1", "kind": item.kind, "id": item.id, "link": item.link, "subject": subject}
+    data = {"v": "1", "kind": item.kind, "id": item.id, "link": item.link, "cursor": str(cursor), "subject": subject}
     if item.approval is not None:
         # Data-only (no `notification` block), priority high, so the Business app draws it with Approve / Decline.
-        data.update({"channel": channel, "title": item.title, "body": body,
+        data.update({"channel": channel, "title": title, "body": body,
                      "approval": json.dumps(item.approval, separators=(",", ":"))})
         return {"token": token, "android": {"priority": "high", "ttl": TTL, "collapse_key": item.tag}, "data": data}
     return {
         "token": token,
         "android": {
             "priority": priority, "ttl": TTL, "collapse_key": item.tag,
-            "notification": {"channel_id": channel, "tag": item.tag, "title": item.title, "body": body},
+            "notification": {"channel_id": channel, "tag": item.tag, "title": title, "body": body},
         },
         "data": data,
     }
@@ -271,6 +283,10 @@ class WrongApp(ValueError):
     """`app` doesn't match the token kind (`zinwe` <-> Member, `zinwe_business` <-> owner Token): 400."""
 
 
+class Busy(Exception):
+    """Two registrations of the same phone or token raced twice in a row: 409, the app tries again."""
+
+
 def subject_of(who: Any) -> str:
     return f"m{who.member_id}" if who.kind == "member" else f"o{who.owner.pk}"
 
@@ -279,8 +295,23 @@ def register(who: Any, app: str, install_id: str, fcm_token: str, app_version: s
              platform: str = "android") -> Any:
     """
     `PUT /api/push/device/`: upsert by (`app`, `install_id`), and **re-bind the row to the caller every time** (X-04):
-    owner, subject, member, session, user are always overwritten. A token saved on another row moves here.
+    owner, subject, member, session, user are always overwritten. A token saved on another row moves here. A member
+    session has one phone: its other rows go. Owners keep their newest 10.
+
+    A race with another registration of the same `install_id` or `fcm_token` (a unique key) is tried once more; a
+    second clash raises `Busy` (409). The database error is never logged here: its text carries the token.
     """
+    for attempt in (1, 2):
+        try:
+            return _register(who, app, install_id, fcm_token, app_version, locale, platform)
+        except IntegrityError:
+            if attempt == 2:
+                raise Busy() from None
+    raise AssertionError("unreachable")
+
+
+def _register(who: Any, app: str, install_id: str, fcm_token: str, app_version: str, locale: str,
+              platform: str) -> Any:
     from .models import PushDevice
 
     wanted = "zinwe" if who.kind == "member" else "zinwe_business"
@@ -301,7 +332,10 @@ def register(who: Any, app: str, install_id: str, fcm_token: str, app_version: s
     with transaction.atomic():
         PushDevice.objects.filter(fcm_token=fcm_token).exclude(app=app, install_id=install_id).delete()
         row, _ = PushDevice.objects.update_or_create(app=app, install_id=install_id, defaults=bound)
-        if who.kind == "owner":
+        if who.kind == "member":
+            # One phone per member session: a session can't collect pushes on many installs.
+            PushDevice.objects.filter(session=who.session).exclude(pk=row.pk).delete()
+        else:
             extra = (PushDevice.objects.filter(user=who.owner, app=app).order_by("-updated_at", "-id")
                      .values_list("pk", flat=True))
             PushDevice.objects.filter(pk__in=list(extra[MAX_OWNER_DEVICES:])).delete()
@@ -331,34 +365,37 @@ def to_members(owner_id: int, member_ids: Iterable[int | None], item: Item) -> N
 
 def announce(owner_id: int, kind: str, ids: list[int]) -> None:
     """The owner_feed rows `ids` of `kind` (from `web_push.announce`): the owner's Business app, plus, for alerts,
-    the members whose PC raised a critical one (L40)."""
-    if ids and enabled():
-        transaction.on_commit(lambda: _start(_send_owner, owner_id, kind, list(ids)), robust=True)
-        if kind == "alert":
-            transaction.on_commit(lambda: _start(_send_member_alerts, owner_id, list(ids)), robust=True)
+    the members whose PC raised a critical one (L40). Called on every PC event upload, so nothing is queued that has
+    nobody to reach: the owner's send only when they have a Business app phone, the member send only when a critical
+    alert on a member's PC is among `ids`."""
+    if not (ids and enabled()):
+        return
+    wanted = list(ids)
+    if _owner_devices_exist(owner_id):
+        transaction.on_commit(lambda: _start(_send_owner, owner_id, kind, wanted), robust=True)
+    if kind == "alert" and _member_criticals_exist(owner_id, wanted):
+        transaction.on_commit(lambda: _start(_send_member_alerts, owner_id, wanted), robust=True)
+
+
+def _owner_devices_exist(owner_id: int) -> bool:
+    from .models import PushDevice
+
+    return PushDevice.objects.filter(user_id=owner_id, app="zinwe_business").exists()
+
+
+def _member_criticals_exist(owner_id: int, event_ids: list[int]) -> bool:
+    from z_devices.models import DeviceEvent
+
+    return DeviceEvent.objects.filter(pk__in=event_ids, device__owner_id=owner_id, severity="critical",
+                                      device__member__isnull=False).exists()
 
 
 def _start(fn: Callable[..., Any], *args: Any) -> None:
+    """Send now (the test run) or put the job on the bounded queue; never blocks the request."""
     if getattr(settings, "ZINWE_PHONE_PUSH_INLINE", False):
         _safely(fn, *args)
         return
-    if not _slots.acquire(blocking=False):
-        logger.warning("Phone push dropped: %s sends are already running", MAX_THREADS)
-        return
-    try:
-        threading.Thread(target=_in_background, args=(fn, *args), name="phone-push", daemon=True).start()
-    except BaseException:
-        _slots.release()
-        raise
-
-
-def _in_background(fn: Callable[..., Any], *args: Any) -> None:
-    try:
-        close_old_connections()
-        _safely(fn, *args)
-    finally:
-        _slots.release()
-        connection.close()
+    sends.submit(_safely, fn, *args)
 
 
 def _safely(fn: Callable[..., Any], *args: Any) -> None:
@@ -429,6 +466,17 @@ def _company_ok(owner: Any) -> bool:
     return owner is not None and owner.is_active and entitlements.entitlements_for(owner).has(entitlements.TEAM_CHAT)
 
 
+def _cursor() -> str:
+    """The newest live event id now (core §5.4 `data.cursor`): sent after commit, so it covers this push's event."""
+    try:
+        from z_live import store
+
+        with transaction.atomic():  # a savepoint: a failed read never aborts a caller's transaction
+            return str(store.head())
+    except Exception:  # noqa: BLE001 -- a hint for the app only
+        return "0"
+
+
 def _send_members(owner_id: int, member_ids: list[int], item: Item) -> int:
     from z_auth.models import User
     from z_devices.models import Member
@@ -439,6 +487,7 @@ def _send_members(owner_id: int, member_ids: list[int], item: Item) -> int:
     if not _company_ok(owner):
         return 0
     sent = 0
+    cursor = _cursor()
     members = Member.objects.filter(pk__in=member_ids, owner_id=owner_id, is_active=True)
     for member in members:
         prefs = member_prefs(member.pk)
@@ -450,7 +499,8 @@ def _send_members(owner_id: int, member_ids: list[int], item: Item) -> int:
             continue
         quiet = is_quiet(prefs, owner, member)
         for device in devices:
-            message = fcm_message(device.fcm_token, f"m{member.pk}", item, quiet=quiet, preview=prefs.preview)
+            message = fcm_message(device.fcm_token, f"m{member.pk}", item, quiet=quiet, preview=prefs.preview,
+                                  cursor=cursor)
             sent += _deliver(device, message)
     return sent
 
@@ -480,12 +530,14 @@ def _send_owner(owner_id: int, kind: str, ids: list[int]) -> int:
     prefs = owner_prefs(owner)
     quiet = is_quiet(prefs, owner)
     subject = f"o{owner_id}"
+    cursor = _cursor()
     sent = 0
     for item in items:
         if paced(subject, item.tag):
             continue
         for device in devices:
-            sent += _deliver(device, fcm_message(device.fcm_token, subject, item, quiet=quiet, preview=prefs.preview))
+            sent += _deliver(device, fcm_message(device.fcm_token, subject, item, quiet=quiet, preview=prefs.preview,
+                                                 cursor=cursor))
     return sent
 
 
@@ -571,7 +623,10 @@ class DueResult:
 def send_due_reminders(now: datetime | None = None) -> DueResult:
     """The hourly `run_jobs` step: "{n} tasks due today" at the first run inside a member's working hours, and
     "Due at 16:00 · {title}" in the run during the hour before a task's due time. Each once per person (`PushSent`).
-    Owners get none. Rows older than 7 days are removed."""
+    Owners get none. Rows older than 7 days are removed.
+
+    Sent here, one after another: `run_jobs` is its own process (off any request) that exits when its jobs are done,
+    so a queue or a background thread would lose the reminders whose once-keys are already claimed."""
     from . import member_feed
     from .models import PushSent
 
@@ -584,8 +639,7 @@ def send_due_reminders(now: datetime | None = None) -> DueResult:
     for owner_id, member_id, key, item in member_feed.due_items(now):
         if not claim_once(key):
             continue
-        with transaction.atomic():
-            to_members(owner_id, [member_id], item)
+        _safely(_send_members, owner_id, [member_id], item)
         if key.startswith("due-day-"):
             result.day += 1
         else:

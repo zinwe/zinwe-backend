@@ -13,7 +13,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable, NamedTuple
 
-from django.db.models import QuerySet
+from django.db.models import Q, QuerySet
 from django.utils import timezone
 
 from z_auth import entitlements as plan
@@ -48,10 +48,22 @@ def _short(text: str, limit: int = 140) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def _private_task_lines() -> Q:
+    """Member lines on a `private` personal task (D3, core §5.2 / C32 guard c): never to the owner, by web push or
+    phone. Reads the v1.7 task fields when they exist (be-tasks migration B adds them); before that nothing matches."""
+    from .models import Task
+
+    names = {f.name for f in Task._meta.get_fields()}
+    if not {"kind", "visibility"} <= names:
+        return Q(pk__in=[])
+    return Q(about_task__kind="personal", about_task__visibility="private")
+
+
 def _chat_rows(owner: User, prefs: NotificationPrefs, ent: Entitlements) -> QuerySet:
     if not (prefs.chat and ent.has(plan.TEAM_CHAT)):
         return Message.objects.none()
-    return Message.objects.filter(owner=owner, sender=Message.Sender.MEMBER).select_related("member")
+    return (Message.objects.filter(owner=owner, sender=Message.Sender.MEMBER).exclude(_private_task_lines())
+            .select_related("member"))
 
 
 def _chat_item(m: Message) -> dict[str, Any]:

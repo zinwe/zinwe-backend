@@ -15,6 +15,13 @@ alerts on the member's own PC, and by the hourly due reminders.
 
 A `private` personal task never reaches the owner (owners get no member_feed items at all). Secret cards (NOTE-03,
 v1.9) must never reach a push: the notes lane adds its "Secret card" wording here (core X-13).
+
+`preview: false` (core §5.4): the body is blanked, and every title that carries a task name or a message subject has
+a `blank_title` without it (the sender's name, "Task due at 16:00", the owner's name).
+
+Ringing inside quiet hours (L40 "only Needs you rings", specs/v20.md V10 member default `["task_high"]`): only a
+high-priority task the owner gives the member (`created`, `reassigned`, people added). Critical alerts on their own PC
+and due reminders arrive quiet in quiet hours (V10 makes `alert` an opt-in ring).
 """
 from __future__ import annotations
 
@@ -26,6 +33,7 @@ from django.utils import timezone
 from .push import Item, short, to_members
 
 OWNER_TASK_REASONS = {"created", "people_changed", "reassigned"}  # + every owner `action:<word>` (status, nudge…)
+ADDED_REASONS = {"people_changed", "reassigned"}  # only the people who were added hear "New task from …"
 OPEN_STATUSES = ("sent", "seen", "accepted", "progress", "help", "cantdo")
 
 
@@ -54,7 +62,7 @@ def chat_line(line: Any) -> None:
     title = who if conv.kind == Conversation.Kind.DIRECT else f"{who} · {conv.name or 'Group'}"
     body = short(line.body) or ("Sent a file" if _has_file(line) else "New message")
     to_members(conv.owner_id, ids, Item("chat", f"chat-{conv.pk}-{line.pk}", title, body, f"/chat/g/{conv.pk}",
-                                        f"chat-g{conv.pk}"))
+                                        f"chat-g{conv.pk}", blank_title=who))
 
 
 def _has_file(line: Any) -> bool:
@@ -75,10 +83,12 @@ def admin_line(message: Any) -> None:
             or getattr(message, "about_task_id", None) or message.kind == Message.Kind.TASK):
         # A task card line: the task's own push (`task_changed`, reason `created`) says it.
         return
-    title = (message.title or "").strip() or _owner_name(message.owner)
+    owner = _owner_name(message.owner)
+    title = (message.title or "").strip() or owner
     body = short(message.body) or short(message.title) or "New message"
     to_members(message.owner_id, [message.member_id],
-               Item("chat", f"admin-{message.pk}", short(title, 80), body, "/chat/admin", "chat-admin"))
+               Item("chat", f"admin-{message.pk}", short(title, 80), body, "/chat/admin", "chat-admin",
+                    blank_title=owner))
 
 
 def task_line(message: Any) -> None:
@@ -93,15 +103,20 @@ def task_line(message: Any) -> None:
         return
     who = message.member.name if writer and message.member else _owner_name(task.owner)
     to_members(task.owner_id, ids, Item("chat", f"taskline-{message.pk}", f"{who} · {short(task.title, 60)}",
-                                        short(message.body) or "New message", f"/tasks/{task.pk}", f"task-{task.pk}"))
+                                        short(message.body) or "New message", f"/tasks/{task.pk}", f"task-{task.pk}",
+                                        blank_title=who))
 
 
 # --- tasks ----------------------------------------------------------------------------------------------------------
 
 
-def task_changed(task: Any, reason: str, actor: Any) -> None:
+def task_changed(task: Any, reason: str, actor: Any, added: Iterable[int] | None = None) -> None:
     """`task.upsert` by the owner: given to them, status changed, nudged, reopened (core §5.2). A member's own change,
-    an edit, a due move, a file and an undo send nothing (D1: an undo never pushes)."""
+    an edit, a due move, a file and an undo send nothing (D1: an undo never pushes).
+
+    `people_changed` / `reassigned` reach only the people who were added (`added`; for a reassign without it, the new
+    person the task's newest `reassigned` activity names): the others already had the task. Only a high-priority task
+    given to someone rings in quiet hours (V10 `task_high`)."""
     from z_live.events import task_people_ids
 
     kind = actor.get("kind") if isinstance(actor, dict) else getattr(actor, "kind", "")
@@ -112,6 +127,9 @@ def task_changed(task: Any, reason: str, actor: Any) -> None:
     if reason.startswith("action:undo"):
         return
     ids = task_people_ids(task)
+    if reason in ADDED_REASONS:
+        wanted = set(_added(task, reason) if added is None else (int(i) for i in added if i))
+        ids = [i for i in ids if i in wanted]
     if not ids:
         return
     owner = _owner_name(task.owner)
@@ -128,9 +146,22 @@ def task_changed(task: Any, reason: str, actor: Any) -> None:
         title = f"{owner} cancelled a task"
     else:
         title = f"{owner} updated a task"
-    high = getattr(task, "priority", "") == "high"
+    given = reason in OWNER_TASK_REASONS
+    rings = given and getattr(task, "priority", "") == "high"
     to_members(task.owner_id, ids, Item("task", f"taskev-{task.pk}-{getattr(task, 'rev', 0)}", title,
-                                        short(task.title), f"/tasks/{task.pk}", f"task-{task.pk}", rings=high))
+                                        short(task.title), f"/tasks/{task.pk}", f"task-{task.pk}", rings=rings))
+
+
+def _added(task: Any, reason: str) -> list[int]:
+    """Who a reassign gave the task to: the member on its newest `reassigned` activity (`work_tasks.reassign` logs
+    the new person there). Nothing is known for `people_changed` without `added`: nobody is told rather than all."""
+    from z_devices.models import TaskActivity
+
+    if reason != "reassigned":
+        return []
+    member_id = (TaskActivity.objects.filter(task_id=task.pk, action="reassigned", member__isnull=False)
+                 .order_by("-at", "-id").values_list("member_id", flat=True).first())
+    return [member_id] if member_id else []
 
 
 # --- approvals answered -----------------------------------------------------------------------------------------------
@@ -171,10 +202,11 @@ def alert_items(owner_id: int, event_ids: Iterable[int]) -> Iterator[tuple[int, 
             .exclude(_locked_kinds("type", entitlements_for(owner))).exclude(confirmation_q())
             .select_related("device").order_by("received_at"))
     for event in rows:
+        # Quiet inside quiet hours: the member's ring default is `["task_high"]` (V10 makes `alert` an opt-in).
         yield event.device.member_id, Item(
             "alert", f"alert-{event.pk}", f"Critical alert on {event.device.hostname}",
             short(build_title(event.type, event.data, event.device.hostname)), "/work/alerts",
-            f"alert-{event.pk}", rings=True)
+            f"alert-{event.pk}")
 
 
 # --- due reminders (core §5.6) ------------------------------------------------------------------------------------------
@@ -225,11 +257,13 @@ def due_items(now: datetime) -> Iterator[tuple[int, int, str, Item]]:
             yield member.owner_id, member_id, f"due-day-{member_id}-{today.isoformat()}", Item(
                 "task", f"due-day-{member_id}-{today.isoformat()}",
                 f"{n} task{'s' if n != 1 else ''} due today", short(", ".join(t.title for t in mine[:3])),
-                "/tasks?view=day", "due-day")
+                "/tasks?view=day", "due-day", blank="Open Zinwe to see them")
         for task in mine:
             local = timezone.localtime(task.due_at, tz)
             if _no_time(local) or not (now < task.due_at <= now + timedelta(hours=1)):
                 continue
+            # A reminder, not a task given to them: quiet inside quiet hours (V10 `task_high` is the owner giving it).
             yield member.owner_id, member_id, f"due-{task.pk}-{member_id}-{today.isoformat()}", Item(
                 "task", f"due-{task.pk}-{member_id}", f"Due at {local:%H:%M} · {short(task.title, 60)}",
-                short(task.title), f"/tasks/{task.pk}", f"task-{task.pk}", rings=task.priority == "high")
+                short(task.title), f"/tasks/{task.pk}", f"task-{task.pk}",
+                blank_title=f"Task due at {local:%H:%M}")
