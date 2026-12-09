@@ -1045,6 +1045,9 @@ class LiveApp:
             stream.open = False  # `last_poll` stays the start time: polls of a stream start >= 1 s apart
 
     async def _refused_poll(self, send: Send, code: int, reason: str) -> None:
+        if code == C_UPDATE:  # BE-07: the app is below the staff minimum (core §6), same body code as Django's 426
+            await _json(send, 426, {"code": reason, "detail": "Update Zinwe to keep going."})
+            return
         status = 401 if code == C_AUTH else 403
         await _json(send, status, {"code": reason, "detail": "Live updates are not available."})
 

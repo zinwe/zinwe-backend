@@ -5,7 +5,8 @@ in a URL. Django's `TimestampSigner` with the salt `zinwe.live` (SECRET_KEY); th
 the app registry, so the live process can read tickets before Django is set up.
 
 Payload: `{"k": "live", "s": subject, "o": owner id, "m": member id | null, "a": "owner"|"device"|"member",
-"sid": session id, "app", "v", "n": 16 random bytes (b64), "st": poll stream id (long-poll only)}`.
+"sid": session id, "app", "v", "p": platform (BE-07, core §6; tickets made before K8 have none), "n": 16 random bytes
+(b64), "st": poll stream id (long-poll only)}`.
 """
 from __future__ import annotations
 
@@ -36,9 +37,11 @@ def nonce() -> str:
 
 
 def make(subject: str, owner_id: int, member_id: int | None, kind: str, sid: str, app: str = "", version: str = "",
-         stream: str | None = None) -> str:
+         stream: str | None = None, platform: str = "") -> str:
     payload: dict[str, Any] = {"k": KIND, "s": subject, "o": int(owner_id), "m": member_id, "a": kind, "sid": sid,
                                "app": app[:24], "v": version[:24], "n": nonce()}
+    if platform:
+        payload["p"] = platform[:16]
     if stream:
         payload["st"] = stream
     return _signer().sign_object(payload)
@@ -47,7 +50,7 @@ def make(subject: str, owner_id: int, member_id: int | None, kind: str, sid: str
 def renew(data: dict[str, Any]) -> str:
     """The long-poll's `next_ticket`: the same subject and session, a fresh time and nonce, the same poll stream."""
     return make(data["s"], data["o"], data.get("m"), data["a"], data["sid"], data.get("app", ""), data.get("v", ""),
-                stream=stream_of(data))
+                stream=stream_of(data), platform=str(data.get("p") or ""))
 
 
 def stream_of(data: dict[str, Any]) -> str:

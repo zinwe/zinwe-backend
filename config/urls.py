@@ -2,6 +2,8 @@
 from django.contrib import admin
 from django.urls import include, path
 
+from z_apps.views_versions import AppVersionView
+
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/", include("z_main.urls")),
@@ -21,9 +23,12 @@ urlpatterns = [
     path("", include("z_blog.site_urls")),  # /blog pre-rendered for search engines
     path("", include("z_main.site_urls")),  # /robots.txt, /sitemap.xml, /sitemap-pages.xml
     path("api/admin/live/", include("z_live.staff_urls")),  # v1.7 BE-01: per-company live switch (core §7.1)
+    # v1.7 BE-07: minimum app version rules (core §6), before the catch-all admin API.
+    path("api/admin/app-versions/", include("z_apps.staff_urls")),
     path("api/admin/", include("z_adminapi.urls")),
     path("api/member/", include("z_apps.urls")),  # v1.7 BE-03: member apps (member-api.md §3)
     path("api/live/", include("z_live.urls")),  # v1.7 BE-01: live ticket + config (core §3.1, member-api X3)
+    path("api/app/version/", AppVersionView.as_view(), name="app-version"),  # v1.7 BE-07 (core §6, member-api X5)
 ]
 
 admin.site.site_header = "Zinwe admin"

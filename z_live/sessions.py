@@ -25,6 +25,7 @@ from typing import Any
 
 CLOSE_AUTH = 4401
 CLOSE_OFF = 4403
+CLOSE_UPDATE = 4426
 
 
 @dataclass(frozen=True)
@@ -142,3 +143,12 @@ def check_many(datas: list[dict[str, Any]]) -> list[Refusal | None]:
             state = states[found.pk] = switch.state_for(found)
         out.append(None if state.enabled else Refusal(CLOSE_OFF, state.reason))
     return out
+
+
+def version_refusal(data: dict[str, Any]) -> Refusal | None:
+    """4426 `update_required` when the ticket's app version is below the staff minimum (BE-07, core §6)."""
+    from z_apps.versions import ticket_refused
+
+    if ticket_refused(str(data.get("app") or ""), str(data.get("v") or ""), str(data.get("p") or "")):
+        return Refusal(CLOSE_UPDATE, "update_required")
+    return None

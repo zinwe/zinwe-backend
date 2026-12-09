@@ -101,12 +101,15 @@ def _public_base(request: Request) -> tuple[str, str]:
     return ws, http
 
 
-def _app_header(request: Request) -> tuple[str, str]:
-    """`X-Zinwe-App: <app>/<version> (...)` -> (app, version); ("", "") without one (core §6)."""
-    raw = (request.headers.get("X-Zinwe-App") or "").strip()
-    head = raw.split(" ", 1)[0]
-    app, _, version = head.partition("/")
-    return app[:24], version[:24]
+def _app_header(request: Request) -> tuple[str, str, str]:
+    """`X-Zinwe-App: <app>/<version> (<platform>; <build>)` -> (app, version, platform); empty without one (core §6).
+    The ticket carries them so z_live can refuse a renewed poll ticket of an app below the minimum (4426, BE-07)."""
+    from z_apps.versions import parse_header
+
+    header = parse_header(request.headers.get("X-Zinwe-App"))
+    if header is None:
+        return "", "", ""
+    return header.app[:24], header.version[:24], header.platform[:16]
 
 
 def head_id() -> str:
@@ -129,10 +132,10 @@ class TicketView(_LiveView):
         if off is not None:
             return Response(off)
         owner, subject, kind, sid = self.caller(request)
-        app, version = _app_header(request)
+        app, version, platform = _app_header(request)
         member_id = int(subject[1:]) if subject and subject[0] == "m" else None
         ticket = tickets.make(subject, owner.pk, member_id, kind, sid, app or body.validated_data.get("client", ""),
-                              version)
+                              version, platform=platform)
         ws, http = _public_base(request)
         return Response({
             "enabled": True,

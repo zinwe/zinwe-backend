@@ -119,9 +119,12 @@ def replay(subject: str, cursor: int, late_since: datetime | None, owner_id: int
 
 
 def check(ticket: dict[str, Any]) -> Any:
-    from .sessions import check as session_check
+    """The handshake's and every long-poll's check: the session (core §4.2), then the minimum app version (BE-07,
+    core §6: "z_live closes with 4426 only at the next ticket"). The 10-minute recheck (`check_many`) never looks at
+    the version, so an open socket is not cut when staff raise a minimum; its next ticket is refused."""
+    from .sessions import check as session_check, version_refusal
 
-    return session_check(ticket)
+    return session_check(ticket) or version_refusal(ticket)
 
 
 def check_many(tickets: list[dict[str, Any]]) -> list[Any]:

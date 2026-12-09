@@ -81,6 +81,8 @@ ROUTE_KINDS: dict[str, str] = {
     # K3: the live ticket and its cheap config check (member-api X3; Token without session cookies, core §3.1).
     "api/live/ticket/": "T·D·M",
     "api/live/config/": "T·D·M",
+    # K8: the public app version check (member-api X5): no credential at all.
+    "api/app/version/": "Pub",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.

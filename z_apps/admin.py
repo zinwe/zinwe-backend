@@ -8,7 +8,7 @@ from typing import Any
 
 from django.contrib import admin
 
-from .models import MemberAppAccess, MemberSession
+from .models import AppVersionRule, MemberAppAccess, MemberSession
 
 
 class _ReadOnly(admin.ModelAdmin):
@@ -39,3 +39,11 @@ class MemberAppAccessAdmin(_ReadOnly):
     list_filter = ("enabled",)
     search_fields = ("member__email", "member__name")
     raw_id_fields = ("member", "changed_by")
+
+
+@admin.register(AppVersionRule)
+class AppVersionRuleAdmin(_ReadOnly):
+    """Edited in the admin console (`PUT /api/admin/app-versions/<app>/<platform>/`, logged), shown here only."""
+
+    list_display = ("app", "platform", "min_version", "latest_version", "updated_at", "updated_by")
+    list_filter = ("app", "platform")
