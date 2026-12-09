@@ -1076,8 +1076,12 @@ def post_task_chat(task: Task, body: str, member: Member | None) -> Message:
         kind=Message.Kind.CHAT, body=body, severity=Message.Severity.INFO,
         read_by_owner=not mine, read_by_member=mine, about_task=task,
     )
-    mark_task_chat_read(task, member, at=line.created_at)
     chat_changed(task.pk)
+    # v1.7 (D7, DECISIONS L7): the line goes out live as a task thread line AND an admin chat line, in this transaction.
+    from . import task_events
+
+    task_events.chat_line(line)
+    mark_task_chat_read(task, member, at=line.created_at)
     if mine:
         web_push.announce(task.owner_id, "chat", [line.pk])
     return line
@@ -1094,16 +1098,31 @@ def chat_changed(task_id: int) -> None:
     Task.objects.filter(pk=task_id).update(updated_at=timezone.now(), rev=F("rev") + 1)
 
 
+@transaction.atomic
 def mark_task_chat_read(task: Task, member: Member | None, at: datetime | None = None) -> None:
+    """
+    The reader's mark in the task's thread. v1.7 (D7): when it moved, `task.chat.read`; the owner's read also sets
+    `read_by_owner` on the members' lines and sends `admin_chat.read` (side owner) for exactly those (L7, core 3.7).
+    """
+    from . import task_events
+
     at = at or timezone.now()
     row = TaskChatRead.objects.filter(task=task, member=member).first()
+    moved = row is None or row.last_read_at < at
     if row is None:
         TaskChatRead.objects.create(task=task, member=member, last_read_at=at)
     elif row.last_read_at < at:
         row.last_read_at = at
         row.save(update_fields=["last_read_at"])
+    marked: dict[int, list[int]] = {}
     if member is None:
-        Message.objects.filter(about_task=task, sender=Message.Sender.MEMBER, read_by_owner=False).update(read_by_owner=True)
+        unread = Message.objects.filter(about_task=task, sender=Message.Sender.MEMBER, read_by_owner=False)
+        for pk, member_id in unread.values_list("pk", "member_id"):
+            marked.setdefault(member_id, []).append(pk)
+        if marked:
+            Message.objects.filter(pk__in=[pk for ids in marked.values() for pk in ids]).update(read_by_owner=True)
+    if moved or marked:
+        task_events.chat_read(task, member, at, marked)
 
 
 def owner_first_name(owner: User) -> str:

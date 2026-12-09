@@ -14,6 +14,11 @@ The size limit is the plan's `file_max_mb` (z_auth). The clean-up job only marks
 registrations never attached within an hour: there is nothing on disk.
 
 Privacy (owner decision, FINAL): the owner never reaches a file of a direct chat between members (404, like the chat).
+
+v1.7 (TASK-07, contract tasks 6.6, be-tasks D5): a file can also sit on a task (`ChatFile.task`, the third attach
+target; `z_devices.task_service.attach`). Who may get it follows who may see the task: the owner, the files of their
+assigned tasks and of personal tasks they can read (`owner_can_read`), never a `private` one; a member, the files of
+tasks they are on and of their own personal tasks (plus, as for every file, the ones they shared themselves).
 """
 from __future__ import annotations
 
@@ -425,6 +430,10 @@ def owner_may_get(user: Any, f: ChatFile) -> bool:
 
     if f.owner_id != user.pk:
         return False
+    if f.task_id:
+        from z_devices.task_service import owner_visible
+
+        return owner_visible(user).filter(pk=f.task_id).exists()
     if f.chat_line_id:
         line = f.chat_line
         conv = line.conversation
@@ -442,6 +451,10 @@ def member_may_get(member: Any, f: ChatFile) -> bool:
 
     if member is None or f.owner_id != member.owner_id:
         return False
+    if f.task_id:
+        from z_devices.task_service import member_visible
+
+        return f.by_member_id == member.pk or member_visible(member).filter(pk=f.task_id).exists()
     if f.chat_line_id:
         line = f.chat_line
         found = services.conversation_for_member(member, line.conversation_id)
@@ -471,10 +484,28 @@ def is_holder(f: ChatFile, owner: Any, device: Any) -> bool:
 # --- Holder changes -----------------------------------------------------------------------------------------------
 
 
-def _line_changed(f: ChatFile) -> None:
+def _line_changed(f: ChatFile, reason: str = "edited") -> None:
     """v1.7 (core §3.7, DECISIONS L10): the file's state changed on a shown line. An admin chat line gets
     `Message.edited_at = now()` and `admin_chat.message.updated`, in this transaction. A team chat line gets neither:
-    its live update is v1.8 (G3), and `ChatMessage.edited_at` drives the "edited" label, so it stays untouched."""
+    its live update is v1.8 (G3), and `ChatMessage.edited_at` drives the "edited" label, so it stays untouched.
+    A file on a task (D5/D7): the task's `attachments[].state` changed, so its `rev` goes up and `task.upsert` goes out
+    (`reason`: `file_removed` when it stopped being shared, `edited` when its holder lost it)."""
+    if isinstance(getattr(f, "task_id", None), int):
+        from django.db.models import F
+
+        from z_devices import task_events
+        from z_devices.models import Task
+
+        task = Task.objects.filter(pk=f.task_id).only("pk", "owner_id", "member_id", "kind").first()
+        if task is not None:
+            Task.objects.filter(pk=task.pk).update(rev=F("rev") + 1, updated_at=timezone.now())
+            actor = None if f.by_member_id is None else task_events.member_actor(f.by_member)
+            if actor is None:
+                from z_devices.work_tasks import owner_first_name
+
+                actor = {"kind": "owner", "member_id": None, "name": owner_first_name(f.owner)}
+            task_events.upsert(task.pk, reason, actor)
+        return
     if not f.member_message_id:
         return
     from z_devices.models import Message
@@ -513,7 +544,7 @@ def stop(f: ChatFile) -> ChatFile:
         f.stopped_at = timezone.now()
         f.thumb = None
         f.save(update_fields=["stopped_at", "thumb"])
-        _line_changed(f)
+        _line_changed(f, reason="file_removed")
     return f
 
 

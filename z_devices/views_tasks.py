@@ -17,9 +17,9 @@ exceptions to the contract's answers:
 Every call needs the account's plan module `team_chat`: the owner gets 403 (FeatureLocked); a PC or a member session
 gets an empty list on `GET /api/tasks/` (as the legacy device list does) and the same FeatureLocked 403 elsewhere.
 
-Not here (later be-tasks items): attachments (D5: `POST/DELETE …/attachments/`; `attachment_ids` on create answers
-403 files_need_pc for a member session, as the contract says, and 400 for the others until D5), the day board (D6:
-`view=day`, `PUT …/place/`), live events (D7).
+Also (be-tasks D5-D7): attachments (`POST …/attachments/`, `DELETE …/attachments/<file_id>/`, `attachment_ids` on
+create; a member session gets 403 files_need_pc on adding, R4), the day board (`view=day`, `PUT …/place/`) and the live
+events, which the task service writes in each write's own transaction.
 """
 from __future__ import annotations
 
@@ -42,9 +42,11 @@ from .authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsO
 from .models import Task
 from .serializers_tasks import (
     TaskActionV2Serializer,
+    TaskAttachSerializer,
     TaskCreateV2Serializer,
     TaskEditV2Serializer,
     TaskListQuery,
+    TaskPlaceSerializer,
     TaskV2Serializer,
     removal_json,
     v2_context,
@@ -166,6 +168,8 @@ class TasksView(_TasksView):
         q = query.validated_data
         if not self.feature_on:
             return Response({"results": [], "next_cursor": None, "server_time": _now_iso()})
+        if q["view"] == "day":
+            return self.day(request, q)
         try:
             page = task_service.list_tasks(
                 self.caller, scope=q["scope"], status=q["status"], member_id=q["member"], group_id=q["group"],
@@ -180,23 +184,38 @@ class TasksView(_TasksView):
         return Response({"results": results, "next_cursor": page["next_cursor"],
                          "server_time": page["server_time"].isoformat()})
 
+    def day(self, request: Request, q: dict[str, Any]) -> Response:
+        """`view=day` (D6, contract 6.3): the whole board for the caller, each task with its `board`; no cursor."""
+        if q["changed_since"] is not None or q["cursor"]:
+            return Response({"view": ["The day board loads in full: no changed_since or cursor."]},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            page = task_service.day_board(self.caller, scope=q["scope"], member_id=q["member"], group_id=q["group"])
+        except TaskRefused as exc:
+            return _refused(exc)
+        tasks = page["results"]
+        results = TaskV2Serializer(tasks, many=True,
+                                   context=v2_context(request, self.caller.member_id, tasks, page["boards"])).data
+        return Response({"results": list(results), "next_cursor": None,
+                         "server_time": page["server_time"].isoformat()})
+
     def post(self, request: Request) -> Response:
         serializer = TaskCreateV2Serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = dict(serializer.validated_data)
-        if data["attachment_ids"]:
-            if actor(request).kind == "member":
-                return Response(FILES_NEED_PC, status=status.HTTP_403_FORBIDDEN)  # R4, tasks 6.6
-            return Response({"attachment_ids": ["Attach files after the task is made."]},
-                            status=status.HTTP_400_BAD_REQUEST)  # be-tasks D5 adds attach on create
+        if data["attachment_ids"] and actor(request).kind == "member":
+            return Response(FILES_NEED_PC, status=status.HTTP_403_FORBIDDEN)  # R4, tasks 6.6
         try:
             task, created = task_service.create(
                 self.caller, title=data["title"], who=data["who"], note=data["note"], due=data["due"],
                 priority=data["priority"], checklist=data["checklist"], mode=data["mode"] or None,
                 in_order=data["in_order"], repeat=data["repeat"] or "", post_in_group=data["post_in_group"],
                 source=data["source"], created_via=data["created_via"], client_id=data["client_id"],
+                attachment_ids=data["attachment_ids"],
             )
         except TaskRefused as exc:
+            if exc.field == "file_id":  # a file of `attachment_ids` (D5): answered on the field the client sent
+                return Response({"attachment_ids": [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
             return _refused(exc)
         except TaskForbidden as exc:
             return _forbidden(exc)
@@ -276,6 +295,71 @@ class TaskActionV2View(_TasksView):
             return Response(NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
         except UndoRefused as exc:
             return _conflict(request, self.caller, task_id, exc.code, exc.detail)
+        return Response(task_json(request, self.caller, task))
+
+
+class TaskPlaceView(_TasksView):
+    """
+    PUT /api/tasks/<id>/place/ -- {lane: today|next|done, after_id?} -> {task_id, board, updated_at} (D6, contract 6.3).
+    Today / Next: the caller's own placement for today; the due date never changes (L37). Done: the matching action
+    with its undo, answered with `task` too (its `my_undo`). Out of Done: the undo (a member after 5 min: 409
+    undo_locked), the owner reopens after the window.
+    """
+
+    def put(self, request: Request, task_id: int) -> Response:
+        if self.task(task_id) is None:
+            return Response(NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+        serializer = TaskPlaceSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            answer = task_service.place(self.caller, task_id, data["lane"], data["after_id"])
+        except TaskRefused as exc:
+            return _refused(exc)
+        except TaskForbidden as exc:
+            return _forbidden(exc)
+        except TaskNotFound:
+            return Response(NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+        except UndoRefused as exc:
+            return _conflict(request, self.caller, task_id, exc.code, exc.detail)
+        body: dict[str, Any] = {"task_id": answer["task_id"], "board": answer["board"],
+                                "updated_at": answer["updated_at"].isoformat() if answer["updated_at"] else None}
+        if "task" in answer:
+            body["task"] = task_json(request, self.caller, answer["task"])
+        return Response(body)
+
+
+class TaskAttachmentsView(_TasksView):
+    """POST /api/tasks/<id>/attachments/ -- {file_id} -> Task (D5, contract 6.6). A member session: 403 files_need_pc."""
+
+    def post(self, request: Request, task_id: int) -> Response:
+        if self.task(task_id) is None:
+            return Response(NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+        if actor(request).kind == "member":
+            return Response(FILES_NEED_PC, status=status.HTTP_403_FORBIDDEN)  # R4
+        serializer = TaskAttachSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            task = task_service.attach(self.caller, task_id, serializer.validated_data["file_id"])
+        except TaskRefused as exc:
+            return _refused(exc)
+        except TaskForbidden as exc:
+            return _forbidden(exc)
+        except TaskNotFound:
+            return Response(NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
+        return Response(task_json(request, self.caller, task))
+
+
+class TaskAttachmentView(_TasksView):
+    """DELETE /api/tasks/<id>/attachments/<file_id>/ -> Task: the file leaves the task and stops being shared (D5)."""
+
+    def delete(self, request: Request, task_id: int, file_id: Any) -> Response:
+        try:
+            task = task_service.detach(self.caller, task_id, file_id)
+        except TaskForbidden as exc:
+            return _forbidden(exc)
+        except TaskNotFound:
+            return Response(NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
         return Response(task_json(request, self.caller, task))
 
 

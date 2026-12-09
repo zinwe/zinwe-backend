@@ -35,6 +35,8 @@ class TaskV2Serializer(TaskSerializer):
     client_id = serializers.CharField(read_only=True, allow_null=True)
     deleted = serializers.SerializerMethodField()
     deleted_at = serializers.DateTimeField(read_only=True, allow_null=True)
+    # D5 (contract 5, 6.6): the task's files, FileJSON + who added them, routes per caller (R4, member-api 2.4).
+    attachments = serializers.SerializerMethodField()
 
     def to_representation(self, instance: Any) -> dict[str, Any]:
         data = super().to_representation(instance)
@@ -43,7 +45,18 @@ class TaskV2Serializer(TaskSerializer):
             from .work_tasks import me_block
 
             data["me"] = me_block(instance, viewer)
+        boards = self.context.get("boards")
+        if boards is not None:  # D6: only with view=day (contract 5), for the caller
+            data["board"] = boards.get(instance.pk)
         return data
+
+    def get_attachments(self, obj: Task) -> list[dict[str, Any]]:
+        if getattr(obj, "_files", None) is None:
+            attachment_summaries([obj])
+        route = self.context.get("file_route") or file_route(self.context.get("request"),
+                                                             self.context.get("viewer_member_id"))
+        return [attachment_json(f, self.context.get("request"), route, self.context.get("viewer_member_id"))
+                for f in obj._files]  # type: ignore[attr-defined]
 
     def get_due(self, obj: Task) -> dict[str, str | None] | None:
         from .task_service import due_json
@@ -59,13 +72,54 @@ class TaskV2Serializer(TaskSerializer):
         return obj.deleted_at is not None
 
 
-def v2_context(request: Any, viewer_member_id: int | None, tasks: list[Task]) -> dict[str, Any]:
-    """Serializer context; loads the tasks' chat summaries for this viewer in two queries."""
+def v2_context(request: Any, viewer_member_id: int | None, tasks: list[Task],
+               boards: dict[int, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Serializer context; loads the tasks' chat summaries for this viewer in two queries and their files in one.
+    `boards` (D6, view=day): {task_id: board} for the caller."""
     from .work_tasks import chat_summaries
 
     if tasks:
         chat_summaries(list(tasks), viewer_member_id)
-    return {"request": request, "device": None, "viewer_member_id": viewer_member_id}
+        attachment_summaries(list(tasks))
+    context = {"request": request, "device": None, "viewer_member_id": viewer_member_id}
+    if boards is not None:
+        context["boards"] = boards
+    return context
+
+
+def attachment_summaries(tasks: list[Task]) -> None:
+    """Sets `task._files` = its ChatFile rows (oldest added first), for every task in one query."""
+    from z_chat.models import ChatFile
+
+    by_task: dict[int, list[Any]] = {t.pk: [] for t in tasks}
+    if by_task:
+        for f in (ChatFile.objects.filter(task_id__in=list(by_task)).select_related("owner", "by_member")
+                  .order_by("attached_at", "created_at")):
+            by_task[f.task_id].append(f)
+    for t in tasks:
+        t._files = by_task.get(t.pk, [])  # type: ignore[attr-defined]
+
+
+def file_route(request: Any, viewer_member_id: int | None) -> str:
+    """Which file routes this caller uses (member-api 2.4, R4): the owner's, a PC's (`Device`) or a member session's."""
+    if request is not None:
+        from z_apps.actor import actor
+
+        try:
+            return {"owner": "owner", "device": "device", "member": "member"}[actor(request).kind]
+        except Exception:  # noqa: BLE001 -- a stand-in request the actor rule doesn't know: decide by the viewer
+            pass
+    return "owner" if viewer_member_id is None else "device"
+
+
+def attachment_json(f: Any, request: Any, route: str, viewer_member_id: int | None) -> dict[str, Any]:
+    """FileJSON (`z_chat.files.file_json`) + `added_by` (owner / member), `by_member_id` and `added_at`."""
+    from z_chat import files
+
+    data = files.file_json(f, request, route=route, viewer_member_id=viewer_member_id)
+    data.update(added_by=f.task_added_by or ("owner" if f.by_member_id is None else "member"),
+                by_member_id=f.by_member_id, added_at=_iso(f.attached_at))
+    return data
 
 
 def removal_json(row: TaskRemoval) -> dict[str, Any]:
@@ -120,10 +174,6 @@ class TaskListQuery(serializers.Serializer):
     cursor = serializers.CharField(required=False, allow_blank=True, max_length=2000, default="")
     limit = serializers.IntegerField(min_value=1, required=False, default=100)
 
-    def validate_view(self, value: str) -> str:
-        if value == "day":  # be-tasks D6 (TASK-05) adds the day board
-            raise serializers.ValidationError("The day board isn't ready yet.")
-        return value
 
 
 class TaskCreateV2Serializer(serializers.Serializer):
@@ -168,6 +218,19 @@ class TaskEditV2Serializer(serializers.Serializer):
 
     def validate_checklist(self, value: list[Any]) -> list[Any]:
         return _validate_step_items(value, allow_done=True)
+
+
+class TaskPlaceSerializer(serializers.Serializer):
+    """PUT /api/tasks/<id>/place/ (contract 6.3, 7): the lane and the tile to put it after (null = first)."""
+
+    lane = serializers.ChoiceField(choices=["today", "next", "done"])
+    after_id = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
+
+
+class TaskAttachSerializer(serializers.Serializer):
+    """POST /api/tasks/<id>/attachments/ (contract 6.6): a file the caller registered and hasn't attached yet."""
+
+    file_id = serializers.CharField(max_length=64)
 
 
 class TaskActionV2Serializer(serializers.Serializer):

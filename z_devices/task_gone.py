@@ -5,7 +5,7 @@ A task can leave a viewer's set without being deleted: an any-mode take takes th
 it away from one person, and the undo of an approve hard-deletes the untouched repeat copy (owner and people lose it).
 Without a record, a client syncing with `GET /api/tasks/?changed_since=` would never learn the task is gone for it.
 `record()` writes one `TaskRemoval` row per viewer who lost the task, inside the transaction of the change, and
-`task_service.list_tasks` returns them as tombstones.
+`task_service.list_tasks` returns them as tombstones. The live channel gets the same as `task.removed` (D7).
 
 Rows are kept for `KEEP` (90 days) and then deleted by `prune()` (a `run_jobs` job), so the table doesn't grow without
 limit. A `changed_since` older than `KEEP` could miss a pruned row, so `task_service.list_tasks` refuses it (400 on
@@ -43,6 +43,10 @@ def record(task: Task, member_ids: Iterable[int], reason: str, *, owner_too: boo
         rows.append(TaskRemoval(task_id=task.pk, owner_id=task.owner_id, member_id=None, kind=task.kind, rev=rev,
                                 reason=reason, at=now))
     TaskRemoval.objects.bulk_create(rows)
+    # v1.7 (D7): the same people get `task.removed` live, with the tombstone's rev, in this transaction.
+    from . import task_events
+
+    task_events.removed(task, ids, reason, rev=rev, owner_too=owner_too)
 
 
 @dataclass

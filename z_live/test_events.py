@@ -189,6 +189,7 @@ class TaskEventTests(_Case):
 
     def test_thread_line_and_read(self) -> None:
         line = work_tasks.post_task_chat(self.task, "on it", self.priya)
+        self.clear()  # since be-tasks D7 the task chat service emits its own rows (z_devices.test_task_events)
         self.run_in_tx(events.task_chat_line, line)
         rows = self.by_subject("task.chat.message.new")
         self.assertEqual(set(rows), {self.o, self.k, self.p})

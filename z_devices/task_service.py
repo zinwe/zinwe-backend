@@ -15,8 +15,13 @@ be-core K1). A member actor is never the owner.
   -> 403 assign_not_allowed, owner question Q2). Edits only their personal tasks.
 Legacy (contract 9.3): the old paths see assigned tasks only, never a personal one, never `todo` / `done` statuses.
 
-The v1.7 views are `views_tasks.py` (D3). Not here yet: live events (D7, after be-core K3), attachments (D5), the
-day board (D6), the to-do move (D4).
+The v1.7 views are `views_tasks.py` (D3). The to-do move is `todo_move.py` (D4). Also here:
+- attachments (D5, contract 6.6, R4, DECISIONS L38): `attach` / `detach` and `attachment_ids` on create;
+- the day board (D6, contract 6.3, L37): `day_board` (`view=day`) and `place` (`PUT …/place/`, drag to Done = the
+  matching action with undo);
+- live events (D7, contract 8, R1, R6/L7): every write here runs in one transaction that also writes its
+  `task.upsert` / `task.removed` / `task.placed` rows (`task_events`); the legacy paths call the same functions, so
+  they emit too.
 """
 from __future__ import annotations
 
@@ -35,8 +40,8 @@ from django.utils import timezone
 from z_analytics.services import track
 from z_auth.models import User
 
-from . import task_due, task_gone, task_undo, work_tasks
-from .models import Device, Member, Message, Task, TaskPerson, TaskRemoval, TaskStep
+from . import task_due, task_events, task_gone, task_undo, work_tasks
+from .models import Device, Member, Message, Task, TaskActivity, TaskPerson, TaskPlacement, TaskRemoval, TaskStep
 from .work_tasks import TaskRefused
 
 S = Task.Status
@@ -624,7 +629,28 @@ def _resolve_people(actor: Actor, who: Any) -> tuple[list[Member], Any]:
     return [found[i] for i in ids], group
 
 
-def create(
+def create(actor: Actor, *, legacy: bool = False, attachment_ids: Any = None, **fields: Any) -> tuple[Task, bool]:
+    """
+    POST tasks (contract 6.5); `_create` below has the rules. One transaction holds the task, its files
+    (`attachment_ids`, D5: each claimed from the caller's own unattached registrations; any refusal leaves no task) and
+    its `task.upsert` (reason `created`, D7). A `client_id` retry claims nothing and emits nothing.
+    """
+    ids = list(attachment_ids or [])
+    with transaction.atomic():
+        if ids:
+            _files_allowed(actor)  # R4: a member session gets 403 files_need_pc before anything is made
+        task, created = _create(actor, legacy=legacy, **fields)
+        if not created:
+            return task, False
+        for file_id in ids:
+            _attach(actor, task, file_id)
+        task_events.upsert(task.pk, "created", actor)
+    if ids:
+        task = get_task(actor, task.pk, legacy) or task
+    return task, True
+
+
+def _create(
     actor: Actor,
     *,
     legacy: bool = False,
@@ -776,6 +802,16 @@ def _check_rev(task_id: int, if_rev: int | None) -> Task:
 
 def edit(actor: Actor, task_id: int, data: dict[str, Any], *, if_rev: int | None = None,
          legacy: bool = False) -> Task:
+    """PATCH; `_edit` has the rules. D7: `task.upsert` (reason `edited`) in the same transaction when it changed."""
+    with transaction.atomic():
+        before = task_events.rev_of(task_id)
+        task = _edit(actor, task_id, data, if_rev=if_rev, legacy=legacy)
+        task_events.upsert(task_id, "edited", actor, rev_before=before)
+    return task
+
+
+def _edit(actor: Actor, task_id: int, data: dict[str, Any], *, if_rev: int | None = None,
+          legacy: bool = False) -> Task:
     """
     PATCH a task (contract 7). Owner: assigned tasks, not when cancelled (as v1.6). Member: their own personal task.
     v1.7 fields: title, note, due ({date, time} | None), priority, checklist, repeat, in_order, mode (P2), `if_rev`.
@@ -862,7 +898,28 @@ def _edit_personal(actor: Actor, task_id: int, changes: dict[str, Any]) -> None:
 # --- Actions ----------------------------------------------------------------------------------------------------
 
 
-def act(
+def act(actor: Actor, task_id: int, action: str, *, legacy: bool = False, **options: Any) -> Task:
+    """
+    POST tasks/<id>/action/; `_act` has the rules. D7, in the same transaction: `task.upsert` when the Task JSON changed
+    (reason `action:<word>`, `undone`, `due_moved`, `reassigned`, contract 8), `task.upsert` (reason `created`) for a
+    repeat copy an approve made; `task.removed` for people an any-mode take or a reassign took off, and for the repeat
+    copy an undone approve deleted, comes from `task_gone.record`. (An approve makes a copy only when the task has none
+    yet, `work_tasks.owner_action`, so no older copy changes with it.)
+    """
+    with transaction.atomic():
+        before = task_events.rev_of(task_id)
+        since = TaskActivity.objects.filter(task_id=task_id).order_by("-id").values_list("id", flat=True).first() or 0
+        copies = set(Task.objects.filter(repeat_of_id=task_id).values_list("pk", flat=True))
+        task = _act(actor, task_id, action, legacy=legacy, **options)
+        words = TaskActivity.objects.filter(task_id=task_id, pk__gt=since).order_by("id").values_list("action",
+                                                                                                         flat=True)
+        task_events.upsert(task_id, task_events.reason_for(action, list(words)), actor, rev_before=before)
+        for copy_id in sorted(set(Task.objects.filter(repeat_of_id=task_id).values_list("pk", flat=True)) - copies):
+            task_events.upsert(copy_id, "created", actor)
+    return task
+
+
+def _act(
     actor: Actor,
     task_id: int,
     action: str,
@@ -1026,7 +1083,356 @@ def delete(actor: Actor, task_id: int) -> None:
     task_due.set_pair(task, None, None)
     task.save()
     TaskStep.objects.filter(task=task).delete()
+    _stop_files(task, now)
     work_tasks._log(task, BY_MEMBER, "deleted", at=now, member=actor.member)
+    # D7: the member (+ the owner when it could read the task) drop it; the tombstone stays for syncs.
+    task_events.removed(task, [task.member_id], "deleted", rev=task.rev, owner_too=True)
+
+
+# --- Attachments (D5: contract 6.6, R4, DECISIONS L38) -----------------------------------------------------------
+#
+# A file stays on the sender's device (v1.5 round 2): the server keeps the record (`z_chat.ChatFile`, attach target
+# `task`) and the relay streams it while the holder is online ("Opens while {name}'s PC is on", L38). v1.7: only a PC
+# (`Device`) or the owner's browser can hold one, so a `Member` session gets 403 files_need_pc on attach (R4); it may
+# still remove a file it added and download through the member file routes (member-api F3-F5).
+
+FILES_PER_TASK = 20  # L38
+FILES_NEED_PC = "Add files from the Zinwe app on your PC."
+FILE_KINDS = ("image", "document", "file")  # L38: no video on tasks in v1.7 (and no audio: voice notes are chat)
+FILE_TYPE_REFUSED = "This type of file can't go on a task."
+
+
+def _files_allowed(actor: Actor) -> None:
+    """R4: a member session (a phone, the member web) can't hold a file in v1.7."""
+    if not actor.is_owner and actor.device is None:
+        raise TaskForbidden(FILES_NEED_PC, code="files_need_pc")
+
+
+def _file_task(actor: Actor, task_id: int) -> Task:
+    """The task, for adding a file: the owner's assigned tasks, a member's assigned tasks they are on or their own
+    personal task (contract 2: the owner has no file rights on a personal task)."""
+    task = _require(actor, task_id, legacy=False)
+    if actor.is_owner and task.kind == K.PERSONAL:
+        raise TaskForbidden(f"Only {work_tasks.first_name(task.member.name)} adds files to their own task.")
+    return task
+
+
+def _attach(actor: Actor, task: Task, file_id: Any) -> Any:
+    """Claim the caller's own unattached registration and put it on the task (inside the caller's transaction)."""
+    from z_chat import files
+
+    try:
+        f = files.claim(actor.owner.pk, actor.member_id, file_id)
+    except files.FileRefused as exc:
+        raise TaskRefused(exc.message, field="file_id") from None
+    if files.is_risky(f.name) or f.kind not in FILE_KINDS:
+        raise TaskRefused(FILE_TYPE_REFUSED, field="file_id")
+    locked = Task.objects.select_for_update().get(pk=task.pk)
+    from z_chat.models import ChatFile
+
+    if ChatFile.objects.filter(task=locked).count() >= FILES_PER_TASK:
+        raise TaskRefused(f"A task holds at most {FILES_PER_TASK} files.", field="file_id")
+    now = timezone.now()
+    updated = ChatFile.objects.filter(pk=f.pk, attached_at__isnull=True).update(
+        task=locked, task_added_by=actor.by, attached_at=now,
+        expires_at=f.expires_at or f.created_at + timedelta(days=files.FILE_KEEP_DAYS),
+    )
+    if updated != 1:  # a second attach of the same file (a race the row lock doesn't cover on SQLite)
+        raise TaskRefused(files.NOT_FOUND, field="file_id")
+    work_tasks._log(locked, actor.by, "file_added", f.name, at=now, member=actor.member)
+    if locked.kind == K.PERSONAL:
+        locked.client_updated_at = now  # X-18: an old agent sees the change at its next to-do sync
+    locked.save()  # rev + 1: `attachments` is in the Task JSON
+    return f
+
+
+def attach(actor: Actor, task_id: int, file_id: Any) -> Task:
+    """POST tasks/<id>/attachments/ {file_id} -> the task (D7: `task.upsert` reason `file_added`)."""
+    _files_allowed(actor)
+    with transaction.atomic():
+        task = _file_task(actor, task_id)
+        _attach(actor, task, file_id)
+        task_events.upsert(task.pk, "file_added", actor)
+    return _require(actor, task_id, legacy=False)
+
+
+def detach(actor: Actor, task_id: int, file_id: Any) -> Task:
+    """
+    DELETE tasks/<id>/attachments/<file_id>/: the owner any file on their tasks, a member the files they added (a
+    member session too, R4). The file leaves the task and stops being shared (`files.stop`); `file_removed` is logged.
+    A file that isn't on this task, or that the caller may not remove: 404 (nothing leaks).
+    """
+    import uuid
+
+    from z_chat import files
+    from z_chat.models import ChatFile
+
+    try:
+        pk = file_id if isinstance(file_id, uuid.UUID) else uuid.UUID(str(file_id))
+    except (TypeError, ValueError):
+        raise TaskNotFound() from None
+    with transaction.atomic():
+        task = _require(actor, task_id, legacy=False)
+        f = ChatFile.objects.select_for_update().filter(pk=pk, task_id=task.pk).first()
+        if f is None:
+            raise TaskNotFound()
+        if actor.is_owner:
+            if task.kind == K.PERSONAL:
+                raise TaskNotFound()
+        elif actor.member is None or f.by_member_id != actor.member.pk:
+            raise TaskForbidden("You can remove the files you added.")
+        locked = Task.objects.select_for_update().get(pk=task.pk)
+        ChatFile.objects.filter(pk=f.pk).update(task=None)
+        f.task_id = None
+        files.stop(f)  # nobody downloads it any more (no task left on it: no second event)
+        now = timezone.now()
+        work_tasks._log(locked, actor.by, "file_removed", f.name, at=now, member=actor.member)
+        if locked.kind == K.PERSONAL:
+            locked.client_updated_at = now
+        locked.save()
+        task_events.upsert(task.pk, "file_removed", actor)
+    return _require(actor, task_id, legacy=False)
+
+
+def _stop_files(task: Task, now: datetime) -> None:
+    """A deleted personal task's files stop being shared (no event: the task itself is removed)."""
+    from z_chat.models import ChatFile
+
+    ChatFile.objects.filter(task=task, stopped_at__isnull=True).update(stopped_at=now, thumb=None)
+
+
+# --- Day board (D6: contract 6.3, TD6, DECISIONS L37) ------------------------------------------------------------
+#
+# Lanes are per viewer and for one day (`TaskPlacement`, `viewer_member` null = the owner). A placement from another
+# day is ignored: the board starts fresh each day from the due dates. Moving Today <-> Next only places the tile; the
+# due date never changes (L37). Dragging to Done is the matching action, with its 5-minute undo; dragging out of Done
+# is that undo (after it: a member 409 undo_locked, the owner reopens).
+
+LANES = ("today", "next", "done")
+DAY_BOARD_MAX = 500
+RANK_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
+RANK_MAX = 32  # TaskPlacement.rank
+
+
+def rank_between(low: str | None, high: str | None) -> str:
+    """
+    A fractional index strictly between `low` and `high` (None = open end), from [0-9a-z] only, so the database's
+    collation and Python sort it the same (9.4 T1). It never ends in "0", so a key is never the prefix of a smaller one.
+    """
+    low = low or ""
+    out: list[str] = []
+    i = 0
+    while True:
+        a = RANK_DIGITS.index(low[i]) if i < len(low) else 0
+        b = RANK_DIGITS.index(high[i]) if high is not None and i < len(high) else len(RANK_DIGITS)
+        if b - a > 1:
+            out.append(RANK_DIGITS[(a + b) // 2])
+            return "".join(out)
+        out.append(RANK_DIGITS[a])
+        if b > a:  # the prefix is below `high` already: only `low` bounds the rest
+            high = None
+        i += 1
+
+
+def spread_ranks(n: int) -> list[str]:
+    """n keys spread evenly (a lane whose keys grew too long gets fresh ones, order kept)."""
+    width = 1
+    while len(RANK_DIGITS) ** width < 2 * (n + 1):
+        width += 1
+    top = len(RANK_DIGITS) ** width
+    out = []
+    for k in range(n):
+        value = (k + 1) * top // (n + 1)
+        digits = ""
+        for _ in range(width):
+            value, d = divmod(value, len(RANK_DIGITS))
+            digits = RANK_DIGITS[d] + digits
+        out.append(digits.rstrip("0"))
+    return out
+
+
+def board_day(owner: User, now: datetime | None = None) -> date:
+    """Today in the work zone (contract 6.3: "done today", placements are for one day)."""
+    from .work_time import work_zone
+
+    return timezone.localtime(now or timezone.now(), work_zone(owner)).date()
+
+
+def _due_day(task: Task) -> date | None:
+    due = task_due.due_of(task)
+    return date.fromisoformat(due["date"]) if due else None
+
+
+def _is_done_for(actor: Actor, task: Task) -> bool:
+    """Done for this viewer (contract 6.1 rule 1)."""
+    if actor.is_owner:
+        return task.status in OWNER_DONE
+    if task.status in MEMBER_DONE:
+        return True
+    return any(p.member_id == actor.member_id and p.done_at for p in work_tasks.people_of(task))
+
+
+def _computed_lane(actor: Actor, task: Task, today: date, start: datetime) -> str:
+    """The lane with no placement for today (contract 6.3)."""
+    due = _due_day(task)
+    if due is not None and due <= today:
+        return "today"
+    if actor.is_owner:
+        return "today" if task.status in (S.REVIEW, S.HELP, S.CANTDO) else "next"
+    me = next((p for p in work_tasks.people_of(task) if p.member_id == actor.member_id), None)
+    if due is None and (task.status in (S.PROGRESS, S.HELP, S.CANTDO) or (me is not None and me.started_at)):
+        return "today"
+    if task.status == S.SENT and task.created_at >= start and (me is None or me.seen_at is None):
+        return "today"  # new today, not seen yet
+    return "next"
+
+
+def _placements(actor: Actor, task_ids: list[int], today: date) -> dict[int, TaskPlacement]:
+    qs = TaskPlacement.objects.filter(task_id__in=task_ids, day=today)
+    qs = qs.filter(viewer_member__isnull=True) if actor.is_owner else qs.filter(viewer_member=actor.member)
+    return {p.task_id: p for p in qs}
+
+
+def board_of(actor: Actor, task: Task, today: date | None = None) -> dict[str, Any]:
+    """The caller's `board` for one task: {lane, rank, placed}."""
+    today = today or board_day(actor.owner)
+    if _is_done_for(actor, task):
+        return {"lane": "done", "rank": None, "placed": False}
+    row = _placements(actor, [task.pk], today).get(task.pk)
+    if row is not None:
+        return {"lane": row.lane, "rank": row.rank, "placed": True}
+    from .work_time import day_start, work_zone
+
+    return {"lane": _computed_lane(actor, task, today, day_start(today, work_zone(actor.owner))), "rank": None,
+            "placed": False}
+
+
+def day_board(actor: Actor, *, scope: str = "all", member_id: int | None = None,
+              group_id: int | None = None) -> dict[str, Any]:
+    """
+    GET tasks/?view=day (contract 6.3): open tasks + tasks done today for the viewer, each with `board`. Order: Today,
+    Next, Done; inside Today and Next the tiles without a placement first, newest first (6.1), then placed tiles by
+    `rank`; Done by the time it became done, newest first. The whole board in one answer (at most 500 tiles, no
+    cursor). Returns {"results", "boards": {task_id: board}, "server_time"}.
+    """
+    from .work_time import day_start, work_zone
+
+    if scope not in SCOPES:
+        raise TaskRefused("Pick all, assigned or personal.", field="scope")
+    now = timezone.now()
+    today = board_day(actor.owner, now)
+    start = day_start(today, work_zone(actor.owner))
+    qs = visible(actor)
+    if scope != "all":
+        qs = qs.filter(kind=scope)
+    if member_id is not None:
+        qs = qs.filter(work_tasks._for_member(member_id))
+    if group_id is not None:
+        qs = qs.filter(group_id=group_id)
+    qs = _ordered(actor, qs, "all", "newest").filter(Q(_done=0) | Q(_done=1, _sort__gte=start))
+    ids = list(qs.values_list("pk", flat=True)[:DAY_BOARD_MAX])
+    found = {t.pk: t for t in work_tasks.with_details(Task.objects.filter(pk__in=ids))}
+    tasks = [found[i] for i in ids if i in found]  # newest first inside open, latest done first inside done
+    placed = _placements(actor, ids, today)
+    boards: dict[int, dict[str, Any]] = {}
+    lanes: dict[str, list[Task]] = {"today": [], "next": [], "done": []}
+    for task in tasks:
+        if _is_done_for(actor, task):
+            board = {"lane": "done", "rank": None, "placed": False}
+        elif task.pk in placed:
+            row = placed[task.pk]
+            board = {"lane": row.lane, "rank": row.rank, "placed": True}
+        else:
+            board = {"lane": _computed_lane(actor, task, today, start), "rank": None, "placed": False}
+        boards[task.pk] = board
+        lanes[board["lane"]].append(task)
+    out: list[Task] = []
+    for lane in ("today", "next"):
+        loose = [t for t in lanes[lane] if not boards[t.pk]["placed"]]
+        ranked = sorted((t for t in lanes[lane] if boards[t.pk]["placed"]), key=lambda t: (boards[t.pk]["rank"], t.pk))
+        out += loose + ranked  # Python's string order (never the database collation, 9.4 T1)
+    out += lanes["done"]
+    return {"results": out, "boards": boards, "server_time": now - SYNC_OVERLAP}
+
+
+def _new_rank(actor: Actor, task: Task, lane: str, after_id: int | None, today: date) -> str:
+    """The rank that puts `task` right after `after_id` among this viewer's placed tiles of `lane` (first when
+    `after_id` is None or a tile without a placement). Keys grown too long are spread again (order kept)."""
+    rows = TaskPlacement.objects.select_for_update().filter(day=today, lane=lane).exclude(task_id=task.pk)
+    rows = rows.filter(viewer_member__isnull=True) if actor.is_owner else rows.filter(viewer_member=actor.member)
+    ordered = sorted(rows, key=lambda r: (r.rank, r.task_id))
+    index = next((i for i, r in enumerate(ordered) if r.task_id == after_id), None) if after_id is not None else None
+    low = ordered[index].rank if index is not None else None
+    nxt = ordered[index + 1] if index is not None and index + 1 < len(ordered) else (
+        ordered[0] if index is None and ordered else None)
+    rank = rank_between(low, nxt.rank if nxt is not None else None)
+    if len(rank) <= RANK_MAX - 2:
+        return rank
+    # Respread the lane, then place again.
+    for row, key in zip(ordered, spread_ranks(len(ordered))):
+        TaskPlacement.objects.filter(pk=row.pk).update(rank=key)
+        row.rank = key
+    low = ordered[index].rank if index is not None else None
+    nxt = ordered[index + 1] if index is not None and index + 1 < len(ordered) else (
+        ordered[0] if index is None and ordered else None)
+    return rank_between(low, nxt.rank if nxt is not None else None)
+
+
+def place(actor: Actor, task_id: int, lane: Any, after_id: Any = None) -> dict[str, Any]:
+    """
+    PUT tasks/<id>/place/ {lane, after_id} (contract 6.3, 7). Today / Next: this viewer's placement for today only,
+    never the due date (L37); `task.placed` to the viewer's own subject. Done: the matching action with undo (member
+    `done`, owner `approve`, personal `done`). Out of Done: `undo` inside the window; after it a member gets 409
+    undo_locked (UndoRefused), the owner reopens. Answer {task_id, board, updated_at} (+ `task` when an action ran).
+    """
+    if lane not in LANES:
+        raise TaskRefused("Pick today, next or done.", field="lane")
+    if after_id is not None and (not isinstance(after_id, int) or isinstance(after_id, bool)):
+        raise TaskRefused("Pick the task to put it after.", field="after_id")
+    task = _require(actor, task_id, legacy=False)
+    if not actor.is_owner and actor.member is None:
+        raise TaskNotFound()
+    acted = False
+    with transaction.atomic():
+        if lane == "done":
+            if not _is_done_for(actor, task):
+                act(actor, task.pk, "approve" if actor.is_owner else "done")
+                acted = True
+            task = _require(actor, task_id, legacy=False)
+            return {"task_id": task.pk, "board": board_of(actor, task), "updated_at": None, "task": task}
+        if _is_done_for(actor, task):
+            _drag_back(actor, task)
+            acted = True
+            task = _require(actor, task_id, legacy=False)
+            if _is_done_for(actor, task):
+                return {"task_id": task.pk, "board": board_of(actor, task), "updated_at": None, "task": task}
+        if after_id is not None and (after_id == task.pk or not visible(actor).filter(pk=after_id).exists()):
+            raise TaskRefused("That task isn't on your board.", field="after_id")
+        today = board_day(actor.owner)
+        rank = _new_rank(actor, task, lane, after_id, today)
+        viewer = None if actor.is_owner else actor.member
+        row, _ = TaskPlacement.objects.update_or_create(task=task, viewer_member=viewer,
+                                                        defaults={"lane": lane, "rank": rank, "day": today})
+        board = {"lane": row.lane, "rank": row.rank, "placed": True}
+        task_events.placed(task, viewer, board, row.updated_at)
+    answer: dict[str, Any] = {"task_id": task.pk, "board": board, "updated_at": row.updated_at}
+    if acted:
+        answer["task"] = task
+    return answer
+
+
+def _drag_back(actor: Actor, task: Task) -> None:
+    """Out of Done: the caller's undo inside its window; the owner reopens after it (contract 6.3)."""
+    if not actor.is_owner:
+        act(actor, task.pk, "undo")  # UndoRefused (409 undo_locked / undo_conflict...) goes to the caller
+        return
+    try:
+        act(actor, task.pk, "undo")
+    except task_undo.UndoRefused:
+        pass
+    fresh = _require(actor, task.pk, legacy=False)
+    if _is_done_for(actor, fresh):
+        act(actor, task.pk, "reopen")
 
 
 # --- Task JSON helpers (v2 fields; the serializer of D3 reads these) -------------------------------------------

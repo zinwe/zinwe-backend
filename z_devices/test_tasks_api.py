@@ -95,7 +95,7 @@ class OwnerApiTests(ApiCase):
         self.assertEqual(self.listed(member=self.karan.pk), [b.pk])
         self.assertEqual(self.ok(self.call("get", url(a.pk)))["title"], "A")
         self.assertEqual(self.call("get", url(999999)).status_code, 404)
-        self.assertEqual(self.ok(self.call("get", API, view="day"), 400), {"view": ["The day board isn't ready yet."]})
+        self.assertIn("view", self.ok(self.call("get", API, view="day", cursor="x"), 400))  # D6: the board loads in full
         self.assertIn("order", self.ok(self.call("get", API, order="priority"), 400))
 
     def test_patch_applies_mode_and_if_rev_conflicts(self) -> None:
@@ -157,7 +157,7 @@ class OwnerApiTests(ApiCase):
         line = self.ok(self.call("post", url(own.pk, "chat/"), {"body": "How is it going?"}), 201)
         self.assertEqual(line["by"]["kind"], "owner")
 
-    def test_attachment_ids_wait_for_d5(self) -> None:
+    def test_attachment_ids_must_name_files_d5(self) -> None:
         self.as_owner()
         refused = self.ok(self.call("post", API, {"title": "x", "who": {"member_ids": [self.member.pk]},
                                                    "attachment_ids": ["7f0c"]}), 400)

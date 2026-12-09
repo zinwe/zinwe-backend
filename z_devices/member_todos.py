@@ -13,6 +13,10 @@ as a safety copy (contract tasks 4.6). These functions serve the old shapes from
   now; a done turned back to open more than 5 minutes after its done stays done (v1.6 TASK-03). A task made here is
   `private` (D3, contract 4.1).
 
+Live events (be-tasks D7, R1): no `todo.*` events in v1.7. Every write here sends `task.upsert` (made: `created`; done:
+`action:done`; reopened inside the window: `undone`; else `edited`) or, for a delete, `task.removed` (`deleted`), inside
+its transaction, so phones and the web see an old agent's to-do change at once.
+
 The legacy JSON (`serializers.LegacyTodoSerializer`) keeps the old keys: `updated_at` = `client_updated_at`, the
 member's clock that old agents compare (X-18), and `created_at` = the task's.
 """
@@ -28,7 +32,7 @@ from django.utils import timezone
 
 from z_auth.models import User
 
-from . import task_undo, todo_move
+from . import task_events, task_undo, todo_move
 from .models import Device, Task, TaskPerson, TaskStep
 
 K = Task.Kind
@@ -159,16 +163,28 @@ def save_todo(device: Device, client_id: str, data: dict[str, Any]) -> tuple[Tas
     at = todo_move.when(data["updated_at"])
     content = _content(data)
     task = _locked(device, client_id)
+    actor = task_events.member_actor(device.member)
     if task is None:
         task, created = _make(device, client_id, content, at, None)
         if created:
+            task_events.upsert(task.pk, "created", actor)
             return legacy_row(task), True
     now = timezone.now()
     since_id, before = _before(task)
     applied = todo_move.apply_save(todo_move.Models.real(), task, content, at, now)
     if applied.changed:
         _log(task, device, applied, now, since_id, before)
+        task_events.upsert(task.pk, _reason(applied), actor)
     return legacy_row(task), False
+
+
+def _reason(applied: todo_move.Applied) -> str:
+    """The `task.upsert` reason of a legacy to-do write (contract tasks 8)."""
+    if applied.status_to == S.DONE and applied.status_from != S.DONE:
+        return "action:done"
+    if applied.status_from == S.DONE and applied.status_to != S.DONE:
+        return "undone"
+    return "edited"
 
 
 def _log(task: Task, device: Device, applied: todo_move.Applied, now: datetime, since_id: int,
@@ -201,6 +217,11 @@ def delete_todo(device: Device, client_id: str, updated_at: datetime) -> Task:
     now = timezone.now()
     if todo_move.apply_delete(todo_move.Models.real(), task, at, now).changed:
         task.activity.create(at=now, by=Task.By.MEMBER, member_id=device.member_id, action="deleted")
+        from z_chat.models import ChatFile
+
+        ChatFile.objects.filter(task=task, stopped_at__isnull=True).update(stopped_at=now, thumb=None)
+        # The member's devices (+ the owner when it could read it) drop it; the tombstone stays for syncs.
+        task_events.removed(task, [task.member_id], "deleted", rev=task_events.rev_of(task.pk), owner_too=True)
     return legacy_row(task)
 
 

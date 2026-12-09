@@ -87,6 +87,10 @@ ROUTE_KINDS: dict[str, str] = {
     "api/tasks/<int:task_id>/action/": "T·D·M",
     "api/tasks/<int:task_id>/chat/": "T·D·M",
     "api/tasks/<int:task_id>/chat/read/": "T·D·M",
+    # be-tasks D5/D6 (member-api T3 place, T4 attachments).
+    "api/tasks/<int:task_id>/place/": "T·D·M",
+    "api/tasks/<int:task_id>/attachments/": "T·D·M",
+    "api/tasks/<int:task_id>/attachments/<uuid:file_id>/": "T·D·M",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.
@@ -114,6 +118,9 @@ ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
     "api/tasks/<int:task_id>/action/": _task_of,
     "api/tasks/<int:task_id>/chat/": _task_of,
     "api/tasks/<int:task_id>/chat/read/": _task_of,
+    "api/tasks/<int:task_id>/place/": _task_of,
+    "api/tasks/<int:task_id>/attachments/": _task_of,
+    "api/tasks/<int:task_id>/attachments/<uuid:file_id>/": _task_of,  # file_id: a fresh uuid (404 either way)
 }
 # core §4.5: the member routes that stay open while a session hasn't accepted the current notice (path -> methods).
 CONSENT_EXEMPT: dict[str, set[str]] = {
