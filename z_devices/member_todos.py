@@ -212,7 +212,18 @@ def about_todo_task(member_id: int, todo_id: int, *, owner_side: bool) -> tuple[
     What a line's `about_todo` id points at since v1.7: (personal task, MemberTodo row). The legacy to-do JSON's `id` is
     the task id, so it is read as a personal task of this member first; an id from before the switch (an old dashboard
     tab) is read as a `MemberTodo` row, then as its moved task. Never a `private` task (no thread, DECISIONS L7: its
-    lines would sit in the owner's admin chat), never a deleted one. (None, None) = not found.
+    lines would sit in the owner's admin chat), never a deleted one. (None, None) = not found: the owner's POST answers
+    400, the member's line is a plain one.
+
+    A pre-move id whose moved task is not readable (merged into a `private` task by the X-16 merge, or deleted since)
+    is (None, None) too, never (None, row): a line kept with `about_todo` would be linked to that task later. And
+    `todo_move.relink_lines` never links a line to a `private` task either (contract 6.4 X-23, 8; DECISIONS L7).
+
+    Known and accepted (be-tasks D4 Q1, review finding 6): the task reading wins. A stale pre-switch tab whose
+    `MemberTodo` id equals a newer readable personal task id of the same member links the line to that task. That
+    needs the two id sequences to overlap for one member, and only an old dashboard tab in the deploy window sends a
+    `MemberTodo` id. Refusing such an id instead would refuse a right task id for ever after the switch (the
+    `MemberTodo` rows stay), so the reading is not refused.
     """
     from .models import MemberTodo
 
@@ -227,5 +238,6 @@ def about_todo_task(member_id: int, todo_id: int, *, owner_side: bool) -> tuple[
     if row is None:
         return None, None
     if row.moved_to_id is None:
-        return None, row  # moved by the post-switch step, which links the line then
-    return Task.objects.filter(readable, pk=row.moved_to_id).first(), row
+        return None, row  # moved by the post-switch step, which links the line then (never to a private task)
+    task = Task.objects.filter(readable, pk=row.moved_to_id).first()
+    return (task, row) if task is not None else (None, None)

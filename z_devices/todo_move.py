@@ -15,11 +15,24 @@ Two jobs share the rules here:
    - both use the to-do rules: last write wins by the member's clock, a delete wins over an edit of the same age or
      older, a delete erases the member's words, a done older than the 5-minute window stays done;
    - `Message` lines with `about_todo` set and `about_task` empty get `about_task` = the moved task (`about_todo` is
-     kept, contract 9.1 C part 3);
+     kept, contract 9.1 C part 3), never a `private` one (X-16 merge; contract 6.4 X-23, 8; DECISIONS L7). The task's
+     thread changed, so its `rev` goes up and it joins `changed_ids` (F-16, as `work_tasks.chat_changed`);
+   - a personal task left with a v1.6 status (`review`, `approved`, `cancelled`, `help`...: a v1.6 process lists
+     moved to-dos as assigned tasks in the deploy window and may act on them) gets back a to-do status: `done` from
+     `review` / `approved`, else `progress` when a step is ticked, else `todo` (contract 9.2; review finding 5);
+   - a row whose (`member`, `client_id`) belongs to an ASSIGNED task is left unmoved and counted as `skipped`, so the
+     deploy step shows it (the one way a to-do could vanish silently);
    - the due pair (`due_date` / `due_time`) is derived from `due_at` where it doesn't belong to it (part 1; X-19 after
      the switch, for rows an older process wrote in the window).
 2. The legacy to-do path of old Windows agents (`PUT/DELETE /api/devices/todos/<client_id>/`, `member_todos.py`)
    applies the same `apply_*` functions to the personal task, so both paths agree byte for byte.
+
+Clock note (review finding 2): a moved row is applied again when its raw `updated_at` is newer than the task's
+`client_updated_at`, while `apply_save` stores `when(updated_at)`, clamped to the move's now + FUTURE_SLACK. A row dated
+beyond that would be applied again on every run (each run's clamp is a later "now"). The v1.6 process clamps the same
+way when it writes the row, so a stored `updated_at` is at most its own now + 1 day: only a clock skew of more than a day
+between the two processes reaches it, and then each run re-writes the same words with a new `rev`. Comparing
+`when(...)` would not help (the clamp moves with each run's now), so it is left as is.
 
 Model classes are passed in (`Models`), never imported at the top, so migration C uses the historical models (9.4 T3):
 nothing here calls a model method, writes go through querysets, and `rev` is bumped explicitly (F-16), because a
@@ -273,12 +286,15 @@ class MoveResult:
     reapplied: int = 0
     relinked: int = 0
     healed: int = 0
+    reset: int = 0  # personal tasks given back a to-do status (a v1.6 process acted on them in the window)
+    skipped: int = 0  # rows whose (member, client_id) an assigned task holds: left unmoved, shown by the deploy step
     # Tasks made or changed (D7 emits `task.upsert` reason `moved` for these when run after the switch).
     changed_ids: list[int] = field(default_factory=list)
 
     def summary(self) -> str:
         return (f"{self.created} to-do(s) moved, {self.merged} merged into a task made since, {self.reapplied} "
-                f"edited again, {self.relinked} chat line(s) linked, {self.healed} due date(s) re-derived")
+                f"edited again, {self.relinked} chat line(s) linked, {self.healed} due date(s) re-derived, "
+                f"{self.reset} status(es) reset, {self.skipped} left unmoved (an assigned task holds the id)")
 
 
 def _apply_row(M: Models, task: Any, row: Any, now: datetime) -> Applied:
@@ -310,7 +326,10 @@ def _move_one(M: Models, row: Any, now: datetime, result: MoveResult) -> None:
                 M.MemberTodo.objects.filter(pk=row.pk).update(moved_to=same.pk)
                 result.merged += 1
                 result.changed_ids.append(same.pk)
-            # An assigned task holding this id (an owner's create with the same random id): leave the row unmoved.
+            else:
+                # An assigned task holding this id (an owner's create with the same random id): leave the row
+                # unmoved, but count it so the deploy step shows it (review finding 8).
+                result.skipped += 1
             return
         at = when(row.updated_at, now)
         task = create_personal(
@@ -323,18 +342,65 @@ def _move_one(M: Models, row: Any, now: datetime, result: MoveResult) -> None:
         result.changed_ids.append(task.pk)
 
 
-def relink_lines(M: Models) -> int:
-    """Chat lines about a moved to-do (`about_todo` set, `about_task` empty) get `about_task` = its task."""
+def relink_lines(M: Models, now: datetime | None = None) -> tuple[int, list[int]]:
+    """
+    Chat lines about a moved to-do (`about_todo` set, `about_task` empty) get `about_task` = its task, never a
+    `private` one (an X-16 merge keeps the new process's `private`; DECISIONS L7: no thread on a private task). Each
+    task that got lines has a new thread, so `rev` goes up (F-16, as `work_tasks.chat_changed`). Returns (lines linked,
+    ids of those tasks).
+    """
+    now = now or timezone.now()
     n = 0
     lines = (M.Message.objects.filter(about_todo__isnull=False, about_task__isnull=True,
                                       about_todo__moved_to__isnull=False)
+             .exclude(about_todo__moved_to__visibility=PRIVATE)
              .values_list("pk", "about_todo__moved_to"))
     by_task: dict[int, list[int]] = {}
     for pk, task_id in lines.iterator():
         by_task.setdefault(task_id, []).append(pk)
+    touched: list[int] = []
     for task_id, pks in by_task.items():
-        n += M.Message.objects.filter(pk__in=pks, about_task__isnull=True).update(about_task_id=task_id)
-    return n
+        linked = M.Message.objects.filter(pk__in=pks, about_task__isnull=True).update(about_task_id=task_id)
+        if linked:
+            n += linked
+            touched.append(task_id)
+    if touched:
+        M.Task.objects.filter(pk__in=touched).update(updated_at=now, rev=F("rev") + 1)
+    return n, touched
+
+
+PERSONAL_STATUSES = (TODO, PROGRESS, DONE)
+V16_DONE = ("review", "approved")  # a v1.6 "done, waiting for your OK" / "approved" means the to-do is done
+
+
+def reset_statuses(M: Models, now: datetime) -> list[int]:
+    """
+    A personal task with a status a to-do can't have (a v1.6 process acted on a moved to-do in the deploy window, when
+    its task lists had no `kind` filter) gets a to-do status back: `done` from review / approved (its done time kept),
+    else `progress` when a step is ticked, else `todo`. Returns the ids changed (rev bumped).
+    """
+    ids = list(M.Task.objects.filter(kind=PERSONAL).exclude(status__in=PERSONAL_STATUSES)
+               .order_by("pk").values_list("pk", flat=True))
+    changed: list[int] = []
+    for pk in ids:
+        with transaction.atomic():
+            task = M.Task.objects.select_for_update().filter(pk=pk).first()
+            if task is None or task.status in PERSONAL_STATUSES:
+                continue
+            person = _person(M, task)
+            done = task.status in V16_DONE
+            if done:
+                status = DONE
+            elif M.TaskStep.objects.filter(task_id=pk, done=True).exists():
+                status = PROGRESS
+            else:
+                status = TODO
+            done_at = (person.done_at or task.status_changed_at or now) if done else None
+            _save_task(M, task, {"status": status, "status_changed_at": now, "status_changed_by": BY_MEMBER}, now)
+            if person.done_at != done_at:
+                M.TaskPerson.objects.filter(pk=person.pk).update(done_at=done_at)
+            changed.append(pk)
+    return changed
 
 
 def heal_due_pairs(M: Models, batch: int = BATCH) -> int:
@@ -384,16 +450,58 @@ def move_todos(M: Models | None = None, *, now: datetime | None = None, batch: i
                 # A legacy PUT made the same (member, client_id) task between our look and our insert: merge on
                 # the next look (this run, once more).
                 _move_one(M, row, now, result)
-    result.relinked = relink_lines(M)
+    reset = reset_statuses(M, now)
+    result.reset = len(reset)
+    result.changed_ids.extend(reset)
+    result.relinked, relinked_ids = relink_lines(M, now)
+    result.changed_ids.extend(relinked_ids)
     result.changed_ids = sorted(set(result.changed_ids))
     return result
 
 
-def unmove(M: Models) -> int:
-    """Migration C's reverse: delete the personal tasks the move made (`owner_can_read`, from a to-do), clear
-    `moved_to`. Tasks merged into a `private` one made by the new process are kept (only their link goes)."""
+class UnmoveRefused(RuntimeError):
+    """Migration C's reverse would lose what members and the owner did with the moved tasks since the switch."""
+
+
+def used_since_move(M: Models, ids: list[int]) -> list[str]:
+    """
+    What the reverse would lose on these moved tasks (empty = nothing): an edit newer than its to-do row (a phone, or
+    an old agent through the legacy path; the move itself stores at most the row's time), a thread line posted on the
+    task since (`about_task` without `about_todo`), or any activity but the move's own "created".
+    """
+    found: list[str] = []
+    edited = M.MemberTodo.objects.filter(moved_to__in=ids, moved_to__client_updated_at__gt=F("updated_at")).count()
+    if edited:
+        found.append(f"{edited} task(s) edited since the move")
+    lines = M.Message.objects.filter(about_task_id__in=ids, about_todo__isnull=True).count()
+    if lines:
+        found.append(f"{lines} chat line(s) posted on them")
+    acts = M.TaskActivity.objects.filter(task_id__in=ids).exclude(action="created").count()
+    if acts:
+        found.append(f"{acts} activity row(s)")
+    return found
+
+
+def unmove(M: Models, *, force: bool = False) -> int:
+    """
+    Migration C's reverse: delete the personal tasks the move made (`owner_can_read`, from a to-do), clear
+    `moved_to`. Tasks merged into a `private` one made by the new process are kept (only their link goes).
+
+    The `MemberTodo` copy is the state at the move, so once the moved tasks were used after the switch (edits, lines,
+    activity; later also files) the reverse would delete that work for good. Releases roll forward only (DECISIONS
+    L8, L23), so it refuses then (`UnmoveRefused`) unless `force` (migration C reads `ZINWE_UNMOVE_FORCE=1`; review
+    finding 9).
+    """
     ids = list(M.MemberTodo.objects.filter(moved_to__isnull=False, moved_to__visibility=OWNER_CAN_READ)
                .values_list("moved_to", flat=True))
+    if not force:
+        found = used_since_move(M, ids)
+        if found:
+            raise UnmoveRefused(
+                "Migration C's reverse would delete work done on moved to-dos since the switch ("
+                + "; ".join(found) + "). Releases roll forward only (DECISIONS L8). Set ZINWE_UNMOVE_FORCE=1 to "
+                "delete it anyway."
+            )
     M.Message.objects.filter(about_task_id__in=ids, about_todo__isnull=False).update(about_task=None)
     M.MemberTodo.objects.filter(moved_to__isnull=False).update(moved_to=None)
     deleted, _ = M.Task.objects.filter(pk__in=ids, kind=PERSONAL).delete()

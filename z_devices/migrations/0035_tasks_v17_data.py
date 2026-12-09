@@ -12,8 +12,11 @@ the post-switch deploy step runs again as `manage.py move_todos` (9.1 items 1-3;
 no live events (no v1.7 client is connected yet).
 
 Reverse: delete the personal tasks the move made, clear `moved_to` (contract 9.1 C). Releases that ran this migration
-roll forward only (DECISIONS L8, L23): no code rollback to v1.6 (the K6 guard keys on 0034).
+roll forward only (DECISIONS L8, L23): no code rollback to v1.6 (the K6 guard keys on 0034). The reverse refuses
+(`todo_move.UnmoveRefused`) when the moved tasks were used since the switch (edits, thread lines, activity), because
+that work would be deleted for good; `ZINWE_UNMOVE_FORCE=1` in the environment deletes it anyway.
 """
+import os
 
 from django.db import migrations
 
@@ -27,7 +30,7 @@ def forward(apps, schema_editor):
 def backward(apps, schema_editor):
     from z_devices.todo_move import Models, unmove
 
-    unmove(Models.historical(apps))
+    unmove(Models.historical(apps), force=os.environ.get("ZINWE_UNMOVE_FORCE") == "1")
 
 
 class Migration(migrations.Migration):

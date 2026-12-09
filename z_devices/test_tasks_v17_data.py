@@ -10,8 +10,11 @@ TASK-06, be-tasks D4 (contract tasks 6.4, 9.1 C and items 1-3, 9.2, 9.3, 11 "TAS
 """
 from __future__ import annotations
 
+import importlib
 import io
+import os
 import re
+from unittest import mock
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
@@ -28,7 +31,7 @@ from .models import Member, MemberTodo, Message, Task, TaskActivity, TaskPerson,
 from .test_member_todos import CLIENT_ID, TODO_KEYS, TODOS_URL, stamp, todo_url
 from .test_tasks_api import API, ApiCase, url
 from .tests import MEMBERS_URL
-from .todo_move import Models, move_todos
+from .todo_move import Models, UnmoveRefused, move_todos, unmove
 
 # The Windows app's own rule for a to-do id (window-app `TodoSync`, and the backend's TODO_CLIENT_ID).
 AGENT_CLIENT_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
@@ -140,6 +143,23 @@ class MigrationCTests(TransactionTestCase):
         self.assertEqual((mine.title, mine.visibility, mine.client_updated_at),
                          ("Newer from the old process", "private", todo.updated_at))
         self.assertEqual(MemberTodo.objects.get().moved_to_id, mine.pk)
+
+
+    def test_the_reverse_refuses_once_a_moved_task_was_used(self) -> None:
+        """Review finding 9: migrating back to 0034 would delete work done on moved to-dos since the switch."""
+        self.migrate(self.START)
+        owner = User.objects.create_user("owner@acme.in", "pw-12345678")
+        asha = Member.objects.create(owner=owner, name="Asha Rao", email="asha@acme.in")
+        row(asha, "aaaaaaaa11111111", "Call Karan", stamp(-30))
+        self.migrate(self.C)
+        task = personal().get()
+        Task.objects.filter(pk=task.pk).update(title="Edited on the phone", client_updated_at=stamp(-1))
+        with self.assertRaises(UnmoveRefused):
+            self.migrate(self.START)
+        self.assertEqual(personal().get().title, "Edited on the phone")  # nothing deleted
+        with mock.patch.dict(os.environ, {"ZINWE_UNMOVE_FORCE": "1"}):
+            self.migrate(self.START)
+        self.assertEqual(personal().count(), 0)
 
 
 # --- move_todos(): the post-switch run and its idempotency ---------------------------------------------------------
@@ -498,3 +518,145 @@ class PersonalPrivacyTests(AgentCase):
                         format="json")
         self.assertIsNotNone(TaskActivity.objects.get(task=task, action="done").undone_at)
         self.assertEqual(Task.objects.get(pk=task.pk).status, "todo")
+
+
+# --- Review fixes (wave 3, be-tasks D4 findings 1/4, 5, 7, 8, 9) ---------------------------------------------------
+
+
+class ReviewFixTests(AgentCase):
+    def merged_into_private(self) -> tuple[MemberTodo, Task, Message]:
+        """X-16: the old process made the row (and a line about it), an old agent's PUT made a private task first."""
+        todo = row(self.member, CLIENT_ID, "From the old process", stamp(-10))
+        old_line = Message.objects.create(owner=self.owner, member=self.member, sender="owner", title="x",
+                                          about_todo=todo)
+        put = self.agent_send(CLIENT_ID, '{"title":"From the new process","steps":[],"status":"open",'
+                                         '"updated_at":"' + stamp(-5).isoformat() + '"}')
+        self.assertEqual(put.status_code, 201, put.content)
+        move_todos()
+        task = personal().get()
+        self.assertEqual((task.visibility, MemberTodo.objects.get(pk=todo.pk).moved_to_id), ("private", task.pk))
+        return todo, task, old_line
+
+    def test_no_line_reaches_a_private_task_merged_x16_findings_1_4(self) -> None:
+        todo, task, old_line = self.merged_into_private()
+        self.assertFalse(Task.objects.filter(pk=todo.pk, kind="personal").exclude(visibility="private").exists())
+        # The owner (a stale old dashboard tab) posting about the pre-move id: refused, as for the task id.
+        self.as_owner()
+        sent = self.call("post", f"{MEMBERS_URL}{self.member.pk}/message/", {"title": "x", "about_todo": todo.pk})
+        self.assertEqual(self.ok(sent, 400), {"about_todo": ["That to-do wasn't found."]})
+        # The member's PC replying about it: a plain line, neither the task nor the row.
+        self.as_device(self.token)
+        reply = self.ok(self.call("post", "/api/devices/messages/", {"body": "on it", "about_todo": todo.pk}), 201)
+        line = Message.objects.get(pk=reply["id"])
+        self.assertEqual((line.about_task_id, line.about_todo_id), (None, None))
+        # The post-switch step never links the line from before the merge to it, and leaves its rev alone.
+        rev = Task.objects.get(pk=task.pk).rev
+        result = move_todos()
+        self.assertEqual((result.relinked, result.changed_ids), (0, []))
+        old_line.refresh_from_db()
+        self.assertEqual((old_line.about_task_id, old_line.about_todo_id), (None, todo.pk))
+        self.assertEqual(Task.objects.get(pk=task.pk).rev, rev)
+        self.assertFalse(Message.objects.filter(about_task_id=task.pk).exists())
+
+    def test_a_window_line_about_a_row_merged_later_stays_unlinked(self) -> None:
+        """The row isn't moved yet when the line is posted; the post-switch step merges it into a private task."""
+        todo = row(self.member, CLIENT_ID, "From the old process", stamp(-10))
+        self.agent_send(CLIENT_ID, '{"title":"New","steps":[],"status":"open","updated_at":"'
+                        + stamp(-5).isoformat() + '"}')
+        self.as_owner()
+        sent = self.ok(self.call("post", f"{MEMBERS_URL}{self.member.pk}/message/",
+                                 {"title": "x", "about_todo": todo.pk}), 201)  # not moved yet: kept on the row
+        move_todos()
+        line = Message.objects.get(pk=sent["id"])
+        self.assertEqual((line.about_task_id, line.about_todo_id), (None, todo.pk))
+
+    def test_a_pre_move_id_whose_task_was_deleted_is_refused(self) -> None:
+        todo = row(self.member, "aaaaaaaa11111111")
+        move_todos()
+        task = MemberTodo.objects.get(pk=todo.pk).moved_to
+        Task.objects.filter(pk=task.pk).update(deleted_at=timezone.now())  # deleted on the phone since
+        self.as_owner()
+        sent = self.call("post", f"{MEMBERS_URL}{self.member.pk}/message/", {"title": "x", "about_todo": todo.pk})
+        self.assertEqual(sent.status_code, 400)
+
+    def test_linked_lines_bump_rev_and_join_changed_ids_finding_7(self) -> None:
+        todo = row(self.member, "aaaaaaaa11111111")
+        move_todos()
+        task = MemberTodo.objects.get(pk=todo.pk).moved_to
+        Message.objects.create(owner=self.owner, member=self.member, sender="owner", title="x", about_todo=todo)
+        result = move_todos()
+        self.assertEqual((result.relinked, result.changed_ids), (1, [task.pk]))
+        self.assertEqual(Task.objects.get(pk=task.pk).rev, task.rev + 1)
+        again = move_todos()
+        self.assertEqual((again.relinked, again.changed_ids), (0, []))
+        self.assertEqual(Task.objects.get(pk=task.pk).rev, task.rev + 1)
+
+    def test_v16_statuses_on_personal_tasks_are_reset_finding_5(self) -> None:
+        """In the deploy window a v1.6 process lists moved to-dos as assigned tasks and may act on them."""
+        ids = {}
+        for cid, status in (("aaaaaaaa11111111", "review"), ("bbbbbbbb22222222", "approved"),
+                            ("cccccccc33333333", "cancelled"), ("dddddddd44444444", "help")):
+            steps = [{"title": "one", "done": True}] if status == "cancelled" else []
+            todo = row(self.member, cid, steps=steps)
+            ids[status] = todo
+        move_todos()
+        tasks = {s: MemberTodo.objects.get(pk=t.pk).moved_to for s, t in ids.items()}
+        for status, task in tasks.items():
+            Task.objects.filter(pk=task.pk).update(status=status)
+        revs = {s: Task.objects.get(pk=t.pk).rev for s, t in tasks.items()}
+        result = move_todos()
+        self.assertEqual(result.reset, 4)
+        self.assertEqual(result.changed_ids, sorted(t.pk for t in tasks.values()))
+        self.assertIn("4 status(es) reset", result.summary())
+        now = {s: Task.objects.get(pk=t.pk) for s, t in tasks.items()}
+        self.assertEqual({s: t.status for s, t in now.items()},
+                         {"review": "done", "approved": "done", "cancelled": "progress", "help": "todo"})
+        for status, task in now.items():
+            self.assertGreater(task.rev, revs[status])
+            done_at = TaskPerson.objects.get(task=task, member=self.member).done_at
+            self.assertEqual(done_at is not None, status in ("review", "approved"))
+        # The old agent reads them as to-dos again (open / done only), and a second run changes nothing.
+        self.assertEqual({t["client_id"]: t["status"] for t in self.agent_get()["todos"]},
+                         {"aaaaaaaa11111111": "done", "bbbbbbbb22222222": "done", "cccccccc33333333": "open",
+                          "dddddddd44444444": "open"})
+        self.assertEqual((move_todos().reset, move_todos().changed_ids), (0, []))
+
+    def test_a_row_an_assigned_task_holds_is_counted_and_shown_finding_8(self) -> None:
+        self.assigned(client_id=CLIENT_ID)
+        row(self.member, CLIENT_ID, "Clashing to-do")
+        result = move_todos()
+        self.assertEqual((result.created, result.merged, result.skipped), (0, 0, 1))
+        self.assertIn("1 left unmoved (an assigned task holds the id)", result.summary())
+        self.assertFalse(personal().exists())
+        out = io.StringIO()
+        call_command("move_todos", stdout=out)
+        self.assertIn("1 left unmoved", out.getvalue())  # each run shows it again until the lead sorts it out
+
+    def test_unmove_refuses_after_post_switch_use_finding_9(self) -> None:
+        todo = row(self.member, "aaaaaaaa11111111")
+        move_todos()
+        task = MemberTodo.objects.get(pk=todo.pk).moved_to
+        unmove(Models.real())  # nothing used yet: the reverse runs
+        self.assertFalse(personal().exists())
+        move_todos()
+        task = MemberTodo.objects.get(pk=todo.pk).moved_to
+        # A line posted on the task since the switch.
+        Message.objects.create(owner=self.owner, member=self.member, sender="owner", title="x", about_task=task)
+        with self.assertRaisesRegex(UnmoveRefused, "1 chat line"):
+            unmove(Models.real())
+        Message.objects.filter(about_task=task).delete()
+        # A phone edit.
+        self.as_member()
+        self.ok(self.call("patch", url(task.pk), {"title": "Phone words"}))
+        with self.assertRaisesRegex(UnmoveRefused, "edited since the move"):
+            unmove(Models.real())
+        self.assertTrue(personal().filter(pk=task.pk).exists())
+        # The migration's reverse reads the force switch from the environment.
+        from django.apps import apps
+
+        migration = importlib.import_module("z_devices.migrations.0035_tasks_v17_data")
+        with self.assertRaises(UnmoveRefused):
+            migration.backward(apps, None)
+        with mock.patch.dict(os.environ, {"ZINWE_UNMOVE_FORCE": "1"}):
+            migration.backward(apps, None)
+        self.assertFalse(personal().exists())
