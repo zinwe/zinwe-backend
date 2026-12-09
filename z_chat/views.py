@@ -56,12 +56,26 @@ def file_id_field() -> serializers.UUIDField:
                                  error_messages={"invalid": files.NOT_FOUND})
 
 
+def client_ref_field() -> serializers.RegexField:
+    """v1.7 (core §3.7): the id the sender made for its optimistic bubble; echoed in the 201 answer and the live event,
+    never stored."""
+    return serializers.RegexField(r"^[A-Za-z0-9_.:-]{1,64}$", required=False, allow_null=True, default=None)
+
+
+def with_client_ref(data: dict[str, Any], client_ref: str | None) -> dict[str, Any]:
+    """The POST answer echoes `client_ref` only when the sender gave one (additive; older clients send none)."""
+    if client_ref:
+        data["client_ref"] = client_ref
+    return data
+
+
 class LineInSerializer(FileOptionalMixin, serializers.Serializer):
     optional_with_file = ("body",)
 
     body = serializers.CharField(max_length=services.BODY_MAX, trim_whitespace=True)
     reply_to = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     file_id = file_id_field()
+    client_ref = client_ref_field()
 
 
 class LineEditSerializer(serializers.Serializer):
@@ -146,10 +160,11 @@ class GroupMessagesView(_OwnerView):
         data.is_valid(raise_exception=True)
         try:
             line = services.post(group, data.validated_data["body"], None, None, data.validated_data["reply_to"],
-                                 file_id=data.validated_data["file_id"])
+                                 file_id=data.validated_data["file_id"], client_ref=data.validated_data["client_ref"])
         except services.ChatRefused as exc:
             return _refused(exc)
-        return Response(services.line_json(line, group, None, services.readers(group), request), status=status.HTTP_201_CREATED)
+        return Response(with_client_ref(services.line_json(line, group, None, services.readers(group), request),
+                                        data.validated_data["client_ref"]), status=status.HTTP_201_CREATED)
 
 
 def _line(group: Any, line_id: int) -> ChatMessage:
@@ -486,10 +501,11 @@ class DeviceMessagesView(_DeviceView):
         data.is_valid(raise_exception=True)
         try:
             line = services.post(conv, data.validated_data["body"], member, row, data.validated_data["reply_to"],
-                                 file_id=data.validated_data["file_id"])
+                                 file_id=data.validated_data["file_id"], client_ref=data.validated_data["client_ref"])
         except services.ChatRefused as exc:
             return _refused(exc)
-        return Response(services.line_json(line, conv, member, services.readers(conv), request), status=status.HTTP_201_CREATED)
+        return Response(with_client_ref(services.line_json(line, conv, member, services.readers(conv), request),
+                                        data.validated_data["client_ref"]), status=status.HTTP_201_CREATED)
 
 
 class DeviceMessageView(_DeviceView):

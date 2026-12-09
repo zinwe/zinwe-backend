@@ -197,6 +197,21 @@ def _first_name(name: str) -> str:
     return parts[0] if parts else "there"
 
 
+def line_posted(message: Message, client_ref: str | None = None) -> None:
+    """
+    v1.7 (CHAT-02, core §3.7 / §3.14): a new admin chat line goes out live, inside the saving transaction:
+    `admin_chat.message.new` to the owner + `Message.member` (an email-only line: the owner only), and, for a line in
+    a task's thread (`about_task`), also `task.chat.message.new` to the task's people (DECISIONS L7). Views that attach
+    a file call this after the attach (so the event carries the file); the services call it themselves otherwise.
+    """
+    from z_live import events
+
+    events.admin_line_new(message, client_ref)
+    if message.about_task_id:
+        events.task_chat_line(message)
+
+
+@transaction.atomic
 def send_message(
     owner: User,
     member: Member,
@@ -207,6 +222,7 @@ def send_message(
     event: DeviceEvent | None = None,
     about_task: Task | None = None,
     about_todo: MemberTodo | None = None,
+    live: bool = True,
 ) -> Message:
     """
     Send `member` a short note: on their widget (`chat`), on the widget and by email
@@ -217,6 +233,7 @@ def send_message(
     members, so this is a defensive re-check). On commit, track the send and email it.
     `about_task` / `about_todo` (v1.3.5, F-17): the line sits in that task's thread; they must be the member's own.
     v1.7 (P3): a task counts as the member's when they are any person on it, as for their own replies.
+    v1.7 (CHAT-02): `live=False` when the caller attaches a file afterwards and calls `line_posted` itself.
     """
     if member.owner_id != owner.id:
         raise ValueError("Member does not belong to this owner.")
@@ -251,6 +268,8 @@ def send_message(
         transaction.on_commit(lambda: _email_message(owner, member, message))
     if event is not None:
         mark_event_handled(owner, event, True)  # messaging the person about an alert deals with it (J5-04)
+    if live:
+        line_posted(message)
     return message
 
 
@@ -357,14 +376,17 @@ def email_member_about_event(owner: User, event: DeviceEvent, meta: dict[str, st
     return member.email, sent.sent_at
 
 
+@transaction.atomic
 def reply_from_member(
-    device: Device, body: str, about_task_id: int | None = None, about_todo_id: int | None = None
+    device: Device, body: str, about_task_id: int | None = None, about_todo_id: int | None = None,
+    live: bool = True,
 ) -> Message | None:
     """
     A member replies from their widget (Device auth). One line in the thread,
     sender=member. Returns None when the PC isn't linked to a member.
     `about_task_id` / `about_todo_id` (v1.3.5, F-17): a reply in that task's thread; an id that isn't the member's
     own is dropped (the line still goes out as an ordinary reply).
+    v1.7 (CHAT-02): `live=False` when the caller attaches a file afterwards and calls `line_posted` itself.
     """
     if device.member_id is None:
         return None
@@ -398,6 +420,8 @@ def reply_from_member(
         lambda: track("member.message_reply", {"member_id": member.id}, actor_email=member.email, ref=message)
     )
     web_push.announce(member.owner_id, "chat", [message.pk])
+    if live:
+        line_posted(message)
     return message
 
 
@@ -420,9 +444,34 @@ def mark_delivered(device: Device) -> int:
     """
     if device.member_id is None:
         return 0
-    return Message.objects.filter(
+    ids = list(Message.objects.filter(
         member_id=device.member_id, sender=Message.Sender.OWNER, delivered_at__isnull=True
-    ).exclude(channel=Message.Channel.EMAIL).update(delivered_at=timezone.now())
+    ).exclude(channel=Message.Channel.EMAIL).values_list("pk", flat=True))
+    if not ids:  # the usual answer to a PC's poll: no write, no transaction
+        return 0
+    now = timezone.now()
+    with transaction.atomic():
+        changed = _stamp(ids, Q(delivered_at__isnull=True), delivered_at=now)
+        _marks_moved(device.member, "member", "delivered", changed, now)  # v1.7: the owner's "Delivered" ticks, live
+    return len(changed)
+
+
+def _stamp(ids: list[int], still: Q, **values: Any) -> list[int]:
+    """Set `values` on those of `ids` that still match `still` (a racing request may have stamped some meanwhile);
+    returns the ids it changed, so the live event names exactly those (core §3.7 `admin_chat.read`)."""
+    changed = list(Message.objects.select_for_update().filter(still, pk__in=ids).values_list("pk", flat=True))
+    if changed:
+        Message.objects.filter(pk__in=changed).update(**values)
+    return changed
+
+
+def _marks_moved(member: Member | None, side: str, state: str, ids: list[int], at: Any) -> None:
+    """v1.7 (core §3.7): `admin_chat.read` to the owner + that member when delivered / read marks moved."""
+    if member is None or not ids:
+        return
+    from z_live import events
+
+    events.admin_read(member, side, state, ids, at)
 
 
 def mark_read_by_member(device: Device) -> int:
@@ -433,13 +482,16 @@ def mark_read_by_member(device: Device) -> int:
     if device.member_id is None:
         return 0
     now = timezone.now()
-    return Message.objects.filter(
+    ids = list(Message.objects.filter(
         member_id=device.member_id, sender=Message.Sender.OWNER, read_by_member=False
-    ).exclude(channel=Message.Channel.EMAIL).update(
-        read_by_member=True,
-        read_by_member_at=now,
-        delivered_at=Coalesce(F("delivered_at"), Value(now)),
-    )
+    ).exclude(channel=Message.Channel.EMAIL).values_list("pk", flat=True))
+    if not ids:
+        return 0
+    with transaction.atomic():
+        changed = _stamp(ids, Q(read_by_member=False), read_by_member=True, read_by_member_at=now,
+                         delivered_at=Coalesce(F("delivered_at"), Value(now)))
+        _marks_moved(device.member, "member", "read", changed, now)  # v1.7: the owner's "Seen" ticks, live
+    return len(changed)
 
 
 def thread_for_owner(owner: User, member: Member) -> QuerySet:
@@ -469,9 +521,15 @@ def _with_tasks(qs: QuerySet) -> QuerySet:
 
 def mark_thread_read_by_owner(member: Member) -> int:
     """Mark the member's replies as seen by the admin (called when the admin opens the chat)."""
-    return Message.objects.filter(
+    ids = list(Message.objects.filter(
         member=member, sender=Message.Sender.MEMBER, read_by_owner=False
-    ).update(read_by_owner=True)
+    ).values_list("pk", flat=True))
+    if not ids:  # opening a chat that has nothing new: no write, no transaction
+        return 0
+    with transaction.atomic():
+        changed = _stamp(ids, Q(read_by_owner=False), read_by_owner=True)
+        _marks_moved(member, "owner", "read", changed, timezone.now())  # v1.7: the member sees "Seen", live
+    return len(changed)
 
 
 def _tile_text(kind: str, title: str, body: str) -> str:

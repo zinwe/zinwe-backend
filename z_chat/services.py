@@ -23,6 +23,14 @@ from z_devices.models import Member
 from . import files
 from .models import ChatMessage, ChatReport, ChatSettings, Conversation, ConversationMember
 
+
+def _live() -> Any:
+    """`z_live.events` (v1.7 CHAT-02, K5): every write below calls its helper inside the saving transaction (core
+    §3.14). Imported late: z_live imports this module for its renderers."""
+    from z_live import events
+
+    return events
+
 EDIT_WINDOW = timedelta(minutes=15)
 # A removed member (or the teammate of one) keeps a read-only chat this long.
 KEEP_READ_ONLY = timedelta(days=30)
@@ -65,15 +73,19 @@ def settings_for(owner: User) -> ChatSettings:
     return row or ChatSettings(owner=owner)
 
 
+@transaction.atomic
 def update_settings(owner: User, data: dict[str, Any]) -> ChatSettings:
     row, _ = ChatSettings.objects.get_or_create(owner=owner)
     changed = False
+    before = (row.allow_member_dm, row.allow_files)
     for key in ("allow_member_dm", "allow_files"):
         if key in data:
             setattr(row, key, bool(data[key]))
             changed = True
     if changed:
         row.save()
+        if (row.allow_member_dm, row.allow_files) != before:
+            _live().chat_settings(owner)
     return row
 
 
@@ -182,10 +194,12 @@ def _clean_name(owner: User, name: str, exclude_id: int | None = None) -> str:
     return name
 
 
+@transaction.atomic
 def system_line(conversation: Conversation, text: str, at: datetime | None = None) -> ChatMessage:
     at = at or timezone.now()
     line = ChatMessage.objects.create(conversation=conversation, system=True, body=text, created_at=at)
     Conversation.objects.filter(pk=conversation.pk).update(last_message_at=at)
+    _live().chat_line_new(line)
     return line
 
 
@@ -205,7 +219,9 @@ def create_group(owner: User, name: str, icon: str = "", member_ids: list[int] |
     text = f"You made the group and added {names_list([first_name(m.name) for m in members])}."
     if announce:
         text += " Only you can post here."
-    system_line(group, text, now)
+    found = group_for_owner(owner, group.pk)
+    _live().chat_conversation_upsert(found)
+    system_line(found, text, now)  # type: ignore[arg-type]
     return group_for_owner(owner, group.pk)  # type: ignore[return-value]
 
 
@@ -215,6 +231,19 @@ def delete_group(owner: User, group: Conversation) -> None:
     just lose the group), and reports about it stay with the group's name."""
     key = f"g{group.pk}"
     ChatReport.objects.filter(conversation=group).update(conversation_kind=GROUP, conversation_name=group.name)
+    live = _live()
+    people = [p.member for p in group.people.select_related("member").filter(left_at__isnull=True)]
+    live.chat_conversation_removed(group, people, "deleted")
+    # Everything said in it is gone for everyone: blank the text of its lines in the outbox too (core §3.14 scrubs;
+    # rows older than the outbox's 48 h are already pruned).
+    from django.conf import settings as django_settings
+
+    from z_live import publish
+
+    keep = timedelta(hours=getattr(django_settings, "ZINWE_LIVE_RETENTION_HOURS", 48) + 24)
+    publish.scrub_chat_lines(ChatMessage.objects.filter(conversation=group, created_at__gte=timezone.now() - keep)
+                             .values_list("pk", flat=True))
+    publish.scrub_conversation(group.pk)
     group.delete()
     row = ChatSettings.objects.filter(owner=owner).first()
     if row and row.owner_prefs:
@@ -230,6 +259,7 @@ def update_group(owner: User, group: Conversation, data: dict[str, Any]) -> Conv
     now = timezone.now()
     lines: list[str] = []
     fields: list[str] = []
+    removed: list[Member] = []
     if "name" in data:
         name = _clean_name(owner, data["name"], exclude_id=group.pk)
         if name != group.name:
@@ -277,13 +307,27 @@ def update_group(owner: User, group: Conversation, data: dict[str, Any]) -> Conv
         fields.append("owner_muted")
     if fields:
         group.save(update_fields=fields)
+    live = _live()
+    if removed:
+        live.chat_conversation_removed(group, removed, "removed")
+    # Pin / mute are the owner's own list flags (no event; core §3.7 "Later" G2); the rest changes the group's JSON.
+    if lines or set(fields) - {"owner_pinned", "owner_muted"}:
+        live.chat_conversation_upsert(group_for_owner(owner, group.pk))
     for i, text in enumerate(lines):
         system_line(group, text, now + timedelta(microseconds=i))
     return group_for_owner(owner, group.pk)  # type: ignore[return-value]
 
 
+@transaction.atomic
 def mark_all_read_by_owner(owner: User) -> int:
-    return Conversation.objects.filter(owner=owner, kind=GROUP).update(owner_last_read_at=timezone.now())
+    now = timezone.now()
+    groups = list(Conversation.objects.filter(owner=owner, kind=GROUP).select_related("owner"))
+    n = Conversation.objects.filter(pk__in=[g.pk for g in groups]).update(owner_last_read_at=now)
+    live = _live()
+    for group in groups:  # "seen by" ticks in every group (core §3.7 `chat.read`, incl. read-all)
+        group.owner_last_read_at = now
+        live.chat_read(group, None)
+    return n
 
 
 # --- Membership (device side) --------------------------------------------------------
@@ -383,11 +427,13 @@ def start_direct(member: Member, other_id: int) -> tuple[Conversation, Conversat
         raise ChatRefused("You can message people you share a group with.", field="member_id")
     key = f"{min(member.pk, other.pk)}:{max(member.pk, other.pk)}"
     conv = Conversation.objects.filter(owner_id=member.owner_id, kind=DIRECT, direct_key=key).first()
+    started = False
     if conv is None:
         now = timezone.now()
         try:
             with transaction.atomic():
                 conv = Conversation.objects.create(owner_id=member.owner_id, kind=DIRECT, direct_key=key, created_at=now)
+                started = True
         except IntegrityError:
             conv = Conversation.objects.get(owner_id=member.owner_id, kind=DIRECT, direct_key=key)
         for m in (member, other):
@@ -395,12 +441,22 @@ def start_direct(member: Member, other_id: int) -> tuple[Conversation, Conversat
     found = conversation_for_member(member, conv.pk)
     if found is None:
         raise ChatRefused("That chat has ended.", field="member_id")
+    if started:  # both people's lists gain it (never the owner: a direct chat, guard (a))
+        _live().chat_conversation_upsert(found[0])
     return found
 
 
+@transaction.atomic
 def member_left(member: Member) -> int:
     """A member was switched off: they leave every group and direct chat (the others keep a read-only copy)."""
-    return ConversationMember.objects.filter(member=member, left_at__isnull=True).update(left_at=timezone.now())
+    convs = list(Conversation.objects.filter(people__member=member, people__left_at__isnull=True).select_related(
+        "owner").distinct())
+    n = ConversationMember.objects.filter(member=member, left_at__isnull=True).update(left_at=timezone.now())
+    live = _live()
+    for conv in convs:  # they lose it; the people still in see the new member list (a direct chat turns read-only)
+        live.chat_conversation_removed(conv, [member], "removed")
+        live.chat_conversation_upsert(conv)
+    return n
 
 
 def set_member_flags(row: ConversationMember, data: dict[str, Any]) -> ConversationMember:
@@ -483,7 +539,8 @@ def _clean_body(body: str) -> str:
 
 @transaction.atomic
 def post(conv: Conversation, body: str, member: Member | None, row: ConversationMember | None = None,
-         reply_to_id: int | None = None, task: Any = None, file_id: Any = None) -> ChatMessage:
+         reply_to_id: int | None = None, task: Any = None, file_id: Any = None,
+         client_ref: str | None = None) -> ChatMessage:
     """A line by a member (row = theirs) or by the owner (member None, groups only). v1.5: with `file_id` (the
     sender's own upload) the line carries that file; `body` is then its caption and may be blank, and the stored body
     is the fallback text old clients show."""
@@ -523,9 +580,11 @@ def post(conv: Conversation, body: str, member: Member | None, row: Conversation
         Conversation.objects.filter(pk=conv.pk).update(owner_last_read_at=now)
     elif row is not None:
         ConversationMember.objects.filter(pk=row.pk).update(last_read_at=now)
+    _live().chat_line_new(line, client_ref)  # v1.7: `client_ref` is echoed, never stored (core §3.7)
     return line
 
 
+@transaction.atomic
 def post_task_card(group: Conversation, task: Any) -> ChatMessage:
     """The owner's task card line in a group (z_devices.work_tasks): its body is the task's title."""
     now = timezone.now()
@@ -533,6 +592,7 @@ def post_task_card(group: Conversation, task: Any) -> ChatMessage:
         conversation=group, sender_member=None, body=(task.title or "")[:BODY_MAX], task=task, created_at=now
     )
     Conversation.objects.filter(pk=group.pk).update(last_message_at=now, owner_last_read_at=now)
+    _live().chat_line_new(line)
     return line
 
 
@@ -546,6 +606,7 @@ def _own_recent(line: ChatMessage, member: Member | None) -> None:
         raise ChatRefused("You can change a message for 15 minutes after sending it.")
 
 
+@transaction.atomic
 def edit(line: ChatMessage, body: str, member: Member | None) -> ChatMessage:
     _own_recent(line, member)
     if files.file_of(line) is not None:
@@ -553,6 +614,7 @@ def edit(line: ChatMessage, body: str, member: Member | None) -> ChatMessage:
     line.body = _clean_body(body)
     line.edited_at = timezone.now()
     line.save(update_fields=["body", "edited_at"])
+    _live().chat_line_edited(line)
     return line
 
 
@@ -564,15 +626,23 @@ def delete(line: ChatMessage, member: Member | None) -> ChatMessage:
     line.deleted_at = timezone.now()
     line.save(update_fields=["body", "deleted_at"])
     files.drop(line)
+    _live().chat_line_deleted(line)  # the event, and the text blanked in earlier outbox rows (core §3.14)
     return line
 
 
+@transaction.atomic
 def mark_read(conv: Conversation, row: ConversationMember | None) -> None:
     now = timezone.now()
     if row is None:
-        Conversation.objects.filter(pk=conv.pk, kind=GROUP).update(owner_last_read_at=now)
+        if not Conversation.objects.filter(pk=conv.pk, kind=GROUP).update(owner_last_read_at=now):
+            return
+        conv.owner_last_read_at = now
+        _live().chat_read(conv, None)
     else:
         ConversationMember.objects.filter(pk=row.pk).update(last_read_at=now)
+        row.last_read_at = now
+        # chat_read reads the reader's row (with this mark) from the chat's people, so the conversation is fresh.
+        _live().chat_read(Conversation.objects.select_related("owner").get(pk=conv.pk), row.member)
 
 
 # --- Reports ---------------------------------------------------------------------------
@@ -674,8 +744,9 @@ def line_json(line: ChatMessage, conv: Conversation, viewer_member: Member | Non
                 seen_by.append({"member_id": mid, "name": name})
     return {
         "id": line.pk, "by": _by(line, owner), "body": body, "reply_to": reply, "task_id": line.task_id,
-        "system": line.system, "edited": line.edited_at is not None, "deleted": deleted,
-        "at": _iso(line.created_at), "seen_by": seen_by,
+        "system": line.system, "edited": line.edited_at is not None,
+        "edited_at": _iso(line.edited_at),  # v1.7 (DECISIONS L10): "which copy wins" against live events
+        "deleted": deleted, "at": _iso(line.created_at), "seen_by": seen_by,
         "file": None if deleted else files.file_json(files.file_of(line), request, device=viewer_member is not None,
                                                      viewer_member_id=viewer_member.pk if viewer_member else None),
     }

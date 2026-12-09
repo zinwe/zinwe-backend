@@ -56,6 +56,15 @@ from .serializers import (
 # --- Agent endpoints (called by the Windows agent) --------------------------
 
 
+
+def _with_client_ref(data: Any, client_ref: str | None) -> Any:
+    """v1.7 (core §3.7): a chat POST echoes the sender's `client_ref` (only when it sent one; never stored)."""
+    if client_ref:
+        data = dict(data)
+        data["client_ref"] = client_ref
+    return data
+
+
 class EnrollView(APIView):
     """POST /api/devices/enroll/ -- exchange the member id + email for a device token (no org key since v1)."""
 
@@ -181,14 +190,18 @@ class DeviceMessagesView(APIView):
                     body,
                     about_task_id=serializer.validated_data.get("about_task"),
                     about_todo_id=serializer.validated_data.get("about_todo"),
+                    live=False,
                 )
                 if message is not None and chat_file is not None:
                     chat_files.attach(chat_file, caption or "", message=message)
+                if message is not None:  # v1.7: live after the attach, so the event carries the file
+                    services.line_posted(message, serializer.validated_data.get("client_ref"))
         except chat_files.FileRefused as exc:
             return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
         if message is None:
             return Response({"detail": "This PC isn't linked to a member."}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(MessageSerializer(message, context={"request": request}).data, status=status.HTTP_201_CREATED)
+        return Response(_with_client_ref(MessageSerializer(message, context={"request": request}).data,
+                                         serializer.validated_data.get("client_ref")), status=status.HTTP_201_CREATED)
 
 
 class OwnerFeedView(APIView):
@@ -616,12 +629,15 @@ class MemberMessageView(APIView):
                     event=event,
                     about_task=about_task,
                     about_todo=about_todo,
+                    live=False,
                 )
                 if chat_file is not None:
                     chat_files.attach(chat_file, caption or "", message=message)
+                services.line_posted(message, serializer.validated_data.get("client_ref"))  # v1.7, after the attach
         except chat_files.FileRefused as exc:
             return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(MessageSerializer(message, context={"request": request}).data, status=status.HTTP_201_CREATED)
+        return Response(_with_client_ref(MessageSerializer(message, context={"request": request}).data,
+                                         serializer.validated_data.get("client_ref")), status=status.HTTP_201_CREATED)
 
 
 class MemberThreadView(APIView):

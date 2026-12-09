@@ -42,6 +42,7 @@ class ChatEventTests(_Case):
 
     def test_group_line_goes_to_the_owner_and_everyone_in_it(self) -> None:
         line = chat.post(self.group, "hello team", None)
+        self.clear()
         self.run_in_tx(events.chat_line_new, line, "c-1")
         rows = self.by_subject("chat.message.new")
         self.assertEqual(set(rows), {self.o, self.k, self.p})
@@ -55,6 +56,7 @@ class ChatEventTests(_Case):
     def test_a_member_who_left_gets_nothing(self) -> None:
         self.group.people.filter(member=self.priya).update(left_at=timezone.now())
         line = chat.post(self.group, "after", None)
+        self.clear()
         self.run_in_tx(events.chat_line_new, line)
         self.assertEqual(set(self.by_subject("chat.message.new")), {self.o, self.k})
 
@@ -62,6 +64,7 @@ class ChatEventTests(_Case):
         self.group  # a shared group lets Karan start a direct chat with Priya
         conv, row = chat.start_direct(self.c.member, self.priya.pk)
         line = chat.post(conv, "just us", self.c.member, row)
+        self.clear()
         self.run_in_tx(events.chat_line_new, line)
         self.run_in_tx(events.chat_read, conv, self.c.member)
         self.run_in_tx(events.chat_conversation_upsert, conv)
@@ -119,6 +122,7 @@ class AdminChatEventTests(_Case):
 
     def test_a_line_goes_to_the_owner_and_that_member(self) -> None:
         msg = self.send()
+        self.clear()
         self.run_in_tx(events.admin_line_new, msg, "r-1")
         rows = self.by_subject("admin_chat.message.new")
         self.assertEqual(set(rows), {self.o, self.k})
@@ -130,6 +134,7 @@ class AdminChatEventTests(_Case):
 
     def test_an_email_only_line_stays_with_the_owner(self) -> None:
         msg = self.send(Message.Channel.EMAIL)
+        self.clear()
         self.run_in_tx(events.admin_line_updated, msg)
         self.assertEqual(self.subjects(), [self.o])
 
@@ -248,6 +253,7 @@ class MovedMemberTests(_Case):
         task = work_tasks.create_team_task(self.c.owner, [self.c.member, self.priya], "Ship v2")
         message = self.send_to_karan()
         self.move_karan()
+        self.clear()
         group.refresh_from_db()
         line = chat.post(group, "after the move", None)
         self.run_in_tx(events.chat_line_new, line)
@@ -348,6 +354,7 @@ class GoldenCompareTests(_Case):
         self.assertEqual(posted.status_code, 201, posted.content)
         system = ChatMessage.objects.filter(conversation=group, system=True).first()
         file_line = ChatMessage.objects.get(pk=posted.json()["id"])
+        self.clear()
         for line in (system, file_line):
             self.run_in_tx(events.chat_line_new, line)
         owner_rest = self.api.get(f"/api/chat/groups/{group.pk}/messages/").json()
@@ -356,8 +363,8 @@ class GoldenCompareTests(_Case):
         for line in (system, file_line):
             rows = {r.recipient: r.data["line"] for r in self.rows(type="chat.message.new", ref=f"chat:{line.pk}")}
             owner_event, member_event = dict(rows[self.o]), dict(rows[self.k])
-            self.assertIsNone(owner_event.pop("edited_at"))
-            self.assertIsNone(member_event.pop("edited_at"))
+            self.assertIsNone(owner_event["edited_at"])
+            self.assertIsNone(member_event["edited_at"])
             self.assertEqual(owner_event, self.line_of(owner_rest, line.pk))
             self.assertEqual(member_event, _member_routes(self.line_of(member_rest, line.pk)))
         system_rows = {r.recipient: r.data["line"] for r in self.rows(ref=f"chat:{system.pk}")}
@@ -379,14 +386,15 @@ class GoldenCompareTests(_Case):
         self.api.get(f"/api/devices/members/{self.c.member.pk}/messages/")
         self.as_pc()
         self.api.get("/api/devices/messages/")
+        self.clear()
         self.run_in_tx(events.admin_line_new, Message.objects.get(pk=message_id))
         member_rest = self.api.get("/api/devices/messages/").json()
         self.as_owner()
         owner_rest = self.api.get(f"/api/devices/members/{self.c.member.pk}/messages/").json()
         rows = {r.recipient: r.data["message"] for r in self.rows(type="admin_chat.message.new")}
         owner_event, member_event = dict(rows[self.o]), dict(rows[self.k])
-        self.assertIsNone(owner_event.pop("edited_at"))
-        self.assertIsNone(member_event.pop("edited_at"))
+        self.assertIsNone(owner_event["edited_at"])
+        self.assertIsNone(member_event["edited_at"])
         self.assertEqual(owner_event, self.line_of(owner_rest, message_id))
         self.assertEqual(member_event, _member_routes(self.line_of(member_rest, message_id)))
         self.assertTrue(member_event["file"]["thumb_url"].startswith("/api/member/chat/files/"))

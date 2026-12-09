@@ -77,7 +77,7 @@ def _line(line: Any, conv: Any, member: Any) -> dict[str, Any]:
     data = line_json(line, conv, member, None, None)
     if member is not None and data.get("file") is not None:
         data["file"] = files.file_json(files.file_of(line), None, route="member", viewer_member_id=member.pk)
-    data["edited_at"] = _iso(getattr(line, "edited_at", None))  # DECISIONS L10 (additive)
+    data.setdefault("edited_at", _iso(getattr(line, "edited_at", None)))  # DECISIONS L10 (REST has it since K5)
     return data
 
 
@@ -208,7 +208,7 @@ def _message_json(message: Any, subject: str) -> dict[str, Any] | None:
         return None
     request = owner_request(message.owner) if kind[0] == "o" else member_request(message.member)
     data = dict(MessageSerializer(message, context={"request": request}).data)
-    data["edited_at"] = _iso(getattr(message, "edited_at", None))  # DECISIONS L10 (additive)
+    data.setdefault("edited_at", _iso(getattr(message, "edited_at", None)))  # DECISIONS L10 (REST has it since K5)
     return data
 
 

@@ -471,6 +471,22 @@ def is_holder(f: ChatFile, owner: Any, device: Any) -> bool:
 # --- Holder changes -----------------------------------------------------------------------------------------------
 
 
+def _line_changed(f: ChatFile) -> None:
+    """v1.7 (core §3.7, DECISIONS L10): the file's state changed on a shown line. An admin chat line gets
+    `Message.edited_at = now()` and `admin_chat.message.updated`, in this transaction. A team chat line gets neither:
+    its live update is v1.8 (G3), and `ChatMessage.edited_at` drives the "edited" label, so it stays untouched."""
+    if not f.member_message_id:
+        return
+    from z_devices.models import Message
+    from z_live import events
+
+    Message.objects.filter(pk=f.member_message_id).update(edited_at=timezone.now())
+    message = Message.objects.select_related("owner", "member", "about_task").filter(pk=f.member_message_id).first()
+    if message is not None:
+        events.admin_line_updated(message)
+
+
+@transaction.atomic
 def patch(f: ChatFile, sha256: str | None = None, gone: bool = False) -> ChatFile:
     fields: list[str] = []
     if sha256 is not None:
@@ -485,15 +501,19 @@ def patch(f: ChatFile, sha256: str | None = None, gone: bool = False) -> ChatFil
         fields.append("gone_at")
     if fields:
         f.save(update_fields=fields)
+    if "gone_at" in fields and f.stopped_at is None:  # the shown state went ok -> gone (a stopped file stays stopped)
+        _line_changed(f)
     return f
 
 
+@transaction.atomic
 def stop(f: ChatFile) -> ChatFile:
     """Stop sharing: nobody can download it any more, and its preview goes."""
     if f.stopped_at is None:
         f.stopped_at = timezone.now()
         f.thumb = None
         f.save(update_fields=["stopped_at", "thumb"])
+        _line_changed(f)
     return f
 
 

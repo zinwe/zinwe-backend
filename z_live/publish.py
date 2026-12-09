@@ -211,6 +211,26 @@ def scrub_chat_line(line_id: int, reply_ids: Iterable[int] = ()) -> int:
     return n
 
 
+def scrub_chat_lines(line_ids: Iterable[int]) -> int:
+    """A whole group was deleted: blank the text and file of every one of these lines in earlier rows, in one pass
+    over the rows found by `ref` (chunks of 500 refs; never a JSON lookup, F-13)."""
+    from .models import LiveEvent
+
+    refs = [f"chat:{i}" for i in line_ids]
+    n = 0
+    for start in range(0, len(refs), 500):
+        for row in LiveEvent.objects.filter(ref__in=refs[start:start + 500]).only("id", "data"):
+            body = row.data.get("line") if isinstance(row.data, dict) else None
+            if isinstance(body, dict):
+                body["body"] = ""
+                body["file"] = _blank_file(body.get("file"))
+                if isinstance(body.get("reply_to"), dict):
+                    body["reply_to"]["body"] = ""
+                LiveEvent.objects.filter(pk=row.pk).update(data=row.data)
+                n += 1
+    return n
+
+
 def scrub_conversation(conversation_id: int) -> int:
     """The `last` preview of a conversation in every `chat.conversation.upsert` row of it (over-blanking only costs
     the client a reload)."""

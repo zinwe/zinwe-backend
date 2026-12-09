@@ -168,6 +168,11 @@ def _file_id_field() -> serializers.UUIDField:
     return serializers.UUIDField(required=False, allow_null=True, default=None, error_messages={"invalid": NOT_FOUND})
 
 
+def _client_ref_field() -> serializers.RegexField:
+    """v1.7 (core §3.7): the id the sender made for its optimistic bubble; echoed, never stored."""
+    return serializers.RegexField(r"^[A-Za-z0-9_.:-]{1,64}$", required=False, allow_null=True, default=None)
+
+
 class _FileOptional:
     """v1.5: with a `file_id`, these text fields may be blank or left out. Without one they stay exactly as before."""
 
@@ -207,6 +212,7 @@ class MessageCreateSerializer(_FileOptional, serializers.Serializer):
     about_task = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     about_todo = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     file_id = _file_id_field()
+    client_ref = _client_ref_field()
 
     def validate(self, attrs: dict) -> dict:
         if not attrs.get("channel"):
@@ -259,6 +265,9 @@ class MessageSerializer(serializers.ModelSerializer):
         fields = [
             "id", "sender", "channel", "kind", "title", "body", "severity", "created_at", "read_by_owner",
             "read_by_member", "delivered_at", "read_by_member_at", "task", "about_task", "about_todo", "file",
+            # v1.7 (DECISIONS L10): when the shown line last changed (card title / note sync, file state); null =
+            # never since it was sent. No "edited" label: it serves "which copy wins" against live events only.
+            "edited_at",
         ]
 
     def get_file(self, obj: Message) -> dict[str, Any] | None:
@@ -307,6 +316,7 @@ class MemberReplySerializer(_FileOptional, serializers.Serializer):
 
     body = serializers.CharField(max_length=2000, trim_whitespace=True)
     file_id = _file_id_field()
+    client_ref = _client_ref_field()
     # v1.3.5 (F-17): a reply in a task's thread (their own task or own to-do); at most one of the two.
     about_task = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     about_todo = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)

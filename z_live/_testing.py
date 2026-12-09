@@ -30,3 +30,8 @@ class LiveCase(TestCase):
 
     def subjects(self, **filters: Any) -> list[str]:
         return [r.recipient for r in self.rows(**filters)]
+
+    def clear(self) -> None:
+        """Forget the rows written so far: since K5 the chat and admin chat services emit their own events, so a test
+        of one helper starts from an empty outbox after its setup."""
+        LiveEvent.objects.all().delete()
