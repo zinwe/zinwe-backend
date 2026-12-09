@@ -100,6 +100,12 @@ def announce(owner_id: int, kind: str, ids: Iterable[int | None]) -> None:
     wanted = [pk for pk in ids if pk is not None]
     if wanted and enabled():
         transaction.on_commit(lambda: _start(owner_id, kind, wanted), robust=True)
+    if wanted:
+        # v1.7 BE-04 (core §5.2): the same items to the owner's Business app, and critical alerts to the member whose
+        # PC raised them (L40). The one call site for phone pushes from owner_feed; off until FCM is configured.
+        from z_apps import push
+
+        push.announce(owner_id, kind, wanted)
 
 
 def _start(owner_id: int, kind: str, ids: list[int]) -> None:

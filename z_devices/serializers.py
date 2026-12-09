@@ -512,6 +512,9 @@ class BreakDecisionSerializer(serializers.Serializer):
     """POST /api/devices/work-log/<id>/decision/ -- approve or deny one break."""
 
     decision = serializers.ChoiceField(choices=[("approved", "Approve"), ("denied", "Deny")])
+    # v1.7 BE-04 (core §5.5): a tap on a phone notification sends true, so a late tap never overwrites an answer
+    # given elsewhere (409 `already_decided`). Default false = today's "deciding again overwrites".
+    only_if_pending = serializers.BooleanField(required=False, default=False)
     # FIX-012: the limit is the model's (WorkLog.decision_note, 280); the dashboard dialog must match it.
     NOTE_MAX = WorkLog._meta.get_field("decision_note").max_length
     note = serializers.CharField(required=False, allow_blank=True, default="")

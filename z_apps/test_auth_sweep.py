@@ -87,6 +87,11 @@ ROUTE_KINDS: dict[str, str] = {
     "api/tasks/<int:task_id>/action/": "T·D·M",
     "api/tasks/<int:task_id>/chat/": "T·D·M",
     "api/tasks/<int:task_id>/chat/read/": "T·D·M",
+    # K7: phone push (member-api X1–X2): a member session or the owner's Token, never a PC.
+    "api/push/device/": "T·M",
+    "api/push/settings/": "T·M",
+    # K8: the public app version check (member-api X5): no credential at all.
+    "api/app/version/": "Pub",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.

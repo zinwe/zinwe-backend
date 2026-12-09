@@ -34,6 +34,7 @@ from z_payments.services import reconcile as check_online_payments
 from z_versions.services import plan_due as make_version_plan
 from z_apps.services import prune as prune_member_sessions
 from z_live.services import prune as prune_live_events
+from z_apps.push import send_due_reminders as send_task_due_pushes
 
 # (label, job): each returns a result with .summary(). One failing job doesn't stop the others.
 JOBS = (
@@ -56,6 +57,8 @@ JOBS = (
     # v1.7 BE-03: member sessions revoked / idle long ago, and company picks older than a day (core §8).
     ("member sessions clean-up", prune_member_sessions),
     ("live events clean-up", prune_live_events),  # v1.7 BE-01: outbox rows past 48 h (core §8)
+    # v1.7 BE-04: "due today" / "due soon" phone pushes, once per person (core §5.6); PushSent keys past 7 days.
+    ("task due pushes", send_task_due_pushes),
     ("new version plan", make_version_plan),  # Thursday 03:00 IST: the week's feedback + issues -> plan, PDF to the founder
 )
 

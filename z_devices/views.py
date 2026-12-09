@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from django.db import transaction
 from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -1040,13 +1041,22 @@ class BreakDecisionView(APIView):
 
     def post(self, request: Request, log_id: int) -> Response:
         plan.require(request.user, plan.WORK_TIME)
-        log = get_object_or_404(WorkLog.objects.select_related("member", "device"), pk=log_id, owner=request.user)
+        get_object_or_404(WorkLog.objects.only("pk"), pk=log_id, owner=request.user)
         data = BreakDecisionSerializer(data=request.data)
         data.is_valid(raise_exception=True)
-        try:
-            log = services.decide_break(request.user, log, data.validated_data["decision"], data.validated_data["note"])
-        except services.NotABreak:
-            return Response({"detail": "Only breaks and log-outs can be approved or denied."}, status=status.HTTP_400_BAD_REQUEST)
+        with transaction.atomic():
+            # Locked, so `only_if_pending` (core §5.5) and a decision from another screen can't both win.
+            log = (WorkLog.objects.select_for_update(of=("self",)).select_related("member", "device")
+                   .get(pk=log_id, owner=request.user))
+            if data.validated_data["only_if_pending"] and log.approval != WorkLog.Approval.PENDING:
+                return Response({"code": "already_decided", "approval": log.approval or "",
+                                 "detail": "Already answered."}, status=status.HTTP_409_CONFLICT)
+            try:
+                log = services.decide_break(request.user, log, data.validated_data["decision"],
+                                            data.validated_data["note"])
+            except services.NotABreak:
+                return Response({"detail": "Only breaks and log-outs can be approved or denied."},
+                                status=status.HTTP_400_BAD_REQUEST)
         return Response(WorkLogSerializer(log).data)
 
 

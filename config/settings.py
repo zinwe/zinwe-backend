@@ -100,6 +100,8 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    # v1.7 BE-07 (core §6): an app below the staff minimum version gets 426 on /api/ (inside CORS, so it can read it).
+    "z_apps.middleware.AppVersionGate",
 ]
 
 ROOT_URLCONF = "config.urls"
@@ -289,6 +291,11 @@ REST_FRAMEWORK = {
         "member_sign_out": "30/min",      # logout, sign out one session, sign out everywhere
         # v1.7 BE-01 (core §3.12): live tickets and config checks, per subject (o<owner> / m<member>).
         "live_ticket": "60/min",
+        # v1.7 BE-04 / BE-07 (core §9): phone push registration per caller, push settings per caller, and the
+        # public app version check per IP.
+        "push_device": "30/hour",
+        "push_settings": "120/min",
+        "app_version": "600/hour",
     },
     # Adds `retry_after` (seconds) to every 429 body.
     "EXCEPTION_HANDLER": "z_main.exceptions.exception_handler",
@@ -299,6 +306,10 @@ REST_FRAMEWORK = {
 CORS_ALLOWED_ORIGINS = env_list(
     "CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
 )
+# v1.7 BE-07 (core §6): browser clients send `X-Zinwe-App` (web/1.7.0, member web), so it must pass the preflight.
+from corsheaders.defaults import default_headers as _cors_default_headers  # noqa: E402
+
+CORS_ALLOW_HEADERS = (*_cors_default_headers, "x-zinwe-app")
 
 # --- Deployment security ----------------------------------------------------
 # Off by default so local dev and plain-HTTP servers work. Turn DJANGO_HTTPS on
@@ -505,6 +516,24 @@ ZINWE_LIVE_SWITCH_CACHE_S = 0 if sys.argv[1:2] == ["test"] else 60
 # The privacy guard and the "inside a transaction" rule raise in the test run (core §3.14); elsewhere they log and the
 # offending row is dropped.
 ZINWE_LIVE_STRICT = sys.argv[1:2] == ["test"]
+
+# --- v1.7 BE-04 phone push (z_apps.push, contract core.md §5, §9) --------------------------------------------------
+# Firebase Cloud Messaging HTTP v1. Off until both are set (the deploy's `fcm` step uploads the service account file
+# and sets them; never in a repo). Off = `enabled: false` in PushSettings, nothing is sent, the apps rely on the live
+# channel. The owner's Firebase project per flavour (core Q4).
+ZINWE_FCM_PROJECT_ID = env_str("ZINWE_FCM_PROJECT_ID", "")
+ZINWE_FCM_SERVICE_ACCOUNT_FILE = env_str("ZINWE_FCM_SERVICE_ACCOUNT_FILE", "")
+# Which sender: "" = the FCM HTTP v1 sender when configured; "stub" = the in-memory stub (tests, local runs).
+ZINWE_FCM_SENDER = env_str("ZINWE_FCM_SENDER", "")
+# The stub is honoured only with DEBUG or in the test run; anywhere else "stub" is ignored (push off) and logged.
+ZINWE_FCM_STUB_ALLOWED = DEBUG or sys.argv[1:2] == ["test"]
+# Phone pushes go out after commit on a bounded queue (8 sender threads, like web push's 8 at once); the test run
+# sends them in the request.
+ZINWE_PHONE_PUSH_INLINE = sys.argv[1:2] == ["test"]
+
+# --- v1.7 BE-07 minimum app version (z_apps.versions, core §6) -------------------------------------------------------
+# The rules' per-process cache (core §6: 60 s); 0 in the test run so a saved rule counts at once.
+ZINWE_APP_VERSION_CACHE_S = 0 if sys.argv[1:2] == ["test"] else 60
 
 ZINWE_DEVICE_HEARTBEAT_SECONDS = 60
 ZINWE_DEVICE_OFFLINE_AFTER_SECONDS = 3 * ZINWE_DEVICE_HEARTBEAT_SECONDS
