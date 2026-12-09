@@ -286,6 +286,14 @@ def _delete_repeat_copy(copy_id: int) -> None:
     # L22 b: the copy is hard-deleted, so the owner's and its people's `changed_since` syncs get a removal tombstone.
     people = list(TaskPerson.objects.filter(task=copy).values_list("member_id", flat=True))
     task_gone.record(copy, people, TaskRemoval.Reason.DELETED, owner_too=True)
+    from z_live import events, publish
+
+    # v1.7 (K5): the copy's card line in its group went out as `chat.message.new`; it is hard-deleted here, so its
+    # chat's people get `chat.message.deleted` (which also blanks it in earlier outbox rows), inside this transaction.
+    now = timezone.now()
+    for line in ChatMessage.objects.filter(task=copy).select_related("conversation__owner"):
+        line.deleted_at = now
+        events.chat_line_deleted(line)
     ChatMessage.objects.filter(task=copy).delete()
     message_id = copy.message_id
     copy.delete()
@@ -293,6 +301,9 @@ def _delete_repeat_copy(copy_id: int) -> None:
         from .models import Message
 
         Message.objects.filter(pk=message_id).delete()
+        # The admin card line is gone too: no `admin_chat.*` event removes a line (a gap for D7 / the lead), but its
+        # title never stays behind in the outbox.
+        publish.scrub_admin_line(message_id)
 
 
 def _restore(task: Task, before: dict[str, Any]) -> None:

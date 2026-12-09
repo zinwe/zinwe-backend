@@ -219,6 +219,7 @@ def scrub_chat_lines(line_ids: Iterable[int]) -> int:
     refs = [f"chat:{i}" for i in line_ids]
     n = 0
     for start in range(0, len(refs), 500):
+        changed = []
         for row in LiveEvent.objects.filter(ref__in=refs[start:start + 500]).only("id", "data"):
             body = row.data.get("line") if isinstance(row.data, dict) else None
             if isinstance(body, dict):
@@ -226,8 +227,10 @@ def scrub_chat_lines(line_ids: Iterable[int]) -> int:
                 body["file"] = _blank_file(body.get("file"))
                 if isinstance(body.get("reply_to"), dict):
                     body["reply_to"]["body"] = ""
-                LiveEvent.objects.filter(pk=row.pk).update(data=row.data)
-                n += 1
+                changed.append(row)
+        # One UPDATE per 500 rows (not one a row): a busy group is lines x recipients rows inside the DELETE request.
+        LiveEvent.objects.bulk_update(changed, ["data"], batch_size=500)
+        n += len(changed)
     return n
 
 

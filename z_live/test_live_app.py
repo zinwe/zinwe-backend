@@ -141,7 +141,8 @@ class Poll:
         return json.loads(self.body)
 
 
-async def http(app: LiveApp, method: str, path: str) -> tuple[int, Any]:
+async def http(app: LiveApp, method: str, path: str, headers: list[tuple[bytes, bytes]] | None = None,
+               client: tuple[str, int] | None = ("127.0.0.1", 50000)) -> tuple[int, Any]:
     out: dict[str, Any] = {}
 
     async def receive() -> dict[str, Any]:
@@ -153,7 +154,8 @@ async def http(app: LiveApp, method: str, path: str) -> tuple[int, Any]:
         else:
             out["body"] = json.loads(message["body"])
 
-    await app({"type": "http", "method": method, "path": path, "headers": []}, receive, send)
+    await app({"type": "http", "method": method, "path": path, "headers": headers or [], "client": client}, receive,
+              send)
     return out["status"], out.get("body")
 
 
@@ -218,6 +220,40 @@ class HandshakeTests(_Case):
             self.assertEqual((status, body["ok"], body["connections"], body["listening"]), (200, True, 0, False))
             self.assertEqual((await http(app, "POST", "/live/poll"))[0], 405)
             self.assertEqual((await http(app, "GET", "/live/other"))[0], 404)
+
+        self.go(go)
+
+    def test_health_shows_counts_only_to_a_direct_local_call(self) -> None:
+        async def go() -> None:
+            app = await self.started()
+            status, body = await http(app, "GET", "/live/health")  # the deploy's 127.0.0.1:<live port> check
+            self.assertEqual(status, 200)
+            self.assertIn("connections", body)
+            self.assertIn("open_gaps", body)
+            # Through nginx (it always sets X-Forwarded-For on /live/*), whatever the peer: ok only.
+            proxied = [(b"x-forwarded-for", b"203.0.113.9")]
+            self.assertEqual(await http(app, "GET", "/live/health", headers=proxied), (200, {"ok": True}))
+            local_proxied = [(b"x-forwarded-for", b"127.0.0.1")]
+            self.assertEqual(await http(app, "GET", "/live/health", headers=local_proxied), (200, {"ok": True}))
+            # A peer that is not this machine (no proxy header at all): ok only.
+            self.assertEqual(await http(app, "GET", "/live/health", client=("198.51.100.4", 443)), (200, {"ok": True}))
+            self.assertEqual(await http(app, "GET", "/live/health", client=None), (200, {"ok": True}))
+            status, body = await http(app, "GET", "/live/health", client=("::1", 50000))
+            self.assertIn("connections", body)
+
+        self.go(go)
+
+    def test_health_is_503_while_the_postgresql_listener_is_down(self) -> None:
+        async def go() -> None:
+            app = await self.started()
+            app.listener_expected = True  # what start() sets on PostgreSQL
+            app.listening = False
+            status, body = await http(app, "GET", "/live/health")
+            self.assertEqual((status, body["ok"], body["listening"]), (503, False, False))
+            self.assertEqual(await http(app, "GET", "/live/health", headers=[(b"x-forwarded-for", b"203.0.113.9")]),
+                             (503, {"ok": False}))
+            app.listening = True
+            self.assertEqual((await http(app, "GET", "/live/health"))[0], 200)
 
         self.go(go)
 

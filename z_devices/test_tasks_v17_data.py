@@ -21,9 +21,9 @@ from typing import Any
 from django.core.management import call_command
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
-from django.test import TransactionTestCase
 from django.utils import timezone
 
+from z_auth._testing import CommitTestCase
 from z_auth.models import User
 
 from . import task_due
@@ -53,7 +53,7 @@ def row(member: Member, client_id: str, title: str = "Order toner", at: datetime
 # --- Migration C on a fresh database ------------------------------------------------------------------------------
 
 
-class MigrationCTests(TransactionTestCase):
+class MigrationCTests(CommitTestCase):
     """`migrate` forward from 0034 with sample to-dos (live, done, deleted, steps, a date, a thread line), then back."""
 
     START = [("z_devices", "0034_tasks_v17")]

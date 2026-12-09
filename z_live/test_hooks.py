@@ -8,16 +8,19 @@ from __future__ import annotations
 from typing import Any
 from unittest import mock
 
+from datetime import timedelta
+
 from django.db import transaction
+from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework.test import APIClient
 
 from z_chat import files as chat_files
 from z_chat import services as chat
-from z_chat.models import ChatMessage, ChatSettings
+from z_chat.models import ChatMessage, ChatSettings, ConversationMember
 from z_devices import services as device_services
 from z_devices import work_tasks
-from z_devices.models import Message
+from z_devices.models import Member, Message, Task
 
 from . import switch
 from ._testing import LiveCase
@@ -130,6 +133,7 @@ class TeamChatHookTests(_Case):
         self.assertNotIn("secret plan", str([r.data for r in LiveEvent.objects.all()]))
 
     def test_read_marks_owner_member_and_read_all(self) -> None:
+        chat.post(self.group, "Morning", self.c.member, self.group.people.get(member=self.c.member))
         self.clear()
         chat.mark_read(self.group, None)
         rows = self.by_subject("chat.read")
@@ -146,11 +150,40 @@ class TeamChatHookTests(_Case):
         self.assertEqual(rows[self.o]["read_at"], row.last_read_at.isoformat().replace("+00:00", "Z"))
         self.clear()
         other = chat.create_group(self.c.owner, "Sales", "", [self.priya.pk])
+        chat.post(self.group, "Ready", self.priya, self.group.people.get(member=self.priya))
+        chat.post(other, "Done", self.priya, other.people.get(member=self.priya))
         self.clear()
         self.as_owner()
         self.assertEqual(self.api.post("/api/chat/read-all/").status_code, 200)
         self.assertEqual(sorted(r.data["conversation_id"] for r in self.rows(type="chat.read", recipient=self.o)),
                          sorted([self.group.pk, other.pk]))
+
+    def test_a_read_mark_with_nothing_new_sends_nothing(self) -> None:
+        row = self.group.people.get(member=self.priya)
+        chat.mark_read(self.group, None)
+        chat.mark_read(self.group, row)
+        self.clear()
+        # A thread reload or a poll marks again: the ticks did not move, so no N+1 rows.
+        chat.mark_read(self.group, None)
+        chat.mark_read(self.group, row)
+        self.as_owner()
+        self.assertEqual(self.api.post("/api/chat/read-all/").status_code, 200)
+        self.assertEqual(self.rows(), [])
+        # The marks still move in the database.
+        before = row.last_read_at
+        row.refresh_from_db()
+        self.assertGreaterEqual(row.last_read_at, before)
+        # A new line: the next mark of each side goes out again, read-all only for the group that had it.
+        other = chat.create_group(self.c.owner, "Sales", "", [self.priya.pk])
+        chat.mark_read(other, None)
+        chat.post(self.group, "One more thing", self.c.member, self.group.people.get(member=self.c.member))
+        self.clear()
+        chat.mark_read(self.group, row)
+        self.assertEqual(set(self.by_subject("chat.read")), {self.o, self.k, self.p})
+        self.clear()
+        self.assertEqual(self.api.post("/api/chat/read-all/").status_code, 200)
+        self.assertEqual([r.data["conversation_id"] for r in self.rows(type="chat.read", recipient=self.o)],
+                         [self.group.pk])
 
     def test_rename_remove_and_pin(self) -> None:
         self.clear()
@@ -173,6 +206,20 @@ class TeamChatHookTests(_Case):
         self.assertEqual(set(rows), {self.o, self.k, self.p})
         self.assertEqual(rows[self.o]["reason"], "deleted")
         self.assertFalse(ChatMessage.objects.filter(pk=line.pk).exists())
+
+    def test_deleting_a_group_also_tells_people_removed_in_the_last_30_days(self) -> None:
+        chat.update_group(self.c.owner, self.group, {"member_ids": [self.c.member.pk]})  # Priya removed today
+        self.assertIn(self.group.pk, [c.pk for c, _ in chat.conversations_for_member(self.priya)])  # read-only
+        gone = Member.objects.create(owner=self.c.owner, name="Ravi Old", email="ravi@acme.in")
+        ConversationMember.objects.create(conversation=self.group, member=gone,
+                                          joined_at=timezone.now() - timedelta(days=60),
+                                          left_at=timezone.now() - chat.KEEP_READ_ONLY - timedelta(days=1))
+        group_id = self.group.pk
+        self.clear()
+        chat.delete_group(self.c.owner, self.group)
+        removed = self.by_subject("chat.conversation.removed")
+        self.assertEqual(set(removed), {self.o, self.k, self.p})  # not Ravi: he no longer lists it
+        self.assertEqual(removed[self.p], {"conversation_id": group_id, "reason": "deleted"})
 
     def test_deleting_a_group_blanks_rows_written_before_it(self) -> None:
         line = chat.post(self.group, "for the group only", None)
@@ -221,6 +268,32 @@ class TeamChatHookTests(_Case):
         rows = self.by_subject("chat.message.new")
         self.assertEqual(set(rows), {self.o, self.k, self.p})
         self.assertEqual(rows[self.o]["line"]["task_id"], task.pk)
+
+    def test_undoing_an_approve_removes_the_repeat_copys_card_line(self) -> None:
+        task = work_tasks.create_team_task(self.c.owner, [self.c.member], "Weekly stock check", group=self.group,
+                                           post_in_group=True, repeat="week")
+        self.as_owner()
+        r = self.api.post(f"/api/devices/tasks/{task.pk}/action/", {"action": "approve"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        copy = Task.objects.get(repeat_of=task)
+        card = ChatMessage.objects.get(task=copy)
+        admin_card = copy.message_id
+        self.assertTrue(self.rows(type="chat.message.new", ref=f"chat:{card.pk}"))
+        # The copy's admin card line as an earlier outbox row would carry it (D7 emits it later).
+        LiveEvent.objects.create(owner=self.c.owner, recipient=self.o, type="admin_chat.message.new",
+                                 ref=f"admin:{admin_card}", data={"message": {"id": admin_card,
+                                                                              "title": "Weekly stock check"}})
+        r = self.api.post(f"/api/devices/tasks/{task.pk}/action/", {"action": "undo"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertFalse(ChatMessage.objects.filter(pk=card.pk).exists())
+        deleted = self.by_subject("chat.message.deleted")
+        self.assertEqual(set(deleted), {self.o, self.k, self.p})
+        self.assertEqual((deleted[self.k]["line_id"], deleted[self.k]["conversation_id"]), (card.pk, self.group.pk))
+        self.assertIsNotNone(deleted[self.k]["deleted_at"])
+        for row in self.rows(ref=f"admin:{admin_card}"):
+            self.assertEqual(row.data["message"]["title"], "")
+        self.assertNotIn("Weekly stock check", str([r.data for r in LiveEvent.objects.filter(ref__in=[
+            f"chat:{card.pk}", f"admin:{admin_card}"])]))
 
     def test_nothing_is_written_when_live_is_off_for_the_company(self) -> None:
         switch.set_mode(self.c.owner, "off")
@@ -365,6 +438,43 @@ class AdminChatHookTests(_Case):
         with mock.patch.object(device_services, "_stamp", side_effect=racing):
             self.assertEqual(device_services.mark_delivered(self.c.member.devices.first()), 1)
         self.assertEqual(self.by_subject("admin_chat.read")[self.o]["ids"], [second])
+
+
+class OutboxScrubTests(_Case):
+    def test_scrubbing_many_lines_writes_in_batches_not_a_row_at_a_time(self) -> None:
+        group = chat.create_group(self.c.owner, "Design", "", [self.c.member.pk, self.priya.pk])
+        lines = [chat.post(group, f"secret {i}", None) for i in range(4)]
+        rows = LiveEvent.objects.filter(ref__in=[f"chat:{x.pk}" for x in lines]).count()
+        self.assertGreaterEqual(rows, 12)  # 4 lines x 3 people
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from . import publish
+
+        with CaptureQueriesContext(connection) as ctx:
+            self.assertEqual(publish.scrub_chat_lines([x.pk for x in lines]), rows)
+        updates = [q["sql"] for q in ctx.captured_queries if q["sql"].lstrip().upper().startswith("UPDATE")]
+        self.assertEqual(len(updates), 1, updates)
+        self.assertNotIn("secret", str([r.data for r in LiveEvent.objects.all()]))
+
+
+class StampLockOrderTests(_Case):
+    def test_the_delivered_and_read_stamps_lock_rows_in_id_order(self) -> None:
+        for title in ("One", "Two", "Three"):
+            device_services.send_message(self.c.owner, self.c.member, title, "", Message.Severity.INFO)
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(connection) as ctx:
+            self.assertEqual(device_services.mark_read_by_member(self.c.member.devices.first()), 3)
+        # The locking read of `_stamp` (FOR UPDATE on PostgreSQL) is the one that filters by the ids it was given.
+        locking = [q["sql"] for q in ctx.captured_queries
+                   if q["sql"].lstrip().upper().startswith("SELECT") and '"z_devices_message"."id" IN (' in q["sql"]
+                   and "read_by_member" in q["sql"].split("WHERE")[1]]
+        self.assertEqual(len(locking), 1, ctx.captured_queries)
+        order = locking[0].upper().split("ORDER BY", 1)[1]
+        self.assertNotIn("CREATED_AT", order)  # by id alone, not the model's default (-created_at, -id)
+        self.assertTrue(order.strip().startswith(("1 ASC", '"Z_DEVICES_MESSAGE"."ID" ASC')), order)
 
 
 class FileStateHookTests(_Case):

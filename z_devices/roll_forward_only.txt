@@ -1,0 +1,7 @@
+# Roll forward only (DECISIONS L8, L23; contract tasks §9.1 item 5): once a flavour's database has run any of these
+# migrations, its code never goes back to a release that lacks the file. One `app:migration_name` a line.
+# zinwe-server.sh reads this file from every release on disk (ROLL_FORWARD_FILE), on top of its own floor; the
+# backend test z_devices/test_postgresql_v17.py checks each entry is a real migration. A later release APPENDS its
+# own entries here; never remove one.
+z_devices:0034_tasks_v17
+z_devices:0035_tasks_v17_data

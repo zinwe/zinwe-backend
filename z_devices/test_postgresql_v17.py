@@ -13,7 +13,9 @@ The PostgreSQL classes are skipped on SQLite (the local run); the first real run
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest import skipUnless
 
@@ -29,8 +31,22 @@ from .todo_move import Models, move_todos, relink_lines, used_since_move
 
 PG_ONLY = "PostgreSQL only: runs on the VPS test step"
 
-# Keep in step with ROLL_FORWARD_ONLY in zinwe-server.sh (k6 patch 02). Later releases append theirs to both.
-ROLL_FORWARD_ONLY = [("z_devices", "0034_tasks_v17"), ("z_devices", "0035_tasks_v17_data")]
+ROLL_FORWARD_FILE = Path(__file__).with_name("roll_forward_only.txt")
+
+
+def roll_forward_only() -> list[tuple[str, str]]:
+    """`z_devices/roll_forward_only.txt` as zinwe-server.sh reads it: one `app:name` a line, `#` comments, blanks
+    skipped. The script's own ROLL_FORWARD_ONLY array is only a floor (k6 guard_test.sh checks it equals this file)."""
+    out = []
+    for raw in ROLL_FORWARD_FILE.read_text(encoding="utf-8").splitlines():
+        line = "".join(raw.split("#", 1)[0].split())
+        if line:
+            app, _, name = line.partition(":")
+            out.append((app, name))
+    return out
+
+
+ROLL_FORWARD_ONLY = roll_forward_only()
 GUARD_SQL = "SELECT count(*) FROM django_migrations WHERE app = %s AND name = %s"
 
 
@@ -42,6 +58,14 @@ def applied(app: str, name: str) -> int:
 
 class RollForwardListTests(TestCase):
     """On every database: each guarded name is a migration on disk."""
+
+    def test_the_file_starts_with_the_v17_floor_and_every_entry_is_safe_for_the_script(self) -> None:
+        self.assertEqual(ROLL_FORWARD_ONLY[:2], [("z_devices", "0034_tasks_v17"), ("z_devices", "0035_tasks_v17_data")])
+        for app, name in ROLL_FORWARD_ONLY:
+            # The script puts these into SQL and a path, and refuses anything else (fail closed).
+            self.assertRegex(app, re.compile(r"^[a-z_]+$"))
+            self.assertRegex(name, re.compile(r"^[0-9a-z_]+$"))
+        self.assertEqual(len(set(ROLL_FORWARD_ONLY)), len(ROLL_FORWARD_ONLY))
 
     def test_every_guarded_migration_exists(self) -> None:
         loader = MigrationLoader(None, ignore_no_migrations=True)

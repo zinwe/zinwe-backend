@@ -459,7 +459,10 @@ def mark_delivered(device: Device) -> int:
 def _stamp(ids: list[int], still: Q, **values: Any) -> list[int]:
     """Set `values` on those of `ids` that still match `still` (a racing request may have stamped some meanwhile);
     returns the ids it changed, so the live event names exactly those (core §3.7 `admin_chat.read`)."""
-    changed = list(Message.objects.select_for_update().filter(still, pk__in=ids).values_list("pk", flat=True))
+    # ORDER BY pk: a PC's delivered stamp and a phone's / the web's read stamp lock overlapping rows; one lock order
+    # for every caller, so they queue instead of deadlocking on PostgreSQL.
+    changed = list(Message.objects.select_for_update().filter(still, pk__in=ids).order_by("pk")
+                   .values_list("pk", flat=True))
     if changed:
         Message.objects.filter(pk__in=changed).update(**values)
     return changed

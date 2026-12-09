@@ -10,13 +10,13 @@ import threading
 from unittest import skipUnless
 
 from django.db import connection
-from django.test import TransactionTestCase
 from django.db.models import NOT_PROVIDED
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
+from z_auth._testing import CommitTestCase
 from z_auth.models import User
 
 from .models import Device, Member, Message, Task, TaskActivity, TaskPerson, TaskStep
@@ -488,7 +488,7 @@ class ReviewFixesTests(UndoCase):
 
 
 @skipUnless(connection.vendor == "postgresql", "select_for_update only locks on PostgreSQL")
-class UndoRaceTests(TransactionTestCase):
+class UndoRaceTests(CommitTestCase):
     """Contract 9.4 T2: a member's undo racing the owner's approve on the same task. One wins, the other is refused."""
 
     client_class = APIClient

@@ -235,6 +235,7 @@ class LiveApp:
         self.last_recheck = 0.0
         self._recheck_task: asyncio.Task | None = None
         self.listening = False
+        self.listener_expected = False  # start() runs the LISTEN loop (PostgreSQL, background)
         self.wake = asyncio.Event()
         self._pump_lock = asyncio.Lock()
         self._tasks: list[asyncio.Task] = []
@@ -278,7 +279,10 @@ class LiveApp:
         method = scope.get("method", "GET")
         route = path.rstrip("/")
         if route == "/live/health" and method in ("GET", "HEAD"):
-            await _json(send, 200, self.health())
+            body = self.health()
+            if not self.health_detail_allowed(scope):
+                body = {"ok": body["ok"]}
+            await _json(send, 200 if body["ok"] else 503, body)
         elif route == "/live/poll" and method == "GET":
             await self.poll(scope, receive, send)
         elif route in ("/live/health", "/live/poll"):
@@ -303,9 +307,22 @@ class LiveApp:
                 return
 
     def health(self) -> dict[str, Any]:
+        """`ok` is false (503) when this process should hold a LISTEN connection (PostgreSQL) and it is down: events
+        then only arrive by the slow safety poll, which a deploy's health check must not call healthy."""
         lag = 0 if self.last_read is None else int((self.clock.monotonic() - self.last_read) * 1000)
-        return {"ok": True, "connections": len(self.conns), "lag_ms": lag, "listening": self.listening,
+        ok = self.listening or not self.listener_expected
+        return {"ok": ok, "connections": len(self.conns), "lag_ms": lag, "listening": self.listening,
                 "open_gaps": len(self.gaps), **self.counters}
+
+    @staticmethod
+    def health_detail_allowed(scope: Scope) -> bool:
+        """The counts (connections, gaps, counters, for every company) only for a direct call on this machine, the
+        deploy's `127.0.0.1:<live port>` check and `status`. nginx always sets X-Forwarded-For on /live/*, so a call
+        through it (portal and API hosts, the public) gets `{"ok"}` only, whatever the peer address says."""
+        if "x-forwarded-for" in _headers(scope):
+            return False
+        client = scope.get("client") or ("", 0)
+        return str(client[0] or "") in ("127.0.0.1", "::1")
 
     # --- start / stop -------------------------------------------------------------------------------------------------
 
@@ -327,6 +344,7 @@ class LiveApp:
             from django.db import connection
 
             if connection.vendor == "postgresql":
+                self.listener_expected = True
                 self._tasks.append(asyncio.ensure_future(self._listener()))
 
     def restore(self, recent: list[int], newest: int) -> None:

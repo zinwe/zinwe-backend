@@ -24,10 +24,11 @@ from unittest import skipUnless
 
 from django.core.cache import cache
 from django.db import connection, transaction
-from django.test import TransactionTestCase, override_settings
+from django.test import override_settings
 from django.utils import timezone
 
 from z_apps._testing import make_company
+from z_auth._testing import CommitTestCase
 from z_devices.models import Member
 
 from . import events, publish, store, switch
@@ -102,7 +103,7 @@ class Listener:
 
 @skipUnless(connection.vendor == "postgresql", PG_ONLY)
 @override_settings(ZINWE_LIVE_ENABLED=True, ZINWE_LIVE_DEFAULT="on")
-class NotifyTests(TransactionTestCase):
+class NotifyTests(CommitTestCase):
     def setUp(self) -> None:
         cache.clear()
         switch.clear_cache()
@@ -155,7 +156,7 @@ class NotifyTests(TransactionTestCase):
 
 @skipUnless(connection.vendor == "postgresql", PG_ONLY)
 @override_settings(ZINWE_LIVE_ENABLED=True, ZINWE_LIVE_DEFAULT="on")
-class LateCommitTests(TransactionTestCase):
+class LateCommitTests(CommitTestCase):
     """F-06 with two real transactions: A takes an id first and commits after B."""
 
     def setUp(self) -> None:
@@ -217,16 +218,24 @@ class LateCommitTests(TransactionTestCase):
         self.assertEqual(app.counters["late_filled"], 1)
         self.assertEqual(app.watermark, b_id)
 
-        # A client that saw B (cursor = B) and reconnects gets A as a late fill (X-09: ascending id).
+        # A client that saw B (cursor = B) and reconnects gets A as a late fill (X-09: ascending id). `late_since`
+        # replays every row at or below the cursor made since then, so the seed and B come back too (the client
+        # dedupes by id); what matters is that A is there, once, in ascending order.
         replay = store.replay(owner_subject(self.owner_id), b_id, since, self.owner_id)
         self.assertEqual(replay.resync, "")
-        self.assertEqual([r.id for r in replay.rows], [a_id])
-        self.assertEqual(replay.rows[0].data, {"kinds": ["a"]})
+        ids = [r.id for r in replay.rows]
+        self.assertEqual(ids, sorted(set(ids)))
+        self.assertIn(a_id, ids)
+        self.assertIn(b_id, ids)
+        self.assertEqual(next(r for r in replay.rows if r.id == a_id).data, {"kinds": ["a"]})
+        # Without the late window (a fresh client at cursor B) A is not replayed: it is below the cursor.
+        self.assertNotIn(a_id, [r.id for r in store.replay(owner_subject(self.owner_id), b_id, None,
+                                                           self.owner_id).rows])
 
 
 @skipUnless(connection.vendor == "postgresql", PG_ONLY)
 @override_settings(ZINWE_LIVE_ENABLED=True, ZINWE_LIVE_DEFAULT="on")
-class SavepointTests(TransactionTestCase):
+class SavepointTests(CommitTestCase):
     """X-02 on a database that enforces column sizes: a failed outbox insert never aborts the caller."""
 
     def setUp(self) -> None:

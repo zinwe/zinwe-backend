@@ -9,9 +9,20 @@ from django.core import mail
 from django.core.cache import cache
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
+from django.test import TransactionTestCase
 from rest_framework.test import APITestCase
 
 from .models import Company, OneTimeCode, Plan, Subscription, User
+
+class CommitTestCase(TransactionTestCase):
+    """A test whose writes really commit (NOTIFY, two connections, row locks). Use this, never a bare
+    `TransactionTestCase`: its flush after each test empties every table, the plans the data migrations made
+    included, so the next one's `give_plan` fails (`Plan.DoesNotExist`). `serialized_rollback` puts the migrated data
+    back before each test; it only works when EVERY committing test class uses it (a flush without it re-creates the
+    content types under new ids, and the next restore clashes with them). `z_auth.test_commit_cases` checks that."""
+
+    serialized_rollback = True
+
 
 STRONG_PASSWORD = "s3cure-Passphrase!"
 CODE_RE = re.compile(r"^\s+(\d{6})\s*$", re.MULTILINE)

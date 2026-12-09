@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from typing import Any, Iterable
 
 from django.db import IntegrityError, transaction
-from django.db.models import Q, QuerySet
+from django.db.models import F, Q, QuerySet
 from django.utils import timezone
 
 from z_auth.entitlements import TEAM_CHAT, entitlements_for
@@ -232,7 +232,11 @@ def delete_group(owner: User, group: Conversation) -> None:
     key = f"g{group.pk}"
     ChatReport.objects.filter(conversation=group).update(conversation_kind=GROUP, conversation_name=group.name)
     live = _live()
-    people = [p.member for p in group.people.select_related("member").filter(left_at__isnull=True)]
+    # Everyone who still lists it: the people in it AND those removed in the last KEEP_READ_ONLY, who keep it
+    # read-only (`conversations_for_member`); core §3.7 "each member who lost it".
+    keep = timezone.now() - KEEP_READ_ONLY
+    people = [p.member for p in group.people.select_related("member").filter(
+        Q(left_at__isnull=True) | Q(left_at__gt=keep))]
     live.chat_conversation_removed(group, people, "deleted")
     # Everything said in it is gone for everyone: blank the text of its lines in the outbox too (core §3.14 scrubs;
     # rows older than the outbox's 48 h are already pruned).
@@ -322,11 +326,19 @@ def update_group(owner: User, group: Conversation, data: dict[str, Any]) -> Conv
 def mark_all_read_by_owner(owner: User) -> int:
     now = timezone.now()
     groups = list(Conversation.objects.filter(owner=owner, kind=GROUP).select_related("owner"))
+    # Only a group with a line after the owner's previous mark changes anyone's "seen by" ticks (one query).
+    moved = set(
+        ChatMessage.objects.filter(conversation__in=[g.pk for g in groups])
+        .filter(Q(conversation__owner_last_read_at__isnull=True)
+                | Q(created_at__gt=F("conversation__owner_last_read_at")))
+        .values_list("conversation_id", flat=True).distinct()
+    )
     n = Conversation.objects.filter(pk__in=[g.pk for g in groups]).update(owner_last_read_at=now)
     live = _live()
-    for group in groups:  # "seen by" ticks in every group (core §3.7 `chat.read`, incl. read-all)
+    for group in groups:  # "seen by" ticks in every group that had new lines (core §3.7 `chat.read`, incl. read-all)
         group.owner_last_read_at = now
-        live.chat_read(group, None)
+        if group.pk in moved:
+            live.chat_read(group, None)
     return n
 
 
@@ -630,19 +642,34 @@ def delete(line: ChatMessage, member: Member | None) -> ChatMessage:
     return line
 
 
+def _read_mark_moves(conv: Conversation, row: ConversationMember | None, previous: datetime | None) -> bool:
+    """A new read mark changes the "seen by" ticks only when the reader can see a line after the previous mark; a
+    thread reload or a poll that marks again changes nothing, so it sends nothing (each `chat.read` is N+1 rows)."""
+    if previous is None:
+        return True
+    return visible_lines(conv, row).filter(created_at__gt=previous).exists()
+
+
 @transaction.atomic
 def mark_read(conv: Conversation, row: ConversationMember | None) -> None:
     now = timezone.now()
     if row is None:
-        if not Conversation.objects.filter(pk=conv.pk, kind=GROUP).update(owner_last_read_at=now):
+        found = list(Conversation.objects.filter(pk=conv.pk, kind=GROUP).values_list("owner_last_read_at", flat=True))
+        if not found:
             return
+        moves = _read_mark_moves(conv, None, found[0])
+        Conversation.objects.filter(pk=conv.pk, kind=GROUP).update(owner_last_read_at=now)
         conv.owner_last_read_at = now
-        _live().chat_read(conv, None)
+        if moves:
+            _live().chat_read(conv, None)
     else:
+        previous = ConversationMember.objects.filter(pk=row.pk).values_list("last_read_at", flat=True).first()
+        moves = _read_mark_moves(conv, row, previous)
         ConversationMember.objects.filter(pk=row.pk).update(last_read_at=now)
         row.last_read_at = now
-        # chat_read reads the reader's row (with this mark) from the chat's people, so the conversation is fresh.
-        _live().chat_read(Conversation.objects.select_related("owner").get(pk=conv.pk), row.member)
+        if moves:
+            # chat_read reads the reader's row (with this mark) from the chat's people, so the conversation is fresh.
+            _live().chat_read(Conversation.objects.select_related("owner").get(pk=conv.pk), row.member)
 
 
 # --- Reports ---------------------------------------------------------------------------
