@@ -576,9 +576,14 @@ class TaskThreadTests(TaskTestCase):
     def test_about_must_be_this_members_task_or_todo(self) -> None:
         task = self.make()
         other_member = Member.objects.create(owner=self.owner, name="Other One", email="other@acme.in")
-        todo = MemberTodo.objects.create(
+        # v1.7 (TASK-06): a to-do from before the move is a personal task (owner_can_read); its legacy `id` = the task.
+        from .todo_move import move_todos
+
+        row = MemberTodo.objects.create(
             owner=self.owner, member=self.member, client_id="c-1", title="Order toner", updated_at=timezone.now()
         )
+        move_todos()
+        todo = MemberTodo.objects.get(pk=row.pk).moved_to
         self.as_owner()
         wrong_member = self.client.post(f"{MEMBERS_URL}{other_member.id}/message/", {"title": "x", "about_task": task["id"]}, format="json")
         self.assertEqual(wrong_member.status_code, status.HTTP_400_BAD_REQUEST)
@@ -593,7 +598,7 @@ class TaskThreadTests(TaskTestCase):
         with self.captureOnCommitCallbacks(execute=True):
             ok = self.client.post(self.message_url(), {"title": "About: Order toner", "body": "Which model?", "about_todo": todo.id}, format="json")
         self.assertEqual(ok.status_code, status.HTTP_201_CREATED, ok.content)
-        self.assertEqual(ok.json()["about_todo"], todo.id)
+        self.assertEqual((ok.json()["about_task"], ok.json()["about_todo"]), (todo.id, None))
         rows = self.client.get(f"{MEMBERS_URL}{self.member.id}/todos/").json()
         self.assertEqual(next(r for r in rows if r["id"] == todo.id)["talk_count"], 1)
 

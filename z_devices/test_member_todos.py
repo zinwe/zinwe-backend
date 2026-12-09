@@ -1,4 +1,11 @@
-"""A member's own to-dos: device writes, owner reads, permissions, plan gate, validation, last-write-wins, deletes."""
+"""
+A member's own to-dos: device writes, owner reads, permissions, plan gate, validation, last-write-wins, deletes.
+
+v1.7 (TASK-06, be-tasks D4): a to-do is a personal task (`Task(kind=personal)`); the HTTP shapes here are the ones old
+Windows agents (1.3-1.5) use and are unchanged. What changed: rows are checked on `Task` (`client_updated_at` is the
+member's clock), a to-do an agent makes now is `private` (DECISIONS D3: the owner no longer reads it), and the owner's
+lists show the to-dos that existed before the move (`owner_can_read`, made here by `move_todos`).
+"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -10,7 +17,7 @@ from rest_framework import status
 
 from z_auth.models import User
 
-from .models import Device, Member, MemberTodo
+from .models import Device, Member, MemberTodo, Task
 from .test_plan_limits import PlanTestCase
 from .tests import MEMBERS_URL, DeviceTestCase
 
@@ -29,6 +36,20 @@ def todo_url(client_id: str = CLIENT_ID) -> str:
 
 def stamp(minutes: int = 0) -> datetime:
     return (timezone.now() + timedelta(minutes=minutes)).replace(microsecond=0)
+
+
+def personal() -> Any:
+    return Task.objects.filter(kind=Task.Kind.PERSONAL)
+
+
+def old_todo(member: Member, client_id: str, title: str, at: datetime | None = None, **kw: Any) -> Task:
+    """A to-do from before v1.7: a MemberTodo row moved by migration C's function (so `owner_can_read`, D3)."""
+    from .todo_move import move_todos
+
+    row = MemberTodo.objects.create(owner=member.owner, member=member, client_id=client_id, title=title,
+                                    updated_at=at or stamp(), **kw)
+    move_todos()
+    return MemberTodo.objects.get(pk=row.pk).moved_to
 
 
 class TodoTestCase(DeviceTestCase):
@@ -76,8 +97,10 @@ class HappyPathTests(TodoTestCase):
         self.assertEqual(body["due_date"], "2026-11-02")
         self.assertEqual(body["steps"], [{"title": "Open the sheet", "done": True}, {"title": "Send it", "done": False}])
         self.assertEqual((body["status"], body["done_at"], body["deleted"]), ("open", None, False))
-        row = MemberTodo.objects.get()
-        self.assertEqual((row.owner, row.member, row.updated_at), (self.owner, self.member, at))
+        row = personal().get()
+        self.assertEqual((row.owner, row.member, row.client_updated_at), (self.owner, self.member, at))
+        self.assertEqual((row.visibility, row.created_by, row.created_via), ("private", "member", "windows"))
+        self.assertEqual(body["id"], row.pk)
 
     def test_the_windows_apps_exact_bytes(self) -> None:
         """What BackendClient.SendTodoAsync really sends (see TodosApiTests): the contract between the two repos."""
@@ -89,7 +112,7 @@ class HappyPathTests(TodoTestCase):
             content_type="application/json; charset=utf-8",
         )
         self.assertEqual(put.status_code, status.HTTP_201_CREATED, put.content)
-        self.assertEqual(MemberTodo.objects.get().updated_at.isoformat(), "2026-10-30T09:00:00.125000+00:00")
+        self.assertEqual(personal().get().client_updated_at.isoformat(), "2026-10-30T09:00:00.125000+00:00")
         gone = self.client.delete(
             todo_url(), '{"updated_at":"2026-10-30T09:01:00+00:00"}', content_type="application/json; charset=utf-8"
         )
@@ -113,7 +136,7 @@ class HappyPathTests(TodoTestCase):
         self.put(client_id="bbbbbbbb22222222", title="Gone")
         self.delete(client_id="bbbbbbbb22222222")
         other = Member.objects.create(owner=self.owner, name="Ben", email="ben@acme.in")
-        MemberTodo.objects.create(owner=self.owner, member=other, client_id="cccccccc33333333", title="Ben's", updated_at=stamp())
+        old_todo(other, "cccccccc33333333", "Ben's")
         self.as_device(self.token)
         body = self.client.get(TODOS_URL).json()
         self.assertEqual(body["member_id"], self.member.id)
@@ -121,10 +144,15 @@ class HappyPathTests(TodoTestCase):
         self.assertEqual(set(body["todos"][0]), TODO_KEYS)
 
     def test_owner_sees_them_read_only_and_never_the_deleted_ones(self) -> None:
+        # The to-dos from before the move (owner_can_read, D3); the agent keeps editing them through the old path.
+        old_todo(self.member, "aaaaaaaa11111111", "Open one", stamp(-10))
+        old_todo(self.member, "bbbbbbbb22222222", "Done one", stamp(-10))
+        old_todo(self.member, "cccccccc33333333", "Deleted one", stamp(-10))
         self.put(client_id="aaaaaaaa11111111", title="Open one", at=stamp(-3))
         self.put(client_id="bbbbbbbb22222222", title="Done one", status="done", at=stamp(-2))
         self.put(client_id="cccccccc33333333", title="Deleted one", at=stamp(-5))
         self.delete(client_id="cccccccc33333333", at=stamp(-1))
+        self.put(client_id="dddddddd44444444", title="Made after the move")  # private (D3): never on the owner's list
         self.as_owner()
         rows = self.client.get(TODOS_URL).json()
         self.assertEqual([t["title"] for t in rows], ["Done one", "Open one"])
@@ -135,9 +163,9 @@ class HappyPathTests(TodoTestCase):
         self.assertEqual([t["title"] for t in one], ["Done one", "Open one"])
 
     def test_owner_list_filters_by_member(self) -> None:
-        self.put()
+        old_todo(self.member, CLIENT_ID, "Asha's")
         other = Member.objects.create(owner=self.owner, name="Ben", email="ben@acme.in")
-        MemberTodo.objects.create(owner=self.owner, member=other, client_id="cccccccc33333333", title="Ben's", updated_at=stamp())
+        old_todo(other, "cccccccc33333333", "Ben's")
         self.as_owner()
         rows = self.client.get(TODOS_URL, {"member": other.id}).json()
         self.assertEqual([t["member_name"] for t in rows], ["Ben"])
@@ -155,14 +183,14 @@ class IdempotencyTests(TodoTestCase):
         at = stamp()
         self.assertEqual(self.put(at).status_code, status.HTTP_201_CREATED)
         self.assertEqual(self.put(at).status_code, status.HTTP_200_OK)
-        self.assertEqual(MemberTodo.objects.count(), 1)
+        self.assertEqual(personal().count(), 1)
 
     def test_delete_twice_is_one_tombstone(self) -> None:
         self.put(stamp(-1))
         at = stamp()
         self.assertTrue(self.delete(at).json()["deleted"])
         self.assertTrue(self.delete(at).json()["deleted"])
-        self.assertEqual(MemberTodo.objects.count(), 1)
+        self.assertEqual(personal().count(), 1)
 
     def test_client_id_is_unique_per_member_not_across_members(self) -> None:
         with self.assertRaises(IntegrityError), transaction.atomic():
@@ -172,7 +200,7 @@ class IdempotencyTests(TodoTestCase):
         self.put(title="Mine")
         self.put(title="Theirs", token=token)
         self.assertEqual(
-            {(t.member_id, t.title) for t in MemberTodo.objects.all()}, {(self.member.id, "Mine"), (theirs.id, "Theirs")}
+            {(t.member_id, t.title) for t in personal()}, {(self.member.id, "Mine"), (theirs.id, "Theirs")}
         )
 
 
@@ -188,7 +216,7 @@ class LastWriteWinsTests(TodoTestCase):
         response = self.put(stamp(-2), title="Old", status="done")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual((response.json()["title"], response.json()["status"]), ("New", "open"))
-        self.assertEqual(MemberTodo.objects.get().updated_at, newer)
+        self.assertEqual(personal().get().client_updated_at, newer)
 
     def test_the_same_time_is_not_newer(self) -> None:
         at = stamp()
@@ -197,14 +225,14 @@ class LastWriteWinsTests(TodoTestCase):
 
     def test_a_clock_far_ahead_counts_as_now(self) -> None:
         self.put(timezone.now() + timedelta(days=30), title="Far ahead")
-        row = MemberTodo.objects.get()
-        self.assertLess(row.updated_at, timezone.now() + timedelta(minutes=1))
+        row = personal().get()
+        self.assertLess(row.client_updated_at, timezone.now() + timedelta(minutes=1))
         self.assertEqual(self.put(stamp(1), title="A real edit").json()["title"], "A real edit")
 
     def test_a_small_clock_difference_is_kept_exactly(self) -> None:
         at = timezone.now() + timedelta(minutes=2)
         self.put(at)
-        self.assertEqual(MemberTodo.objects.get().updated_at, at)
+        self.assertEqual(personal().get().client_updated_at, at)
 
 
 class DeleteTests(TodoTestCase):
@@ -213,8 +241,9 @@ class DeleteTests(TodoTestCase):
         at = stamp()
         body = self.delete(at).json()
         self.assertTrue(body["deleted"])
-        row = MemberTodo.objects.get()
-        self.assertEqual((row.title, row.steps, row.due_date, row.deleted_at, row.updated_at), ("", [], None, at, at))
+        row = personal().get()
+        self.assertEqual((row.title, list(row.steps.all()), row.due_date, row.deleted_at, row.client_updated_at),
+                         ("", [], None, at, at))
 
     def test_undo_brings_it_back_with_a_newer_save(self) -> None:
         self.put(stamp(-5), title="Call the doctor")
@@ -239,7 +268,7 @@ class DeleteTests(TodoTestCase):
         self.put(stamp(-1), title="Still wanted")
         body = self.delete(stamp(-2)).json()
         self.assertFalse(body["deleted"])
-        self.assertIsNone(MemberTodo.objects.get().deleted_at)
+        self.assertIsNone(personal().get().deleted_at)
 
     def test_a_newer_edit_brings_it_back(self) -> None:
         self.put(stamp(-3))
@@ -261,7 +290,7 @@ class ValidationTests(TodoTestCase):
         response = self.put(**body)
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, body)
         self.assertIn(field, response.json())
-        self.assertFalse(MemberTodo.objects.exists())
+        self.assertFalse(personal().exists())
 
     def test_title(self) -> None:
         self.assert_bad("title", title="")
@@ -294,7 +323,7 @@ class ValidationTests(TodoTestCase):
             response = self.put(client_id=bad)
             self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, bad)
             self.assertEqual(self.delete(client_id=bad).status_code, status.HTTP_400_BAD_REQUEST, bad)
-        self.assertFalse(MemberTodo.objects.exists())
+        self.assertFalse(personal().exists())
 
     def test_owner_query(self) -> None:
         self.as_owner()
@@ -335,7 +364,7 @@ class PermissionTests(TodoTestCase):
         for method in ("post", "patch", "put", "delete"):
             self.assertEqual(getattr(self.client, method)(self.member_url, {}, format="json").status_code, 405)
             self.assertEqual(getattr(self.client, method)(TODOS_URL, {}, format="json").status_code, 405)
-        row = MemberTodo.objects.get(member=self.member)
+        row = personal().get(member=self.member)
         self.assertEqual((row.title, row.deleted_at), ("Asha's", None))
 
     def test_another_owner_sees_nothing(self) -> None:
@@ -357,7 +386,7 @@ class PermissionTests(TodoTestCase):
         self.assertEqual((body["member_id"], body["todos"]), (self.theirs.id, []))
         self.put(stamp(), title="Hijack", token=self.their_token)
         self.delete(stamp(1), token=self.their_token)
-        row = MemberTodo.objects.get(member=self.member)
+        row = personal().get(member=self.member)
         self.assertEqual((row.title, row.deleted_at), ("Asha's", None))
 
     def test_a_colleagues_pc_never_touches_this_member(self) -> None:
@@ -366,7 +395,7 @@ class PermissionTests(TodoTestCase):
         self.as_device(token)
         self.assertEqual(self.client.get(TODOS_URL).json()["todos"], [])
         self.delete(stamp(1), token=token)
-        self.assertIsNone(MemberTodo.objects.get(member=self.member).deleted_at)
+        self.assertIsNone(personal().get(member=self.member).deleted_at)
 
     def test_bad_token(self) -> None:
         self.as_device("not-a-token")
@@ -405,7 +434,7 @@ class TodoPlanGateTests(PlanTestCase):
         ):
             self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
             self.assertEqual(response.json()["module"], "team_chat")
-        self.assertFalse(MemberTodo.objects.exists())
+        self.assertFalse(personal().exists())
 
     def test_owner_endpoints_locked(self) -> None:
         self.as_owner()

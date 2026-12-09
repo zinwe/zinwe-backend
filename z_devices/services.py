@@ -216,11 +216,15 @@ def send_message(
     `member` must belong to `owner` (the view resolves it from the owner's own
     members, so this is a defensive re-check). On commit, track the send and email it.
     `about_task` / `about_todo` (v1.3.5, F-17): the line sits in that task's thread; they must be the member's own.
+    v1.7 (P3): a task counts as the member's when they are any person on it, as for their own replies.
     """
     if member.owner_id != owner.id:
         raise ValueError("Member does not belong to this owner.")
     if about_task is not None and about_task.member_id != member.id:
-        raise ValueError("That task is not this member's.")
+        from .work_tasks import _for_member
+
+        if not Task.objects.filter(pk=about_task.pk).filter(_for_member(member.pk)).exists():
+            raise ValueError("That task is not this member's.")
     if about_todo is not None and about_todo.member_id != member.id:
         raise ValueError("That to-do is not this member's.")
 
@@ -231,6 +235,10 @@ def send_message(
         read_by_owner=True,  # the admin wrote it
         about_task=about_task, about_todo=about_todo,
     )
+    if about_task is not None:
+        from .work_tasks import chat_changed
+
+        chat_changed(about_task.pk)  # F-16: a thread line changes the task's `chat` block, so `rev` goes up
     transaction.on_commit(
         lambda: track(
             "member.message_sent",
@@ -365,14 +373,27 @@ def reply_from_member(
     if about_task_id:
         from .work_tasks import _for_member
 
-        about_task = Task.objects.filter(pk=about_task_id, owner_id=member.owner_id).filter(_for_member(member.pk)).first()
-    about_todo = MemberTodo.objects.filter(pk=about_todo_id, member=member).first() if about_todo_id else None
+        # v1.7 (L7): never a private personal task (its thread line would sit in the owner's admin chat).
+        about_task = (
+            Task.objects.filter(pk=about_task_id, owner_id=member.owner_id).filter(_for_member(member.pk))
+            .exclude(kind=Task.Kind.PERSONAL, visibility=Task.Visibility.PRIVATE).first()
+        )
+    about_todo = None
+    if about_todo_id and about_task is None:
+        # v1.7 (TASK-06): the to-do is a personal task (never a private one, L7); a pre-move id keeps its row too.
+        from .member_todos import about_todo_task
+
+        about_task, about_todo = about_todo_task(member.pk, about_todo_id, owner_side=False)
     message = Message.objects.create(
         owner_id=member.owner_id, member=member, sender=Message.Sender.MEMBER,
         title="", body=body, severity=Message.Severity.INFO,
         read_by_member=True,  # the member wrote it
         about_task=about_task, about_todo=about_todo,
     )
+    if about_task is not None:
+        from .work_tasks import chat_changed
+
+        chat_changed(about_task.pk)  # F-16: a thread line changes the task's `chat` block, so `rev` goes up
     transaction.on_commit(
         lambda: track("member.message_reply", {"member_id": member.id}, actor_email=member.email, ref=message)
     )

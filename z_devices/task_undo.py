@@ -244,6 +244,8 @@ def undo(task: Task, by: str, member: Member | None, undo_of: int | None = None,
     if row.undone_at is not None:
         return row  # a repeat (the app's outbox may send it twice): nothing changes
     if now > row.undo_until:
+        if by == Task.By.MEMBER and task.kind == Task.Kind.PERSONAL:
+            raise UndoRefused("undo_locked", "This task is done and locked.")  # v1.7: nobody reopens an own task
         if by == Task.By.MEMBER:
             raise UndoRefused("undo_locked", f"This task is locked. Ask {owner_first_name(task.owner)} to reopen it.")
         raise UndoRefused("undo_locked", "Too late to undo. Use Reopen.")
@@ -278,6 +280,12 @@ def _delete_repeat_copy(copy_id: int) -> None:
         raise UndoRefused("undo_conflict", "The next copy has already started.")
     from z_chat.models import ChatMessage
 
+    from . import task_gone
+    from .models import TaskRemoval
+
+    # L22 b: the copy is hard-deleted, so the owner's and its people's `changed_since` syncs get a removal tombstone.
+    people = list(TaskPerson.objects.filter(task=copy).values_list("member_id", flat=True))
+    task_gone.record(copy, people, TaskRemoval.Reason.DELETED, owner_too=True)
     ChatMessage.objects.filter(task=copy).delete()
     message_id = copy.message_id
     copy.delete()

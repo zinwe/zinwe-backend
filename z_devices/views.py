@@ -18,8 +18,8 @@ from rest_framework.views import APIView
 from z_auth import entitlements as plan
 from z_main.client import get_client_ip
 
-from . import blocklists, member_todos, pictures, services, web_push, work_tasks
-from .models import AgentRelease, DeviceEvent, MemberTodo, Task, WorkLog
+from . import blocklists, member_todos, pictures, services, task_service, web_push, work_tasks
+from .models import AgentRelease, DeviceEvent, Task, WorkLog
 from .authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsDevice, IsOwner
 from .serializers import (
     BlockListSitesQuerySerializer,
@@ -574,14 +574,22 @@ class MemberMessageView(APIView):
                 return Response({"event_id": ["That alert wasn't found."]}, status=status.HTTP_400_BAD_REQUEST)
         about_task = about_todo = None
         if serializer.validated_data.get("about_task"):
-            about_task = Task.objects.filter(pk=serializer.validated_data["about_task"], member=member).first()
+            # v1.7 (X-23): the owner-visible set, so a private personal task's id answers as a wrong id does.
+            # P3 (contract tasks 10): any person on the task, not only its first one ("Copy to chat" on a team task).
+            about_task = task_service.owner_visible(request.user).filter(
+                pk=serializer.validated_data["about_task"]
+            ).filter(work_tasks._for_member(member.pk)).first()
             if about_task is None:
                 return Response({"about_task": ["That task wasn't found."]}, status=status.HTTP_400_BAD_REQUEST)
         if serializer.validated_data.get("about_todo"):
-            about_todo = MemberTodo.objects.filter(
-                pk=serializer.validated_data["about_todo"], member=member, deleted_at__isnull=True
-            ).first()
-            if about_todo is None:
+            # v1.7 (TASK-06): a to-do is a personal task; the id is read as its task id first (the legacy to-do JSON's
+            # `id`), else as a to-do from before the move. Only one the owner may read (D3), never a private one.
+            about_task, about_todo = member_todos.about_todo_task(
+                member.pk, serializer.validated_data["about_todo"], owner_side=True
+            )
+            if about_task is not None and not task_service.owner_visible(request.user).filter(pk=about_task.pk).exists():
+                about_task = about_todo = None
+            if about_task is None and about_todo is None:
                 return Response({"about_todo": ["That to-do wasn't found."]}, status=status.HTTP_400_BAD_REQUEST)
         from django.db import transaction
 
@@ -1118,6 +1126,23 @@ def _refused(exc: "work_tasks.TaskRefused") -> Response:
     return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
 
 
+def _not_allowed(exc: Exception) -> Response:
+    """
+    BE-02: the task service's 404 / 403 on the legacy paths (the task went away or out of the caller's set between the
+    view's lookup and the service's reload, e.g. a repeat copy deleted by a concurrent undo): never a 500.
+    """
+    if isinstance(exc, task_service.TaskForbidden):
+        return Response({"detail": exc.detail}, status=status.HTTP_403_FORBIDDEN)
+    return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+
+
+def _actor(request: Request) -> "task_service.Actor":
+    """BE-02: who calls the task service (the owner, or the PC's member)."""
+    if _is_device(request):
+        return task_service.Actor.for_device(request.auth)
+    return task_service.Actor.for_owner(request.user)
+
+
 class TaskListView(_TaskView):
     """
     GET /api/devices/tasks/
@@ -1135,18 +1160,17 @@ class TaskListView(_TaskView):
         if _is_device(request):
             if not plan.entitlements_for(request.auth.owner).has(plan.TEAM_CHAT):
                 return Response([])
-            tasks = list(work_tasks.tasks_for_device(request.auth))
+            tasks = task_service.list_tasks(_actor(request), legacy=True)["results"]
             return Response(TaskSerializer(tasks, many=True, context=task_context(request, request.auth, tasks)).data)
         plan.require(request.user, plan.TEAM_CHAT)
         query = TaskListQuerySerializer(data=request.query_params)
         query.is_valid(raise_exception=True)
-        tasks = list(work_tasks.tasks_for_owner(request.user, query.validated_data["status"], query.validated_data["member"]))
+        tasks = task_service.list_tasks(
+            _actor(request), legacy=True, status=query.validated_data["status"], member_id=query.validated_data["member"]
+        )["results"]
         return Response(TaskSerializer(tasks, many=True, context=task_context(request, None, tasks)).data)
 
     def post(self, request: Request) -> Response:
-        from z_chat.models import Conversation
-
-        from .models import Member
         from .serializers import TaskSerializer, TeamTaskCreateSerializer, task_context
 
         if _is_device(request):
@@ -1155,23 +1179,12 @@ class TaskListView(_TaskView):
         serializer = TeamTaskCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = dict(serializer.validated_data)
-        group = None
-        if data.get("group_id"):
-            group = Conversation.objects.filter(owner=request.user, kind="group", pk=data["group_id"]).first()
-            if group is None:
-                return Response({"group_id": ["That group wasn't found."]}, status=status.HTTP_400_BAD_REQUEST)
-        ids = list(dict.fromkeys(data["member_ids"]))
-        if not ids and group is not None:
-            ids = list(group.people.filter(left_at__isnull=True, member__is_active=True)
-                       .order_by("joined_at", "id").values_list("member_id", flat=True))
-        found = {m.pk: m for m in Member.objects.filter(owner=request.user, pk__in=ids)}
-        if len(found) != len(ids) or not ids:
-            return Response({"member_ids": ["Pick people from your team."]}, status=status.HTTP_400_BAD_REQUEST)
         try:
-            task = work_tasks.create_team_task(
-                request.user, [found[i] for i in ids], data["title"], data["note"], data["due_at"], data["priority"],
-                data["steps"], mode=data["mode"], in_order=data["in_order"], repeat=data["repeat"], group=group,
-                post_in_group=data["post_in_group"],
+            task, _ = task_service.create(
+                _actor(request), legacy=True, title=data["title"],
+                who={"member_ids": data["member_ids"], "group_id": data.get("group_id")}, note=data["note"],
+                due_at=data["due_at"], priority=data["priority"], checklist=data["steps"], mode=data["mode"],
+                in_order=data["in_order"], repeat=data["repeat"], post_in_group=data["post_in_group"],
             )
         except work_tasks.TaskRefused as exc:
             return _refused(exc)
@@ -1191,8 +1204,13 @@ class MemberTaskCreateView(APIView):
         member = get_object_or_404(request.user.members, pk=member_id)
         serializer = TaskCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
         try:
-            task = work_tasks.create_task(request.user, member, **serializer.validated_data)
+            task, _ = task_service.create(
+                task_service.Actor.for_owner(request.user), legacy=True, title=data["title"],
+                who={"member_ids": [member.pk]}, note=data["note"], due_at=data["due_at"], priority=data["priority"],
+                checklist=data["steps"],
+            )
         except work_tasks.TaskRefused as exc:
             return _refused(exc)
         return Response(TaskSerializer(task, context=task_context(request, None, [task])).data,
@@ -1203,7 +1221,7 @@ def _task_for(request: Request, task_id: int):  # type: ignore[no-untyped-def]
     """The task for this caller (owner: theirs; device: one its member is on), after the plan check. 404 otherwise."""
     device = _is_device(request)
     plan.require(request.auth.owner if device else request.user, plan.TEAM_CHAT)
-    task = work_tasks.task_for_device(request.auth, task_id) if device else work_tasks.task_for_owner(request.user, task_id)
+    task = task_service.get_task(_actor(request), task_id, legacy=True)
     if task is None:
         raise Http404
     return task
@@ -1234,9 +1252,11 @@ class TaskDetailView(_TaskView):
         serializer = TaskUpdateSerializer(data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         try:
-            task = work_tasks.edit_task(request.user, task, serializer.validated_data)
+            task = task_service.edit(_actor(request), task.pk, serializer.validated_data, legacy=True)
         except work_tasks.TaskRefused as exc:
             return _refused(exc)
+        except (task_service.TaskNotFound, task_service.TaskForbidden) as exc:
+            return _not_allowed(exc)
         return _task_response(request, task)
 
 
@@ -1261,18 +1281,15 @@ class TaskActionView(_TaskView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         try:
-            if device:
-                task = work_tasks.member_action(
-                    request.auth, task, data["action"], data["note"], data["step_id"], data["step_done"],
-                    undo_of=data["undo_of"],
-                )
-            else:
-                task = work_tasks.owner_action(
-                    request.user, task, data["action"], data["note"], member_id=data["member_id"],
-                    due_at=data["due_at"], from_member_id=data["from_member_id"], undo_of=data["undo_of"],
-                )
+            task = task_service.act(
+                _actor(request), task.pk, data["action"], legacy=True, note=data["note"],
+                step_id=data.get("step_id"), step_done=data.get("step_done"), member_id=data.get("member_id"),
+                due_at=data.get("due_at"), from_member_id=data.get("from_member_id"), undo_of=data["undo_of"],
+            )
         except work_tasks.TaskRefused as exc:
             return _refused(exc)
+        except (task_service.TaskNotFound, task_service.TaskForbidden) as exc:
+            return _not_allowed(exc)
         except UndoRefused as exc:
             now = _task_for(request, task_id)
             caller = request.auth if device else None
@@ -1396,7 +1413,10 @@ class DeviceTodoView(APIView):
             return refused
         serializer = MemberTodoSaveSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        todo, created = member_todos.save_todo(request.auth, client_id, serializer.validated_data)
+        try:
+            todo, created = member_todos.save_todo(request.auth, client_id, serializer.validated_data)
+        except member_todos.TodoRefused as exc:
+            return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
         return Response(
             MemberTodoSerializer(todo).data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK
         )
@@ -1408,7 +1428,10 @@ class DeviceTodoView(APIView):
             return refused
         serializer = MemberTodoDeleteSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        todo = member_todos.delete_todo(request.auth, client_id, serializer.validated_data["updated_at"])
+        try:
+            todo = member_todos.delete_todo(request.auth, client_id, serializer.validated_data["updated_at"])
+        except member_todos.TodoRefused as exc:
+            return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
         return Response(MemberTodoSerializer(todo).data)
 
 
