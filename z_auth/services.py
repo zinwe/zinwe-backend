@@ -8,7 +8,6 @@ Side effects (analytics + notifications) are explicit calls scheduled with
 from __future__ import annotations
 
 import logging
-import threading
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -16,7 +15,7 @@ from django.conf import settings
 from django.contrib.auth import authenticate, password_validation
 from django.contrib.auth.models import update_last_login
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import IntegrityError, close_old_connections, connection, transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
 
@@ -25,6 +24,7 @@ from z_main.client import get_client_ip
 from z_notification.services import notify
 
 from . import otp
+from .send_queue import SendQueue
 from .models import EarlyAccessRegistration as EAR
 from .models import OneTimeCode, Plan, PlanActivation, Subscription, User
 
@@ -254,45 +254,28 @@ def _issue_and_send(email: str, purpose: str, ip: str | None, recipient: User | 
     and hourly caps can't reveal whether an account exists. Raises
     `otp.OtpThrottled`.
 
-    The email itself goes out after commit on a background thread (`_start_code_send`), and a thread starts for
-    every request, recipient or not: an existing account's answer is no slower than an unknown email's, so response
-    times can't tell either (the same fix as the member codes, `z_apps.services._start_send`; DECISIONS L49–L53).
+    The email itself goes out after commit from a bounded queue of background threads (`_start_code_send`), queued
+    the same way for every request, recipient or not: an existing account's answer is no slower than an unknown
+    email's, even under load, so response times can't tell either (the same fix as the member codes,
+    `z_apps.services._start_send`; DECISIONS L49–L53).
     """
     code = otp.issue_code(email, purpose, ip=ip)
     first_name = _first_name(recipient) if recipient is not None else None
     transaction.on_commit(lambda: _start_code_send(email, purpose, code, first_name), robust=True)
 
 
-# Sends at once in this process; above this the send runs in the request (logged), never dropped.
-MAX_CODE_SEND_THREADS = 16
-_code_send_slots = threading.BoundedSemaphore(MAX_CODE_SEND_THREADS)
+# Owner code emails: queued for a fixed set of background threads (`send_queue`), the same job for every request.
+code_sends = SendQueue("owner-code", workers=4, maxsize=1000, logger="zinwe.auth")
 
 
 def _start_code_send(email: str, purpose: str, code: str, first_name: str | None) -> None:
-    """After commit: one background thread per request (as `z_devices.web_push`), which emails the code when there is
-    a recipient (`first_name` set). `ZINWE_OWNER_CODE_INLINE` (the test run) sends in the request."""
+    """After commit: queue the send, which emails the code when there is a recipient (`first_name` set). The request
+    never sends, even when every worker is busy, so its time never depends on whether the account exists.
+    `ZINWE_OWNER_CODE_INLINE` (the test run) sends in the request."""
     if getattr(settings, "ZINWE_OWNER_CODE_INLINE", False):
         send_code_if_recipient(email, purpose, code, first_name)
         return
-    if not _code_send_slots.acquire(blocking=False):
-        logger.warning("Sign-in code sent in the request: %s sends are already running", MAX_CODE_SEND_THREADS)
-        send_code_if_recipient(email, purpose, code, first_name)
-        return
-    try:
-        threading.Thread(target=_send_code_in_background, args=(email, purpose, code, first_name),
-                         name="owner-code", daemon=True).start()
-    except BaseException:
-        _code_send_slots.release()
-        raise
-
-
-def _send_code_in_background(email: str, purpose: str, code: str, first_name: str | None) -> None:
-    try:
-        close_old_connections()
-        send_code_if_recipient(email, purpose, code, first_name)
-    finally:
-        _code_send_slots.release()
-        connection.close()
+    code_sends.submit(send_code_if_recipient, email, purpose, code, first_name)
 
 
 def send_code_if_recipient(email: str, purpose: str, code: str, first_name: str | None) -> bool:

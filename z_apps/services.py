@@ -12,18 +12,18 @@ never answered); the owner switches access off per member.
 from __future__ import annotations
 
 import logging
-import threading
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
 from django.conf import settings
-from django.db import close_old_connections, connection, transaction
+from django.db import transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
 from z_analytics.services import track
 from z_auth import otp
+from z_auth.send_queue import SendQueue
 from z_auth.models import OneTimeCode, User
 from z_devices.models import Member
 
@@ -130,35 +130,18 @@ def request_code(email: str, ip: str | None) -> None:
     transaction.on_commit(lambda: _start_send(email, code), robust=True)
 
 
-# Sending the code at once in this process; above this the send runs in the request (logged), never dropped.
-MAX_SEND_THREADS = 16
-_send_slots = threading.BoundedSemaphore(MAX_SEND_THREADS)
+# Member code emails: queued for a fixed set of background threads (`z_auth.send_queue`), the same job for every
+# request, so a busy server never sends in the request (which would make a member's answer slower than a stranger's).
+code_sends = SendQueue("member-code", workers=4, maxsize=1000, logger="zinwe.member_signin")
 
 
 def _start_send(email: str, code: str) -> None:
-    """After commit: look up who may get the code and email it in a background thread (as `z_devices.web_push`).
-    `ZINWE_MEMBER_CODE_INLINE` (tests) runs it in the request."""
+    """After commit: queue the job that looks up who may get the code and emails it. `ZINWE_MEMBER_CODE_INLINE`
+    (tests) runs it in the request."""
     if getattr(settings, "ZINWE_MEMBER_CODE_INLINE", False):
         send_code_if_eligible(email, code)
         return
-    if not _send_slots.acquire(blocking=False):
-        logger.warning("Member sign-in code sent in the request: %s sends are already running", MAX_SEND_THREADS)
-        send_code_if_eligible(email, code)
-        return
-    try:
-        threading.Thread(target=_send_in_background, args=(email, code), name="member-code", daemon=True).start()
-    except BaseException:
-        _send_slots.release()
-        raise
-
-
-def _send_in_background(email: str, code: str) -> None:
-    try:
-        close_old_connections()
-        send_code_if_eligible(email, code)
-    finally:
-        _send_slots.release()
-        connection.close()
+    code_sends.submit(send_code_if_eligible, email, code)
 
 
 def send_code_if_eligible(email: str, code: str) -> bool:

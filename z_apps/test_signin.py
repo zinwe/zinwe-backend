@@ -446,22 +446,19 @@ class ConsentTests(_SignInCase):
 class CodeSentOffTheRequestTests(_SignInCase):
     """Finding 7: step 1 never emails inside the request, so a member's answer is not slower than anyone else's."""
 
-    def test_every_email_starts_the_same_background_send_and_nothing_is_sent_in_the_request(self) -> None:
-        with mock.patch.object(services.threading, "Thread") as thread, \
+    def test_every_email_queues_the_same_send_and_nothing_is_sent_in_the_request(self) -> None:
+        with mock.patch.object(services.code_sends, "submit", return_value=True) as submit, \
                 mock.patch("z_notification.services.notify") as notify:
             for email in (self.c.member.email, "nobody@nowhere.in"):
                 self.assertEqual(self.ask(email).status_code, 200)
         notify.assert_not_called()
         self.assertEqual(mail.outbox, [])
-        # The same work for a member and a stranger: one thread each, which decides who gets the code.
-        self.assertEqual(thread.call_count, 2)
-        for call, email in zip(thread.call_args_list, (self.c.member.email, "nobody@nowhere.in")):
-            self.assertIs(call.kwargs["target"], services._send_in_background)
-            self.assertEqual(call.kwargs["args"][0], email)
-            self.assertRegex(call.kwargs["args"][1], r"^\d{6}$")
-        self.assertEqual(thread.return_value.start.call_count, 2)
-        for _ in range(2):  # the mocked threads never ran: give their slots back
-            services._send_slots.release()
+        # The same work for a member and a stranger: one queued job each, which decides who gets the code.
+        self.assertEqual(submit.call_count, 2)
+        for call, email in zip(submit.call_args_list, (self.c.member.email, "nobody@nowhere.in")):
+            self.assertIs(call.args[0], services.send_code_if_eligible)
+            self.assertEqual(call.args[1], email)
+            self.assertRegex(call.args[2], r"^\d{6}$")
 
     def test_the_background_send_emails_only_an_eligible_member(self) -> None:
         self.assertTrue(services.send_code_if_eligible(self.c.member.email, "482913"))
@@ -474,19 +471,14 @@ class CodeSentOffTheRequestTests(_SignInCase):
                 self.assertLogs("zinwe.member_signin", "ERROR"):
             self.assertFalse(services.send_code_if_eligible(self.c.member.email, "482913"))
 
-    def test_when_every_slot_is_busy_the_code_is_still_sent(self) -> None:
-        taken = 0
-        while services._send_slots.acquire(blocking=False):
-            taken += 1
-        try:
-            with mock.patch.object(services.threading, "Thread") as thread, \
-                    self.assertLogs("zinwe.member_signin", "WARNING"):
-                self.ask(self.c.member.email)
-            thread.assert_not_called()
-            self.assertEqual([m.to for m in mail.outbox], [[self.c.member.email]])
-        finally:
-            for _ in range(taken):
-                services._send_slots.release()
+    def test_a_full_queue_never_sends_in_the_request(self) -> None:
+        # K3 review finding 21 (the member side): a busy server no longer sends a member's code in the request.
+        with mock.patch.object(services.code_sends, "submit", return_value=False) as submit, \
+                mock.patch.object(services, "send_code_email") as send:
+            self.assertEqual(self.ask(self.c.member.email).status_code, 200)
+        send.assert_not_called()
+        submit.assert_called_once()
+        self.assertEqual(mail.outbox, [])
 
 
 class RecordedIpTests(_SignInCase):
