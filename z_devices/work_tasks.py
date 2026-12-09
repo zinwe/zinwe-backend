@@ -93,11 +93,20 @@ def names_list(names: list[str]) -> str:
 # --- Reading ----------------------------------------------------------------
 
 
+def activity_for_json() -> QuerySet:
+    """
+    A task's activity as the Task JSON reads it (history + `my_undo`), in order. The v1.6 undo snapshots (`before`,
+    `after`) are left out: only the undo itself reads them, with its own query (task_undo), so a list or a device poll
+    never loads the JSON of every undoable row.
+    """
+    return TaskActivity.objects.select_related("member").defer("before", "after").order_by("at", "id")
+
+
 def with_details(qs: QuerySet) -> QuerySet:
     """Everything the Task JSON needs, in a few queries however many tasks (+ `talk_count`, v1.3.5 F-17)."""
     return qs.select_related("member", "owner").prefetch_related(
         Prefetch("steps", queryset=TaskStep.objects.order_by("position", "id")),
-        Prefetch("activity", queryset=TaskActivity.objects.select_related("member").order_by("at", "id")),
+        Prefetch("activity", queryset=activity_for_json()),
         Prefetch("people", queryset=TaskPerson.objects.select_related("member").order_by("position", "id")),
     ).annotate(talk_count=Count("talk", distinct=True))
 
@@ -773,7 +782,10 @@ def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list
             me.seen_at = now
             me.save(update_fields=["seen_at"])
             if task.status != S.SENT:
-                task.save(update_fields=["updated_at"])  # people[].seen_at is in the Task JSON: rev +1
+                # people[].seen_at is in the Task JSON: rev +1. This moves updated_at too, so the task goes to the top of
+                # the owner's list (ordered by it). Accepted (int16 review): the v1.7 `changed_since` sync keys on
+                # updated_at, so a rev-only bump would hide this change from syncing clients.
+                task.save(update_fields=["updated_at"])
         if task.status != S.SENT:
             return ""
         _move(task, S.SEEN, BY_MEMBER, now)
@@ -791,7 +803,7 @@ def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list
         me.save(update_fields=["seen_at"])
         if task.status == S.ACCEPTED:
             if first_seen:
-                task.save(update_fields=["updated_at"])  # people[].seen_at changed: rev +1
+                task.save(update_fields=["updated_at"])  # people[].seen_at changed: rev +1 (and updated_at, see "seen")
             return ""
         if task.status not in (S.SENT, S.SEEN):
             raise TaskRefused("This task is closed." if closed else "That can't be done to this task now.")

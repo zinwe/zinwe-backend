@@ -666,3 +666,52 @@ class AnyModeTakeUndoTests(UndoCase):
         self.device_act(self.emily_token, body["id"], "tick", step_id=body["steps"][0]["id"])
         Task.objects.filter(pk=body["id"]).update(member=self.karan)  # someone moved the task on since
         self.assert_refused(self.undo_member(body["id"], token=self.emily_token), "undo_conflict")
+
+
+class ActivityPrefetchTests(UndoCase):
+    """Wave-3 review (int16 finding 12): lists and device polls never load the undo snapshots of every activity row."""
+
+    def done_tasks(self, n: int) -> list[int]:
+        ids = []
+        for _ in range(n):
+            task = self.make()
+            self.member_act(task["id"], "done")
+            ids.append(task["id"])
+        return ids
+
+    def test_prefetched_activity_defers_before_and_after(self) -> None:
+        from .work_tasks import tasks_for_device, tasks_for_owner
+
+        self.done_tasks(2)
+        device = Device.objects.get(member=self.member)
+        for tasks in (list(tasks_for_owner(self.owner, status="all")), list(tasks_for_device(device))):
+            rows = [a for t in tasks for a in t.activity.all()]
+            self.assertTrue(any(a.undo_until for a in rows))
+            for a in rows:
+                self.assertTrue({"before", "after"} <= a.get_deferred_fields(), a.get_deferred_fields())
+
+    def test_lists_keep_my_undo_and_cost_no_query_per_undoable_row(self) -> None:
+        from django.test.utils import CaptureQueriesContext
+
+        def count(path: str, device: bool) -> tuple[int, list[dict[str, Any]]]:
+            if device:
+                self.as_device(self.token)
+            else:
+                self.as_owner()
+            with CaptureQueriesContext(connection) as queries:
+                response = self.client.get(path)
+            self.assertEqual(response.status_code, 200, response.content)
+            return len(queries), response.json()
+
+        self.done_tasks(1)
+        owner_one, _ = count(TASKS_URL + "?status=all", device=False)
+        device_one, _ = count(TASKS_URL, device=True)
+        self.done_tasks(3)
+        owner_four, owner_body = count(TASKS_URL + "?status=all", device=False)
+        device_four, device_body = count(TASKS_URL, device=True)
+        self.assertEqual(owner_one, owner_four)
+        self.assertEqual(device_one, device_four)
+        self.assertEqual([t["my_undo"]["action"] for t in device_body], ["done"] * 4)
+        for t in owner_body:
+            self.assertTrue(all("before" not in a and "after" not in a for a in t["activity"]))
+            self.assertTrue(any(a["undo_until"] for a in t["activity"]))
