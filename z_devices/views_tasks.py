@@ -185,7 +185,8 @@ class TasksView(_TasksView):
                          "server_time": page["server_time"].isoformat()})
 
     def day(self, request: Request, q: dict[str, Any]) -> Response:
-        """`view=day` (D6, contract 6.3): the whole board for the caller, each task with its `board`; no cursor."""
+        """`view=day` (D6, contract 6.3): the whole board for the caller, each task with its `board`; no cursor.
+        `truncated` (tasks C34, DECISIONS L71, additive): True when the 500 open tiles cap left older ones out."""
         if q["changed_since"] is not None or q["cursor"]:
             return Response({"view": ["The day board loads in full: no changed_since or cursor."]},
                             status=status.HTTP_400_BAD_REQUEST)
@@ -197,7 +198,7 @@ class TasksView(_TasksView):
         results = TaskV2Serializer(tasks, many=True,
                                    context=v2_context(request, self.caller.member_id, tasks, page["boards"])).data
         return Response({"results": list(results), "next_cursor": None,
-                         "server_time": page["server_time"].isoformat()})
+                         "server_time": page["server_time"].isoformat(), "truncated": bool(page["truncated"])})
 
     def post(self, request: Request) -> Response:
         serializer = TaskCreateV2Serializer(data=request.data)

@@ -85,7 +85,8 @@ class ComputedLaneTests(BoardCase):
         task = self.assigned(due={"date": self.today})
         self.as_owner()
         page = self.ok(self.call("get", API, view="day"))
-        self.assertEqual(set(page), {"results", "next_cursor", "server_time"})
+        self.assertEqual(set(page), {"results", "next_cursor", "server_time", "truncated"})
+        self.assertIs(page["truncated"], False)
         self.assertEqual(page["results"][0]["board"], {"lane": "today", "rank": None, "placed": False})
         self.assertEqual(page["results"][0]["id"], task.pk)
         self.assertNotIn("board", self.ok(self.call("get", url(task.pk))))  # only the day view carries it
@@ -317,6 +318,21 @@ class BoardReviewFixTests(BoardCase):
         self.assertEqual(ids, [opened[2].pk, opened[1].pk, done.pk])  # the newest open ones, and Done still shows
         self.assertTrue(board["truncated"])
         self.assertFalse(day_board(self.asha)["truncated"])
+
+    def test_the_api_carries_truncated_c34(self) -> None:
+        """tasks C34 (DECISIONS L71): `GET /api/tasks/?view=day` adds `truncated: bool`; the list view doesn't."""
+        from unittest import mock
+
+        opened = [self.personal(self.asha, title=f"open {i}") for i in range(3)]
+        self.as_member(self.phone)
+        with mock.patch.object(task_service, "DAY_BOARD_MAX", 2), self.assertLogs("z_devices.task_service", "WARNING"):
+            page = self.ok(self.call("get", API, view="day"))
+        self.assertIs(page["truncated"], True)
+        self.assertEqual([t["id"] for t in page["results"]], [opened[2].pk, opened[1].pk])
+        page = self.ok(self.call("get", API, view="day"))
+        self.assertIs(page["truncated"], False)
+        self.assertEqual(len(page["results"]), 3)
+        self.assertNotIn("truncated", self.ok(self.call("get", API)))
 
 
 @skipUnless(connection.vendor == "postgresql", "PostgreSQL only: the advisory lock and READ COMMITTED races")
