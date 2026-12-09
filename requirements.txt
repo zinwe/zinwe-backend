@@ -25,3 +25,5 @@ openpyxl>=3.1,<4
 defusedxml>=0.7,<1
 # WhatsApp outreach drafts (z_marketing/whatsapp.py): Claude personalises a template when ANTHROPIC_API_KEY is set
 anthropic>=2.3,<3
+# Phone push (z_apps/fcm.py, v1.7 BE-04): the OAuth2 bearer for Firebase Cloud Messaging HTTP v1 (core §9)
+google-auth>=2.30,<3

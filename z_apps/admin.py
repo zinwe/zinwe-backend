@@ -8,7 +8,7 @@ from typing import Any
 
 from django.contrib import admin
 
-from .models import AppVersionRule, MemberAppAccess, MemberSession
+from .models import AppVersionRule, MemberAppAccess, MemberSession, PushDevice
 
 
 class _ReadOnly(admin.ModelAdmin):
@@ -47,3 +47,14 @@ class AppVersionRuleAdmin(_ReadOnly):
 
     list_display = ("app", "platform", "min_version", "latest_version", "updated_at", "updated_by")
     list_filter = ("app", "platform")
+
+
+@admin.register(PushDevice)
+class PushDeviceAdmin(_ReadOnly):
+    """Phone push installs (core §5.1). The Firebase token is a secret address: never shown."""
+
+    list_display = ("subject", "app", "platform", "app_version", "owner", "updated_at", "last_success_at")
+    list_filter = ("app", "platform")
+    search_fields = ("subject", "install_id", "owner__email")
+    raw_id_fields = ("owner", "member", "session", "user")
+    exclude = ("fcm_token",)

@@ -5,7 +5,7 @@ routes for one member (`core.md` §4.3, mounted under `/api/devices/members/<id>
 Auth codes (member-api §2.1): S1–S3 `Pub` (no credential, throttled per email + IP), S4 `M0`, S5–S9 `M`. `M` / `M0`
 views take only `Member` tokens (`MemberTokenAuthentication`, never Session auth), are throttled per member
 (`MemberScopedThrottle`), and pass the consent gate (`ConsentGate`, core §4.5); the routes that must always work are
-`consent_exempt`. The app version gate (`AppVersionGate`, core §6) joins `MemberView` with BE-07 (K8).
+`consent_exempt`. The app version gate (core §6) is the `z_apps.middleware.AppVersionGate` middleware (BE-07, K8).
 
 IP-keyed throttles here use DRF's `get_ident()`, which honours `NUM_PROXIES` (the hop nginx appended), never the
 client-sent first `X-Forwarded-For` hop of `z_main.client.get_client_ip` (core X-14). The addresses recorded
@@ -31,7 +31,7 @@ from z_auth import entitlements, otp
 from z_auth.views import FailedLoginThrottle, LoginIpThrottle, throttled_response
 from z_devices.authentication import IsOwner
 from z_devices.models import Member
-from . import consent, review, services
+from . import consent, push, review, services
 from .authentication import IsMemberApp, MemberScopedThrottle, MemberTokenAuthentication, client_ip
 from .consent import ConsentGate
 from .models import MemberPick, MemberSession
@@ -232,8 +232,8 @@ class MeView(MemberView):
             "company": services.company_json(owner),
             "session": services.session_json(session, session),
             "features": sorted(entitlements.entitlements_for(owner).modules),
-            # Phone push (BE-04, K7) is not built yet: no FCM sender, so nothing is pushed to this session.
-            "push": {"enabled": False},
+            # Phone push (BE-04, core §5.1): false until Firebase is configured on this server.
+            "push": {"enabled": push.enabled()},
             "consent": consent.consent_json(session),
             # v1.7 values fixed by core §4.3 (R4: no member-token files before Drive; W1 is v2.0).
             "files_send": "none",

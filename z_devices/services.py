@@ -1012,6 +1012,18 @@ def decide_break(owner: User, log: WorkLog, decision: str, note: str = "") -> Wo
             body=body,
             severity=Message.Severity.INFO,
         )
+        # v1.7 BE-04 (core §5.2): the member's phone hears the answer (`approval`; never for leave, DECISIONS L11).
+        # Sent after commit; building it never fails the decision.
+        try:
+            from z_apps import member_feed
+
+            member_feed.approval_answered(log)
+        except Exception:  # noqa: BLE001
+            if getattr(settings, "ZINWE_LIVE_STRICT", False):
+                raise
+            import logging
+
+            logging.getLogger("zinwe.apps.push").exception("Phone push for a break answer not queued")
     return log
 
 

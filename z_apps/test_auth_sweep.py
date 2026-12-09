@@ -81,6 +81,9 @@ ROUTE_KINDS: dict[str, str] = {
     # K3: the live ticket and its cheap config check (member-api X3; Token without session cookies, core §3.1).
     "api/live/ticket/": "T·D·M",
     "api/live/config/": "T·D·M",
+    # K7: phone push (member-api X1–X2): a member session or the owner's Token, never a PC.
+    "api/push/device/": "T·M",
+    "api/push/settings/": "T·M",
     # K8: the public app version check (member-api X5): no credential at all.
     "api/app/version/": "Pub",
 }

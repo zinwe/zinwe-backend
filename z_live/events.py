@@ -22,6 +22,24 @@ from .publish import GUARD_DIRECT_CHAT, GUARD_PRIVATE_TASK, GUARD_PRIVATE_TASK_L
 from .render import member_request, member_subject, owner_request, owner_subject, parse_subject
 
 
+def _push(name: str, *args: Any) -> None:
+    """Queue the member phone push for this event (BE-04, `z_apps.member_feed`), sent after commit. Pushes don't
+    depend on the company's live switch. In a savepoint and never raising: a push must not fail the write."""
+    import logging
+
+    try:
+        from z_apps import member_feed
+
+        with transaction.atomic():
+            getattr(member_feed, name)(*args)
+    except Exception:  # noqa: BLE001
+        from django.conf import settings
+
+        if getattr(settings, "ZINWE_LIVE_STRICT", False):  # the test run: a broken push builder fails the test
+            raise
+        logging.getLogger("zinwe.apps.push").exception("Phone push for %s not queued", name)
+
+
 def _iso(value: Any) -> str | None:
     if value is None:
         return None
@@ -95,6 +113,7 @@ def _line_event(type: str, line: Any, extra: dict[str, Any]) -> int:
 
 def chat_line_new(line: Any, client_ref: str | None = None) -> int:
     conv = line.conversation
+    _push("chat_line", line)
     return _line_event("chat.message.new", line, {"kind": conv.kind, "client_ref": client_ref or None})
 
 
@@ -239,6 +258,7 @@ def _admin_line(type: str, message: Any, extra: dict[str, Any]) -> int:
 
 
 def admin_line_new(message: Any, client_ref: str | None = None) -> int:
+    _push("admin_line", message)
     return _admin_line("admin_chat.message.new", message, {"client_ref": client_ref or None})
 
 
@@ -345,6 +365,7 @@ def task_upsert(task: Any, reason: str, actor: Any) -> int:
     who = _actor_json(actor)
     render = _task_render(task, members, lambda body: {"task_id": task.pk, "rev": rev, "reason": reason,
                                                        "actor": who, "task": body})
+    _push("task_changed", task, reason, who)
     return emit(task.owner_id, "task.upsert", subjects, render, ref=f"task:{task.pk}",
                 ids={"task_id": task.pk, "rev": rev}, guard=_task_guard(task))
 
@@ -386,6 +407,7 @@ def task_chat_line(line: Any) -> int:
     from z_devices.work_tasks import owner_first_name
 
     task = line.about_task
+    _push("task_line", line)
     data = {"task_id": task.pk, "line": line_json(line, owner_first_name(task.owner))}
     return emit(task.owner_id, "task.chat.message.new", task_audience(task), lambda _s: data,
                 ref=f"admin:{line.pk}", ids={"task_id": task.pk, "line_id": line.pk}, guard=_task_guard(task))
