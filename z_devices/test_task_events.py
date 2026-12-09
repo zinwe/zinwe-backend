@@ -142,6 +142,98 @@ class UpsertTests(EventCase):
         self.assertEqual({r.data["reason"] for r in self.rows("task.upsert")}, {"undone"})
 
 
+class AdminCardTests(EventCase):
+    """core C45 / DECISIONS L70: the task card `Message` in the admin chat follows the task live. A hard-deleted card
+    sends `admin_chat.message.deleted`; a card moved to someone else sends `deleted` for the old member + `new` for
+    the new one; a member's first "seen" sends `admin_read` (side member, state read) for the card."""
+
+    def deleted(self) -> set[tuple[str, int, int]]:
+        return {(r.recipient, r.data["member_id"], r.data["message_id"]) for r in self.rows("admin_chat.message.deleted")}
+
+    def new(self) -> set[tuple[str, int, int]]:
+        return {(r.recipient, r.data["member_id"], r.data["message"]["id"])
+                for r in self.rows("admin_chat.message.new")}
+
+    def test_undoing_an_approve_deletes_the_copys_card(self) -> None:
+        task = self.assigned(repeat="week")
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.boss, task.pk, "approve")
+        card = Task.objects.get(repeat_of_id=task.pk).message_id
+        self.assertIsNotNone(card)
+        self.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.boss, task.pk, "undo")
+        self.assertFalse(Message.objects.filter(pk=card).exists())
+        self.assertEqual(self.deleted(), {(self.o, self.member.pk, card), (self.a, self.member.pk, card)})
+        self.assertEqual({r.ref for r in self.rows("admin_chat.message.deleted")}, {f"admin:{card}"})
+
+    def test_reassign_moves_the_card_deleted_then_new(self) -> None:
+        task = self.assigned()
+        card = task.message_id
+        self.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.boss, task.pk, "reassign", member_id=self.karan.pk)
+        self.assertEqual(Message.objects.get(pk=card).member_id, self.karan.pk)
+        self.assertEqual(self.deleted(), {(self.o, self.member.pk, card), (self.a, self.member.pk, card)})
+        self.assertEqual(self.new(), {(self.o, self.karan.pk, card), (self.k, self.karan.pk, card)})
+        order = [r.type for r in self.rows() if r.type.startswith("admin_chat.message.") and r.recipient == self.o]
+        self.assertEqual(order, ["admin_chat.message.deleted", "admin_chat.message.new"])
+
+    def test_an_any_mode_take_moves_the_card_and_its_undo_moves_it_back(self) -> None:
+        task = self.assigned(who={"member_ids": [self.member.pk, self.karan.pk]}, mode="any",
+                             checklist=[{"title": "Draft"}])  # one step: Karan's tick takes AND settles it
+        card = task.message_id
+        step = task.steps.order_by("position").first()
+        self.assertEqual(Message.objects.get(pk=card).member_id, self.member.pk)
+        self.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.karan_a, task.pk, "tick", step_id=step.pk)  # an undoable take (L15, settles)
+        self.assertEqual(self.deleted(), {(self.o, self.member.pk, card), (self.a, self.member.pk, card)})
+        self.assertEqual(self.new(), {(self.o, self.karan.pk, card), (self.k, self.karan.pk, card)})
+        self.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.karan_a, task.pk, "undo")
+        self.assertEqual(Message.objects.get(pk=card).member_id, self.member.pk)
+        self.assertEqual(self.deleted(), {(self.o, self.karan.pk, card), (self.k, self.karan.pk, card)})
+        self.assertEqual(self.new(), {(self.o, self.member.pk, card), (self.a, self.member.pk, card)})
+
+    def test_a_take_by_the_first_person_moves_nothing(self) -> None:
+        task = self.assigned(who={"member_ids": [self.member.pk, self.karan.pk]}, mode="any")
+        self.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.asha, task.pk, "start")
+        self.assertEqual(self.rows("admin_chat.message.deleted"), [])
+        self.assertEqual(self.rows("admin_chat.message.new"), [])
+
+    def test_the_members_first_seen_sends_admin_read_for_the_card(self) -> None:
+        task = self.assigned()
+        card = task.message_id
+        self.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.asha, task.pk, "seen")
+        rows = {r.recipient: r.data for r in self.rows("admin_chat.read")}
+        self.assertEqual(set(rows), {self.o, self.a})
+        for data in rows.values():
+            self.assertEqual((data["member_id"], data["side"], data["state"], data["ids"]),
+                             (self.member.pk, "member", "read", [card]))
+        self.assertTrue(Message.objects.get(pk=card).read_by_member)
+        self.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.asha, task.pk, "seen")  # already seen: no tick moves
+        self.assertEqual(self.rows("admin_chat.read"), [])
+
+    def test_live_off_sends_none_of_them(self) -> None:
+        task = self.assigned()
+        with self.settings(ZINWE_LIVE_DEFAULT="off"):
+            switch.clear_cache()
+            self.clear()
+            with self.captureOnCommitCallbacks(execute=True):
+                task_service.act(self.asha, task.pk, "seen")
+                task_service.act(self.boss, task.pk, "reassign", member_id=self.karan.pk)
+            switch.clear_cache()
+        self.assertEqual(self.rows(), [])
+
+
 class RemovedTests(EventCase):
     def test_any_mode_take_removes_the_others(self) -> None:
         task = self.assigned(who={"member_ids": [self.member.pk, self.karan.pk]}, mode="any")

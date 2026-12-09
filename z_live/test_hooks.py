@@ -290,8 +290,12 @@ class TeamChatHookTests(_Case):
         self.assertEqual(set(deleted), {self.o, self.k, self.p})
         self.assertEqual((deleted[self.k]["line_id"], deleted[self.k]["conversation_id"]), (card.pk, self.group.pk))
         self.assertIsNotNone(deleted[self.k]["deleted_at"])
-        for row in self.rows(ref=f"admin:{admin_card}"):
+        for row in self.rows(ref=f"admin:{admin_card}", type="admin_chat.message.new"):
             self.assertEqual(row.data["message"]["title"], "")
+        # core C45 (DECISIONS L70): clients drop the card from the admin chat.
+        gone = self.by_subject("admin_chat.message.deleted")
+        self.assertEqual(set(gone), {self.o, self.k})
+        self.assertEqual(gone[self.k], {"member_id": self.c.member.pk, "message_id": admin_card})
         self.assertNotIn("Weekly stock check", str([r.data for r in LiveEvent.objects.filter(ref__in=[
             f"chat:{card.pk}", f"admin:{admin_card}"])]))
 

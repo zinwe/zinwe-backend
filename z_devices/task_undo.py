@@ -300,13 +300,14 @@ def _delete_repeat_copy(copy_id: int) -> None:
         events.chat_line_deleted(line)
     ChatMessage.objects.filter(task=copy).delete()
     message_id = copy.message_id
+    card = Message.objects.filter(pk=message_id).select_related("owner", "member").first() if message_id else None
+    if card is not None:
+        # The admin card line goes too: `admin_chat.message.deleted` (core C45, DECISIONS L70) to the owner + its
+        # member, written before the rows go (its guard reads the line), and its title never stays in the outbox.
+        events.admin_line_deleted(card)
     copy.delete()
     if message_id:
-        from .models import Message
-
         Message.objects.filter(pk=message_id).delete()
-        # The admin card line is gone too: no `admin_chat.*` event removes a line (a gap for D7 / the lead), but its
-        # title never stays behind in the outbox.
         publish.scrub_admin_line(message_id)
 
 
@@ -314,9 +315,15 @@ def _restore(task: Task, before: dict[str, Any]) -> None:
     for k, v in (before.get("task") or {}).items():
         setattr(task, k, _parse(k, v))
     if "member_id" in (before.get("task") or {}) and task.message_id:  # L15: the take moved the message card too
+        from z_live import events
+
         from .models import Message
 
+        card_member = Message.objects.filter(pk=task.message_id).values_list("member_id", flat=True).first()
         Message.objects.filter(pk=task.message_id).update(member_id=task.member_id)
+        if card_member != task.member_id:  # core C45: the card leaves the taker's chat, back to the restored member
+            events.admin_card_moved(
+                Message.objects.select_related("owner", "member").filter(pk=task.message_id).first(), card_member)
     people = {str(p.member_id): p for p in TaskPerson.objects.filter(task=task)}
     position = max((p.position for p in people.values()), default=-1)
     for key, fields in (before.get("people") or {}).items():

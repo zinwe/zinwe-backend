@@ -35,6 +35,15 @@ FETCH_TYPES = frozenset({
 })
 # core §3.7 "Owner hints and control": never replayed, written whatever the switches say.
 CONTROL_TYPES = frozenset({"session.revoked", "member.closed", "company.closed", "live.off"})
+# The v1.7 event table (core §3.7, + `admin_chat.message.deleted` from C45 / DECISIONS L70). `emit` refuses any other
+# name (strict in the test run, logged elsewhere), so a new event is added here and in the contract together.
+EVENT_TYPES = frozenset({
+    "chat.message.new", "chat.message.edited", "chat.message.deleted", "chat.read", "chat.conversation.upsert",
+    "chat.conversation.removed", "chat.settings",
+    "admin_chat.message.new", "admin_chat.message.updated", "admin_chat.message.deleted", "admin_chat.read",
+    "task.upsert", "task.removed", "task.placed", "task.chat.message.new", "task.chat.read",
+    "feed.changed",
+}) | CONTROL_TYPES
 # Names reserved for later releases (core §3.7 "Later", R1): no v1.7 code writes them.
 RESERVED_TYPES = frozenset({"todo.upsert", "todo.removed", "work.changed"})
 # Types that stream only when the plan has the team chat module (core §3.14).
@@ -119,6 +128,9 @@ def emit(owner_id: int, type: str, recipients: Iterable[str], render: Callable[[
         raise ValueError(f"unknown live guard {guard!r}")
     if type in RESERVED_TYPES:
         _broken(f"{type} is a reserved event name in v1.7")
+        return 0
+    if type not in EVENT_TYPES:
+        _broken(f"{type} is not in the event table (core §3.7): add it to EVENT_TYPES with its contract row")
         return 0
     if not in_real_transaction():
         _broken(f"emit({type}) outside a transaction: call it inside the saving transaction, never from on_commit")

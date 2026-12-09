@@ -275,6 +275,15 @@ def _clean_title(value: Any) -> str:
     return " ".join(str(value or "").split())[:200]
 
 
+def _card_moved(message_id: int, old_member_id: int | None) -> None:
+    """The task card `Message` was moved to the task's new member: core C45 `admin_chat.message.deleted` for the old
+    member + `admin_chat.message.new` for the new one, inside this transaction (DECISIONS L70)."""
+    from z_live import events
+
+    events.admin_card_moved(Message.objects.select_related("owner", "member").filter(pk=message_id).first(),
+                            old_member_id)
+
+
 def card_title(title: str) -> str:
     """
     A task title as its chat card line's `Message.title` (max 120, z_devices 0001). v1.7 task titles go to 200 (P4):
@@ -723,6 +732,7 @@ def _reassign(owner: User, task: Task, people: list[TaskPerson], steps: list[Tas
         task.member = new
         if task.message_id:
             Message.objects.filter(pk=task.message_id).update(member=new)
+            _card_moved(task.message_id, old_member.pk)
     task.cantdo_note = ""
     if task.status in (S.CANTDO, S.HELP) and not any(p.flag for p in people if p.pk != old.pk):
         _move(task, _derived_status(task, [p for p in people if p.pk != old.pk], steps), BY_OWNER, now)
@@ -782,9 +792,11 @@ def _take(task: Task, people: list[TaskPerson], me: TaskPerson, now: datetime) -
     TaskPerson.objects.filter(pk__in=[p.pk for p in others]).delete()
     TaskStep.objects.filter(task=task, owner_id__in=[p.member_id for p in others]).update(owner=None)
     if task.member_id != me.member_id:
+        old_member_id = task.member_id
         task.member = me.member
         if task.message_id:
             Message.objects.filter(pk=task.message_id).update(member=me.member)
+            _card_moved(task.message_id, old_member_id)
     me.position = 0
     _log(task, BY_MEMBER, "took", f"{first_name(me.member.name)} took it", at=now, member=me.member)
     return [me]
@@ -869,9 +881,13 @@ def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list
         task.save()
         _log(task, BY_MEMBER, "seen", at=now, member=member)
         if task.message_id:
-            Message.objects.filter(pk=task.message_id, member=member, read_by_member=False).update(
+            marked = Message.objects.filter(pk=task.message_id, member=member, read_by_member=False).update(
                 read_by_member=True, read_by_member_at=now, delivered_at=Coalesce(F("delivered_at"), Value(now))
             )
+            if marked:  # core C45 (DECISIONS L70): the owner's "Seen" tick on the card, live
+                from z_live import events
+
+                events.admin_read(member, "member", "read", [task.message_id], now)
         return "seen"
 
     if action == "accept":

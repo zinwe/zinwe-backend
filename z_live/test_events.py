@@ -276,6 +276,59 @@ class MovedMemberTests(_Case):
         return send_message(self.c.owner, self.c.member, "Hi", "Please check", Message.Severity.INFO)
 
 
+class AdminLineDeletedTests(_Case):
+    """core C45 / DECISIONS L70: `admin_chat.message.deleted {member_id, message_id}`, audience as
+    `admin_chat.message.new`; a moved card = deleted for the old member + new for the new one."""
+
+    def test_it_goes_to_the_owner_and_the_lines_member(self) -> None:
+        message = send_message(self.c.owner, self.c.member, "Hi", "Please check", Message.Severity.INFO)
+        self.clear()
+        self.assertEqual(self.run_in_tx(events.admin_line_deleted, message), 2)
+        want = {"member_id": self.c.member.pk, "message_id": message.pk}
+        self.assertEqual(self.by_subject("admin_chat.message.deleted"), {self.o: want, self.k: want})
+        self.assertEqual({r.ref for r in self.rows()}, {f"admin:{message.pk}"})
+
+    def test_an_email_only_line_goes_to_the_owner_only(self) -> None:
+        message = Message.objects.create(owner=self.c.owner, member=self.c.member, sender=Message.Sender.OWNER,
+                                         channel=Message.Channel.EMAIL, title="Mail", body="x")
+        self.clear()
+        self.run_in_tx(events.admin_line_deleted, message)
+        self.assertEqual(self.subjects(type="admin_chat.message.deleted"), [self.o])
+
+    def test_a_moved_card_is_deleted_for_the_old_member_and_new_for_the_new_one(self) -> None:
+        task = work_tasks.create_task(self.c.owner, self.c.member, "Card")
+        Message.objects.filter(pk=task.message_id).update(member=self.priya)
+        card = Message.objects.get(pk=task.message_id)
+        self.clear()
+        self.assertEqual(self.run_in_tx(events.admin_card_moved, card, self.c.member.pk), 4)
+        self.assertEqual(self.by_subject("admin_chat.message.deleted"),
+                         {s: {"member_id": self.c.member.pk, "message_id": card.pk} for s in (self.o, self.k)})
+        new = self.by_subject("admin_chat.message.new")
+        self.assertEqual(set(new), {self.o, self.p})
+        self.assertEqual({d["member_id"] for d in new.values()}, {self.priya.pk})
+        self.clear()
+        self.assertEqual(self.run_in_tx(events.admin_card_moved, card, self.priya.pk), 0)  # not moved: nothing
+        self.assertEqual(self.run_in_tx(events.admin_card_moved, card, None), 0)
+
+    def test_the_private_task_line_guard_applies(self) -> None:
+        from unittest import mock
+
+        task = work_tasks.create_task(self.c.owner, self.c.member, "Mine")
+        about = send_message(self.c.owner, self.c.member, "Re", "About it", Message.Severity.INFO)
+        Message.objects.filter(pk=about.pk).update(about_task=task)
+        about.refresh_from_db()
+        with mock.patch.object(events, "_is_private_task", side_effect=lambda t: t is not None and t.pk == task.pk):
+            with self.assertRaisesMessage(LiveRuleBroken, "privacy guard private_task_line"):
+                self.run_in_tx(events.admin_line_deleted, about)
+
+    def test_a_type_outside_the_event_table_is_refused(self) -> None:
+        from .publish import EVENT_TYPES, emit
+
+        self.assertIn("admin_chat.message.deleted", EVENT_TYPES)
+        with self.assertRaisesMessage(LiveRuleBroken, "not in the event table"):
+            self.run_in_tx(emit, self.c.owner.pk, "admin_chat.message.gone", [self.o], lambda _s: {})
+
+
 class AdminReadGuardTests(_Case):
     """Finding 22: `admin_chat.read` carries guard (c) when one of its lines is about a `private` personal task."""
 

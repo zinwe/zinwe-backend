@@ -231,13 +231,14 @@ def _message_json(message: Any, subject: str) -> dict[str, Any] | None:
     return data
 
 
-def _admin_audience(message: Any) -> list[str]:
+def _admin_audience(message: Any, member_id: int | None = None) -> list[str]:
+    """The owner + the line's member (`member_id` overrides it: the old member of a moved card), unless email-only."""
     from z_devices.models import Message
 
+    member_id = message.member_id if member_id is None else member_id
     subjects = [owner_subject(message.owner_id)]
-    if (message.member_id and message.channel != Message.Channel.EMAIL
-            and _of_company(message.owner_id, [message.member_id])):
-        subjects.append(member_subject(message.member_id))
+    if member_id and message.channel != Message.Channel.EMAIL and _of_company(message.owner_id, [member_id]):
+        subjects.append(member_subject(member_id))
     return subjects
 
 
@@ -264,6 +265,29 @@ def admin_line_new(message: Any, client_ref: str | None = None) -> int:
 
 def admin_line_updated(message: Any) -> int:
     return _admin_line("admin_chat.message.updated", message, {})
+
+
+def admin_line_deleted(message: Any, member_id: int | None = None) -> int:
+    """
+    `admin_chat.message.deleted` (core C45, DECISIONS L70): the line left `member_id`'s admin chat (default: the
+    message's member), clients drop it. Either it is hard-deleted (the card of an undone approve's repeat copy) or it
+    is a task card moved to someone else (reassign, an any-mode take, its undo): then `admin_line_new` for the new
+    member follows. Audience as `admin_chat.message.new` for that member; data `{member_id, message_id}`. Call it
+    before the row (or its task) is deleted: the privacy guard reads `about_task`.
+    """
+    member_id = message.member_id if member_id is None else member_id
+    data = {"member_id": member_id, "message_id": message.pk}
+    return emit(message.owner_id, "admin_chat.message.deleted", _admin_audience(message, member_id),
+                lambda _s: dict(data), ref=f"admin:{message.pk}", guard=_admin_guard(message))
+
+
+def admin_card_moved(message: Any, old_member_id: int | None) -> int:
+    """A task card `Message` now belongs to another member (C45): `deleted` for the old member, then `new` for the
+    new one (owner included in both, so the line moves between the owner's member chats). No phone push: a task card
+    is said by the task's own push (`member_feed.admin_line` skips `Kind.TASK`)."""
+    if message is None or not old_member_id or message.member_id == old_member_id:
+        return 0
+    return admin_line_deleted(message, old_member_id) + admin_line_new(message)
 
 
 def _read_guard(ids: list[int]) -> str:
