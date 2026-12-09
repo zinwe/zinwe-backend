@@ -28,6 +28,10 @@ Known limits (DECISIONS L16, accepted):
 - The to-do 5-min lock (member_todos.py) compares the PC's `updated_at` with `done_at`: the PC's clock, last write wins.
 - The old reopen path keeps its old rules inside the window (no `after` check: it reopens even if something changed
   since). When it reopens on a teammate's settle, that teammate's own Undo then answers as a repeat (nothing changes).
+- Mixed PCs (int16 review): a member who also runs a 1.3-1.5 agent on another PC may see a 1.6 to-do undo reverted:
+  the old agent's merge keeps a done to-do done when the reopened copy arrives and pushes "done" back with a later
+  stamp (last write wins). Old agents always treated done as final, so nothing regresses for them; update every PC of
+  a member to 1.6.
 
 Kept out of work_tasks.py so that module's diff stays small; work_tasks imports this module, this one imports
 work_tasks lazily (inside the functions).

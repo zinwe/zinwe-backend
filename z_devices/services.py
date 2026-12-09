@@ -509,13 +509,14 @@ def _with_tasks(qs: QuerySet) -> QuerySet:
     are about that task (v1.3.5, F-17), so the card's count costs no query either."""
     from django.db.models import Prefetch
 
-    from .models import TaskActivity, TaskPerson, TaskStep
+    from .models import TaskPerson, TaskStep
+    from .work_tasks import activity_for_json
 
     return (
         qs.select_related("task__member", "task__owner", "chat_file__by_member", "chat_file__owner")
         .prefetch_related(
             Prefetch("task__steps", queryset=TaskStep.objects.order_by("position", "id")),
-            Prefetch("task__activity", queryset=TaskActivity.objects.select_related("member").order_by("at", "id")),
+            Prefetch("task__activity", queryset=activity_for_json()),
             Prefetch("task__people", queryset=TaskPerson.objects.select_related("member").order_by("position", "id")),
         )
         .annotate(task_talk=Count("task__talk", distinct=True))

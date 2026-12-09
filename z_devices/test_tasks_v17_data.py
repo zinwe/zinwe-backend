@@ -31,7 +31,8 @@ from .models import Member, MemberTodo, Message, Task, TaskActivity, TaskPerson,
 from .test_member_todos import CLIENT_ID, TODO_KEYS, TODOS_URL, stamp, todo_url
 from .test_tasks_api import API, ApiCase, url
 from .tests import MEMBERS_URL
-from .todo_move import Models, UnmoveRefused, move_todos, unmove
+from .migrations._todo_move_0035 import UnmoveRefused as FrozenUnmoveRefused
+from .todo_move import Models, UnmoveRefused, move_todos, unmove, used_since_move
 
 # The Windows app's own rule for a to-do id (window-app `TodoSync`, and the backend's TODO_CLIENT_ID).
 AGENT_CLIENT_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
@@ -154,7 +155,7 @@ class MigrationCTests(CommitTestCase):
         self.migrate(self.C)
         task = personal().get()
         Task.objects.filter(pk=task.pk).update(title="Edited on the phone", client_updated_at=stamp(-1))
-        with self.assertRaises(UnmoveRefused):
+        with self.assertRaises(FrozenUnmoveRefused):  # 0035 runs its frozen copy (L61)
             self.migrate(self.START)
         self.assertEqual(personal().get().title, "Edited on the phone")  # nothing deleted
         with mock.patch.dict(os.environ, {"ZINWE_UNMOVE_FORCE": "1"}):
@@ -294,6 +295,118 @@ class MoveTodosTests(ApiCase):
         M = Models.historical(apps)
         self.assertIs(M.Task, Task)  # the live registry gives the real classes; the migration passes its own
         self.assertIs(M.MemberTodo, MemberTodo)
+
+
+# --- L61: migration 0035 runs a frozen copy of the move; today both give the same result ---------------------------
+
+
+class FrozenMoveTests(ApiCase):
+    """DECISIONS L61: `migrations/_todo_move_0035.py` is 0035's own copy (never edited again). Until the live module
+    changes on purpose, both must leave the same rows: the same scenario runs through each, rolled back in between."""
+
+    def scenario(self, move: Any) -> dict[str, Any]:
+        now = stamp(0)
+        self.assigned(client_id="clash-0001-abcd", title="Assigned, holds the id")
+        healed = self.assigned(title="Old due pair", due={"date": date(2026, 12, 12), "time": time(10, 0)})
+        Task.objects.filter(pk=healed.pk).update(due_at=timezone.make_aware(datetime(2026, 12, 14, 15, 45),
+                                                                              task_due._zone()))
+        steps = [{"title": "one", "done": True}, {"title": "two", "done": False}]
+        open_row = row(self.member, "aaaaaaaa11111111", "Open with steps", stamp(-50), steps=steps,
+                       due_date=date(2026, 12, 20))
+        row(self.member, "bbbbbbbb22222222", "Done long ago", stamp(-40), status="done", done_at=stamp(-40))
+        row(self.member, "cccccccc33333333", "", stamp(-35), deleted_at=stamp(-35))
+        row(self.karan, "dddddddd44444444", "Karan's", stamp(-30))
+        row(self.member, "clash-0001-abcd", "Clashing to-do", stamp(-30))
+        merged = row(self.member, CLIENT_ID, "From the old process", stamp(-20))
+        self.as_device(self.token)
+        put = self.client.put(todo_url(), {"title": "From the new process", "updated_at": stamp(-10).isoformat()},
+                              format="json")
+        self.assertEqual(put.status_code, 201, put.content)
+        Message.objects.create(owner=self.owner, member=self.member, sender="owner", title="x", about_todo=open_row)
+        first = move(now)
+        # The deploy window: the v1.6 process edits, creates and deletes; then the post-switch step.
+        MemberTodo.objects.filter(pk=open_row.pk).update(title="Edited in the window", updated_at=stamp(-2),
+                                                         status="done", done_at=stamp(-2))
+        MemberTodo.objects.filter(pk=merged.pk).update(title="", deleted_at=stamp(-1), updated_at=stamp(-1))
+        row(self.member, "eeeeeeee55555555", "Made in the window", stamp(-3))
+        Message.objects.create(owner=self.owner, member=self.member, sender="member", title="y", about_todo=open_row)
+        second = move(stamp(1))
+        return {"first": self.result(first), "second": self.result(second), "rows": self.rows(), "now": now}
+
+    def result(self, result: Any) -> dict[str, Any]:
+        data = {k: getattr(result, k) for k in ("created", "merged", "reapplied", "relinked", "healed", "reset",
+                                                "skipped")}
+        data["changed"] = sorted(self.key(Task.objects.get(pk=i)) for i in result.changed_ids)
+        return data
+
+    @staticmethod
+    def key(task: Task) -> tuple[Any, ...]:
+        return (task.kind, task.member_id, task.client_id or "", task.title if not task.client_id else "")
+
+    def rows(self) -> list[Any]:
+        out: list[Any] = []
+        for task in sorted(Task.objects.all(), key=self.key):
+            fields = {f.attname: getattr(task, f.attname) for f in Task._meta.concrete_fields
+                      if f.attname not in ("id", "message_id", "created_at", "updated_at", "status_changed_at")}
+            fields["steps"] = list(task.steps.order_by("position").values_list("title", "done", "position"))
+            fields["people"] = list(task.people.order_by("position").values_list("member_id", "done_at", "position"))
+            fields["activity"] = sorted(task.activity.values_list("action", "by", "note"))
+            out.append(fields)
+        out.append(sorted((t.client_id, self.key(t.moved_to) if t.moved_to else ())
+                          for t in MemberTodo.objects.select_related("moved_to")))
+        out.append(sorted((m.title, self.key(m.about_task) if m.about_task else ())
+                          for m in Message.objects.select_related("about_task")))
+        return out
+
+    def run_both(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        from django.apps import apps
+        from django.db import transaction
+
+        from .migrations import _todo_move_0035 as frozen
+
+        sid = transaction.savepoint()
+        live_side = self.scenario(lambda now: move_todos(now=now))
+        transaction.savepoint_rollback(sid)
+        self.assertFalse(Task.objects.exists())
+        frozen_side = self.scenario(lambda now: frozen.move_todos(frozen.Models.historical(apps), now=now))
+        return live_side, frozen_side
+
+    def test_frozen_and_live_move_give_the_same_rows_l61(self) -> None:
+        live_side, frozen_side = self.run_both()
+        self.assertEqual(live_side["first"], frozen_side["first"])
+        self.assertEqual(live_side["second"], frozen_side["second"])
+        self.assertEqual(live_side["first"]["skipped"], 1)
+        self.assertGreater(live_side["second"]["reapplied"], 0)
+        self.assertEqual((live_side["first"]["healed"], live_side["first"]["merged"]), (1, 1))
+        self.assertGreater(live_side["second"]["relinked"], 0)
+        titles = {r["title"] for r in frozen_side["rows"] if isinstance(r, dict)}
+        self.assertTrue({"Edited in the window", "Made in the window", "Karan's"} <= titles, titles)
+        for a, b in zip(live_side["rows"], frozen_side["rows"]):
+            self.assertEqual(self.normal(a, live_side["now"]), self.normal(b, frozen_side["now"]))
+        self.assertEqual(len(live_side["rows"]), len(frozen_side["rows"]))
+
+    @staticmethod
+    def normal(value: Any, now: datetime) -> Any:
+        """Times relative to the scenario's start (the two runs start a moment apart); owner/member ids are the same."""
+        if isinstance(value, dict):
+            return {k: FrozenMoveTests.normal(v, now) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value)(FrozenMoveTests.normal(v, now) for v in value)
+        if isinstance(value, datetime):
+            return round((value - now).total_seconds())
+        return value
+
+    def test_files_on_moved_tasks_block_the_reverse(self) -> None:
+        from z_chat.models import ChatFile
+
+        todo = row(self.member, "aaaaaaaa11111111")
+        move_todos()
+        task = MemberTodo.objects.get(pk=todo.pk).moved_to
+        self.assertEqual(used_since_move(Models.real(), [task.pk]), [])
+        ChatFile.objects.create(owner=self.owner, by_member=self.member, name="a.pdf", size=1, task=task)
+        self.assertEqual(used_since_move(Models.real(), [task.pk]), ["1 file(s) added to them"])
+        with self.assertRaisesRegex(UnmoveRefused, "1 file"):
+            unmove(Models.real())
 
 
 # --- The legacy to-do path, as Windows agents 1.3-1.5 drive it ----------------------------------------------------
@@ -655,7 +768,7 @@ class ReviewFixTests(AgentCase):
         from django.apps import apps
 
         migration = importlib.import_module("z_devices.migrations.0035_tasks_v17_data")
-        with self.assertRaises(UnmoveRefused):
+        with self.assertRaises(FrozenUnmoveRefused):  # 0035 runs its frozen copy (L61)
             migration.backward(apps, None)
         with mock.patch.dict(os.environ, {"ZINWE_UNMOVE_FORCE": "1"}):
             migration.backward(apps, None)

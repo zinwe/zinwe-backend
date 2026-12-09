@@ -38,9 +38,17 @@ Model classes are passed in (`Models`), never imported at the top, so migration 
 nothing here calls a model method, writes go through querysets, and `rev` is bumped explicitly (F-16), because a
 historical `Task` has no custom `save()`.
 
-Live events: run after the switch, the move must emit `task.upsert` (reason `moved`) for each task it made or changed
-(contract 9.1 item 3). z_live is not on this branch yet (D7 wires every task event), so `MoveResult.changed_ids` holds
-those ids for D7 to emit from; migration C emits nothing (no v1.7 client is connected yet).
+Live events (be-tasks D7, contract 9.1 item 3): run after the switch (`manage.py move_todos`, real models), the move
+sends `task.upsert` (reason `moved`) for each task it made or changed, inside the transaction of that change: a moved
+or merged row, a re-applied row, a status reset, relinked chat lines. `MoveResult.changed_ids` lists them all. A
+task that is deleted after the change (a re-applied or merged delete from the deploy window) gets `task.removed`
+(reason `deleted`) instead, as the personal-task delete sends; one made already deleted sends nothing (review
+finding 1).
+Migration C emits nothing (no v1.7 client is connected yet): since DECISIONS L61 it runs its own FROZEN copy of this
+module (`migrations/_todo_move_0035.py`), so later edits here never change what 0035 does.
+
+Files on tasks (be-tasks D5, L61): a file added to a moved task since the switch is work the reverse would lose, so
+`used_since_move` counts it too.
 """
 from __future__ import annotations
 
@@ -78,20 +86,45 @@ class Models:
     TaskActivity: Any
     MemberTodo: Any
     Message: Any
+    ChatFile: Any = None  # z_chat (files on tasks, D5); None = no file check
 
     @classmethod
     def real(cls) -> "Models":
+        from z_chat.models import ChatFile
+
         from .models import MemberTodo, Message, Task, TaskActivity, TaskPerson, TaskStep
 
-        return cls(Task, TaskPerson, TaskStep, TaskActivity, MemberTodo, Message)
+        return cls(Task, TaskPerson, TaskStep, TaskActivity, MemberTodo, Message, ChatFile)
 
     @classmethod
     def historical(cls, apps: Any) -> "Models":
         def get(name: str) -> Any:
             return apps.get_model("z_devices", name)
 
+        try:
+            chat_file = apps.get_model("z_chat", "ChatFile")
+        except LookupError:
+            chat_file = None
         return cls(get("Task"), get("TaskPerson"), get("TaskStep"), get("TaskActivity"), get("MemberTodo"),
-                   get("Message"))
+                   get("Message"), chat_file)
+
+    @property
+    def is_real(self) -> bool:
+        from .models import Task
+
+        return self.Task is Task
+
+
+def _moved(M: Models, task_ids: list[int], live: bool, quiet: Iterable[int] = ()) -> None:
+    """D7: the live event for each task the move made or changed, inside the caller's transaction (real models only):
+    `task.upsert` (reason `moved`), or `task.removed` (reason `deleted`) for a task that is deleted now (a re-applied
+    or merged delete from the deploy window; review finding 1). `quiet`: tasks no client has seen (made already
+    deleted from a deleted to-do row): nothing is sent for them."""
+    if not live or not task_ids or not M.is_real:
+        return
+    from . import task_events
+
+    task_events.moved(task_ids, quiet=quiet)
 
 
 @dataclass
@@ -192,6 +225,29 @@ def _person(M: Models, task: Any) -> Any:
     return person
 
 
+def _stop_files(M: Models, task: Any, deleted_at: datetime, was_deleted: datetime | None = None) -> None:
+    """
+    A deleted personal task's files stop being shared (contract 6.6). `stopped_at` is the delete's own time (the
+    task's `deleted_at`), so an edit that brings the task back (an old agent's Undo sends a newer PUT) shares exactly
+    those files again (`_restore_files`, review finding 10). A newer delete of an already deleted task moves the stamp
+    of the files the earlier delete stopped along with `deleted_at`. The preview goes (as `files.stop`).
+    """
+    if M.ChatFile is None:
+        return
+    files = M.ChatFile.objects.filter(task_id=task.pk)
+    if was_deleted is not None:
+        files.filter(stopped_at=was_deleted).update(stopped_at=deleted_at)
+    files.filter(stopped_at__isnull=True).update(stopped_at=deleted_at, thumb=None)
+
+
+def _restore_files(M: Models, task: Any, deleted_at: datetime | None) -> None:
+    """The task came back after a delete: the files that delete stopped (stamped with its `deleted_at`) are shared
+    again. Their previews are gone (the delete dropped them); a file stopped by its sender stays stopped."""
+    if M.ChatFile is None or deleted_at is None:
+        return
+    M.ChatFile.objects.filter(task_id=task.pk, stopped_at=deleted_at).update(stopped_at=None)
+
+
 def _save_task(M: Models, task: Any, fields: dict[str, Any], now: datetime) -> None:
     """One queryset write: `updated_at` moves and `rev` goes up (F-16; a historical model has no custom save)."""
     M.Task.objects.filter(pk=task.pk).update(**fields, updated_at=now, rev=F("rev") + 1)
@@ -203,10 +259,12 @@ def apply_save(M: Models, task: Any, content: Content, at: datetime, now: dateti
     """
     An edit of the to-do (PUT, or a moved row's columns). Nothing changes unless `at` (the member's clock) is newer
     than the task's `client_updated_at`. A done task turned back to open later than UNDO_WINDOW after its done stays
-    done (the write's other fields still apply). An edit after a delete brings the task back (the PC's Undo).
+    done (the write's other fields still apply). An edit after a delete brings the task back (the PC's Undo), with the
+    files that delete stopped (review finding 10).
     """
     if task.client_updated_at is not None and at <= task.client_updated_at:
         return Applied()
+    was_deleted = task.deleted_at
     person = _person(M, task)
     was = task.status
     done_at = (person.done_at or task.status_changed_at) if was == DONE else None
@@ -223,6 +281,7 @@ def apply_save(M: Models, task: Any, content: Content, at: datetime, now: dateti
     if status != was:
         fields.update(status=status, status_changed_at=now, status_changed_by=BY_MEMBER)
     _save_task(M, task, fields, now)
+    _restore_files(M, task, was_deleted)
     new_done_at = (done_at or at) if done else None
     if person.done_at != new_done_at:
         M.TaskPerson.objects.filter(pk=person.pk).update(done_at=new_done_at, seen_at=person.seen_at or now)
@@ -233,14 +292,16 @@ def apply_delete(M: Models, task: Any, at: datetime, now: datetime) -> Applied:
     """
     A delete of the to-do. The member's words go (title, note, day, steps); the task stays as a tombstone so every PC
     of the member, and `changed_since` syncs, learn of it. A delete wins over an edit of the same age or older; an
-    older delete, or the same delete again, changes nothing.
+    older delete, or the same delete again, changes nothing. Its files stop being shared (`_stop_files`).
     """
     last = task.client_updated_at
     if last is not None and (at < last or (task.deleted_at is not None and at == last)):
         return Applied()
+    was_deleted = task.deleted_at
     M.TaskStep.objects.filter(task_id=task.pk).delete()
     _save_task(M, task, {"deleted_at": at, "client_updated_at": at, "title": "", "note": "", "due_date": None,
                          "due_time": None, "due_at": None}, now)
+    _stop_files(M, task, at, was_deleted)
     return Applied(True, task.status, task.status)
 
 
@@ -288,8 +349,11 @@ class MoveResult:
     healed: int = 0
     reset: int = 0  # personal tasks given back a to-do status (a v1.6 process acted on them in the window)
     skipped: int = 0  # rows whose (member, client_id) an assigned task holds: left unmoved, shown by the deploy step
-    # Tasks made or changed (D7 emits `task.upsert` reason `moved` for these when run after the switch).
+    # Tasks made or changed (D7 emits `task.upsert` reason `moved` for these when run after the switch, or
+    # `task.removed` reason `deleted` for the ones deleted now).
     changed_ids: list[int] = field(default_factory=list)
+    # Of those, tasks made already deleted (a deleted to-do row): no client ever saw them, so no event (finding 1).
+    quiet_ids: list[int] = field(default_factory=list)
 
     def summary(self) -> str:
         return (f"{self.created} to-do(s) moved, {self.merged} merged into a task made since, {self.reapplied} "
@@ -304,45 +368,54 @@ def _apply_row(M: Models, task: Any, row: Any, now: datetime) -> Applied:
     return apply_save(M, task, content_of(row), at, now)
 
 
-def _move_one(M: Models, row: Any, now: datetime, result: MoveResult) -> None:
+def _move_one(M: Models, row: Any, now: datetime, result: MoveResult, live: bool = False) -> None:
     with transaction.atomic():
-        row = M.MemberTodo.objects.select_for_update().get(pk=row.pk)
-        if row.moved_to_id is not None:
-            task = M.Task.objects.select_for_update().filter(pk=row.moved_to_id).first()
-            if task is None:  # its task is gone (never by the app): move it again
-                M.MemberTodo.objects.filter(pk=row.pk).update(moved_to=None)
-                row.moved_to_id = None
-            else:
-                last = task.client_updated_at
-                if last is None or row.updated_at > last:
-                    if _apply_row(M, task, row, now).changed:
-                        result.reapplied += 1
-                        result.changed_ids.append(task.pk)
-                return
-        same = M.Task.objects.select_for_update().filter(member_id=row.member_id, client_id=row.client_id).first()
-        if same is not None:  # X-16: merge, never a second insert (unique member + client_id)
-            if same.kind == PERSONAL:
-                _apply_row(M, same, row, now)
-                M.MemberTodo.objects.filter(pk=row.pk).update(moved_to=same.pk)
-                result.merged += 1
-                result.changed_ids.append(same.pk)
-            else:
-                # An assigned task holding this id (an owner's create with the same random id): leave the row
-                # unmoved, but count it so the deploy step shows it (review finding 8).
-                result.skipped += 1
+        before, quiet = len(result.changed_ids), len(result.quiet_ids)
+        _move_row(M, row, now, result)
+        _moved(M, result.changed_ids[before:], live, quiet=result.quiet_ids[quiet:])
+
+
+def _move_row(M: Models, row: Any, now: datetime, result: MoveResult) -> None:
+    """One row, inside `_move_one`'s transaction: re-apply, merge (X-16), or make its personal task."""
+    row = M.MemberTodo.objects.select_for_update().get(pk=row.pk)
+    if row.moved_to_id is not None:
+        task = M.Task.objects.select_for_update().filter(pk=row.moved_to_id).first()
+        if task is None:  # its task is gone (never by the app): move it again
+            M.MemberTodo.objects.filter(pk=row.pk).update(moved_to=None)
+            row.moved_to_id = None
+        else:
+            last = task.client_updated_at
+            if last is None or row.updated_at > last:
+                if _apply_row(M, task, row, now).changed:
+                    result.reapplied += 1
+                    result.changed_ids.append(task.pk)
             return
-        at = when(row.updated_at, now)
-        task = create_personal(
-            M, owner_id=row.owner_id, member_id=row.member_id, client_id=row.client_id,
-            content=content_of(row) if row.deleted_at is None else None, at=at, now=now, visibility=OWNER_CAN_READ,
-            deleted_at=row.deleted_at, created_at=row.created_at, done_at=row.done_at,
-        )
-        M.MemberTodo.objects.filter(pk=row.pk).update(moved_to=task.pk)
-        result.created += 1
-        result.changed_ids.append(task.pk)
+    same = M.Task.objects.select_for_update().filter(member_id=row.member_id, client_id=row.client_id).first()
+    if same is not None:  # X-16: merge, never a second insert (unique member + client_id)
+        if same.kind == PERSONAL:
+            _apply_row(M, same, row, now)
+            M.MemberTodo.objects.filter(pk=row.pk).update(moved_to=same.pk)
+            result.merged += 1
+            result.changed_ids.append(same.pk)
+        else:
+            # An assigned task holding this id (an owner's create with the same random id): leave the row
+            # unmoved, but count it so the deploy step shows it (review finding 8).
+            result.skipped += 1
+        return
+    at = when(row.updated_at, now)
+    task = create_personal(
+        M, owner_id=row.owner_id, member_id=row.member_id, client_id=row.client_id,
+        content=content_of(row) if row.deleted_at is None else None, at=at, now=now, visibility=OWNER_CAN_READ,
+        deleted_at=row.deleted_at, created_at=row.created_at, done_at=row.done_at,
+    )
+    M.MemberTodo.objects.filter(pk=row.pk).update(moved_to=task.pk)
+    result.created += 1
+    result.changed_ids.append(task.pk)
+    if row.deleted_at is not None:
+        result.quiet_ids.append(task.pk)
 
 
-def relink_lines(M: Models, now: datetime | None = None) -> tuple[int, list[int]]:
+def relink_lines(M: Models, now: datetime | None = None, live: bool = False) -> tuple[int, list[int]]:
     """
     Chat lines about a moved to-do (`about_todo` set, `about_task` empty) get `about_task` = its task, never a
     `private` one (an X-16 merge keeps the new process's `private`; DECISIONS L7: no thread on a private task). Each
@@ -360,12 +433,13 @@ def relink_lines(M: Models, now: datetime | None = None) -> tuple[int, list[int]
         by_task.setdefault(task_id, []).append(pk)
     touched: list[int] = []
     for task_id, pks in by_task.items():
-        linked = M.Message.objects.filter(pk__in=pks, about_task__isnull=True).update(about_task_id=task_id)
-        if linked:
-            n += linked
-            touched.append(task_id)
-    if touched:
-        M.Task.objects.filter(pk__in=touched).update(updated_at=now, rev=F("rev") + 1)
+        with transaction.atomic():
+            linked = M.Message.objects.filter(pk__in=pks, about_task__isnull=True).update(about_task_id=task_id)
+            if linked:
+                n += linked
+                touched.append(task_id)
+                M.Task.objects.filter(pk=task_id).update(updated_at=now, rev=F("rev") + 1)
+                _moved(M, [task_id], live)
     return n, touched
 
 
@@ -373,7 +447,7 @@ PERSONAL_STATUSES = (TODO, PROGRESS, DONE)
 V16_DONE = ("review", "approved")  # a v1.6 "done, waiting for your OK" / "approved" means the to-do is done
 
 
-def reset_statuses(M: Models, now: datetime) -> list[int]:
+def reset_statuses(M: Models, now: datetime, live: bool = False) -> list[int]:
     """
     A personal task with a status a to-do can't have (a v1.6 process acted on a moved to-do in the deploy window, when
     its task lists had no `kind` filter) gets a to-do status back: `done` from review / approved (its done time kept),
@@ -400,6 +474,7 @@ def reset_statuses(M: Models, now: datetime) -> list[int]:
             if person.done_at != done_at:
                 M.TaskPerson.objects.filter(pk=person.pk).update(done_at=done_at)
             changed.append(pk)
+            _moved(M, [pk], live)
     return changed
 
 
@@ -428,10 +503,13 @@ def _pending(M: Models) -> Iterable[Any]:
             .order_by("pk"))
 
 
-def move_todos(M: Models | None = None, *, now: datetime | None = None, batch: int = BATCH) -> MoveResult:
+def move_todos(M: Models | None = None, *, now: datetime | None = None, batch: int = BATCH,
+               live: bool = True) -> MoveResult:
     """
     The idempotent to-do move (contract 9.1 items 1-2). Each row in its own transaction (a failure leaves every row
     before it moved; running again picks up from there). A second run with nothing new changes nothing.
+    `live`: send `task.upsert` (reason `moved`) for each task made or changed, in the transaction of that change (D7;
+    real models only).
     """
     M = M or Models.real()
     now = now or timezone.now()
@@ -445,15 +523,15 @@ def move_todos(M: Models | None = None, *, now: datetime | None = None, batch: i
         last = rows[-1].pk
         for row in rows:
             try:
-                _move_one(M, row, now, result)
+                _move_one(M, row, now, result, live)
             except IntegrityError:
                 # A legacy PUT made the same (member, client_id) task between our look and our insert: merge on
                 # the next look (this run, once more).
-                _move_one(M, row, now, result)
-    reset = reset_statuses(M, now)
+                _move_one(M, row, now, result, live)
+    reset = reset_statuses(M, now, live)
     result.reset = len(reset)
     result.changed_ids.extend(reset)
-    result.relinked, relinked_ids = relink_lines(M, now)
+    result.relinked, relinked_ids = relink_lines(M, now, live)
     result.changed_ids.extend(relinked_ids)
     result.changed_ids = sorted(set(result.changed_ids))
     return result
@@ -479,6 +557,10 @@ def used_since_move(M: Models, ids: list[int]) -> list[str]:
     acts = M.TaskActivity.objects.filter(task_id__in=ids).exclude(action="created").count()
     if acts:
         found.append(f"{acts} activity row(s)")
+    if M.ChatFile is not None:  # D5 (L61): files added to them since
+        files = M.ChatFile.objects.filter(task_id__in=ids).count()
+        if files:
+            found.append(f"{files} file(s) added to them")
     return found
 
 
@@ -488,7 +570,7 @@ def unmove(M: Models, *, force: bool = False) -> int:
     `moved_to`. Tasks merged into a `private` one made by the new process are kept (only their link goes).
 
     The `MemberTodo` copy is the state at the move, so once the moved tasks were used after the switch (edits, lines,
-    activity; later also files) the reverse would delete that work for good. Releases roll forward only (DECISIONS
+    activity, files) the reverse would delete that work for good. Releases roll forward only (DECISIONS
     L8, L23), so it refuses then (`UnmoveRefused`) unless `force` (migration C reads `ZINWE_UNMOVE_FORCE=1`; review
     finding 9).
     """

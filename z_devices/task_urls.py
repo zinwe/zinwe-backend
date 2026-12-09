@@ -9,6 +9,9 @@ urlpatterns = [
     path("", views_tasks.TasksView.as_view(), name="tasks"),
     path("<int:task_id>/", views_tasks.TaskView.as_view(), name="task"),
     path("<int:task_id>/action/", views_tasks.TaskActionV2View.as_view(), name="task-action"),
+    path("<int:task_id>/place/", views_tasks.TaskPlaceView.as_view(), name="task-place"),
+    path("<int:task_id>/attachments/", views_tasks.TaskAttachmentsView.as_view(), name="task-attachments"),
+    path("<int:task_id>/attachments/<uuid:file_id>/", views_tasks.TaskAttachmentView.as_view(), name="task-attachment"),
     path("<int:task_id>/chat/", views_tasks.TaskChatV2View.as_view(), name="task-chat"),
     path("<int:task_id>/chat/read/", views_tasks.TaskChatReadV2View.as_view(), name="task-chat-read"),
 ]
