@@ -102,8 +102,10 @@ def state_for(owner: Any, now: datetime | None = None) -> State:
     mode, changed_at = _row(owner.pk, cached=False)
     if not _mode_on(mode):
         return State(False, "company_off")
-    if mode == "on" and changed_at is not None and (now or timezone.now()) - changed_at < SWITCH_ON_GRACE:
-        return State(False, "company_off", 60)  # X-07: other processes may still have it cached as off
+    # X-07: the switch went on (to "on", or to "default" while the default is on) less than 60 s ago; other processes
+    # may still have it cached as off. `changed_at` is only recent after a real off -> on change (`set_mode`).
+    if changed_at is not None and (now or timezone.now()) - changed_at < SWITCH_ON_GRACE:
+        return State(False, "company_off", 60)
     if not plan_has_live(owner):
         return State(False, "plan")
     return State(True)
@@ -122,10 +124,13 @@ def set_mode(owner: Any, mode: str, by: Any = None) -> Any:
         row, created = LiveSwitch.objects.select_for_update().get_or_create(owner=owner)
         row.mode = mode
         now_on = server_on() and _mode_on(mode)
-        # `changed_at` starts the 60 s wait of a switch-on (X-07) only when the company really goes from off to on, so
-        # re-saving an "on" company never sends its open sockets back to polling.
-        if created or (now_on and not was_on):
+        # `changed_at` starts the 60 s wait of a switch-on (X-07) only when the company really goes from off to on
+        # (whatever the mode: "on", or "default" while the default is on), so re-saving an "on" company never sends its
+        # open sockets back to polling. A new row that doesn't turn the company on is stamped one wait in the past.
+        if now_on and not was_on:
             row.changed_at = timezone.now()
+        elif created:
+            row.changed_at = timezone.now() - SWITCH_ON_GRACE
         row.changed_by = by if getattr(by, "pk", None) else None
         row.save()
         clear_cache(owner.pk)

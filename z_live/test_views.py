@@ -200,3 +200,32 @@ class StaffSwitchTests(LiveCase):
         self.api.credentials(HTTP_AUTHORIZATION=f"Token {self.c.owner_token}")
         self.assertEqual(self.api.patch(self.url, {"mode": "off"}, format="json").status_code, 403)
         self.assertEqual(APIClient().get(self.url).status_code, 401)
+
+
+class SwitchOnWaitTests(LiveCase):
+    """K3 review finding 3 (X-07): the 60 s wait follows any switch-on of the company, not only mode "on"."""
+
+    def test_off_to_default_while_the_default_is_on_waits_60_seconds(self) -> None:
+        switch.set_mode(self.c.owner, "off")
+        switch.set_mode(self.c.owner, "default")
+        state = switch.state_for(self.c.owner)
+        self.assertEqual((state.enabled, state.reason, state.recheck_s), (False, "company_off", 60))
+        later = timezone.now() + timedelta(seconds=61)
+        self.assertTrue(switch.state_for(self.c.owner, now=later).enabled)
+
+    def test_a_new_row_that_keeps_the_company_on_never_waits(self) -> None:
+        # The default is on: writing "on" or "default" for the first time is not a switch-on (open sockets stay).
+        switch.set_mode(self.c.owner, "on")
+        self.assertTrue(switch.state_for(self.c.owner).enabled)
+        switch.set_mode(self.other.owner, "default")
+        self.assertTrue(switch.state_for(self.other.owner).enabled)
+        # Re-saving an "on" company never restarts the wait either.
+        switch.set_mode(self.c.owner, "on")
+        self.assertTrue(switch.state_for(self.c.owner).enabled)
+
+    def test_default_off_then_on_waits(self) -> None:
+        with self.settings(ZINWE_LIVE_DEFAULT="off"):
+            switch.set_mode(self.c.owner, "default")  # a new row, still off
+            self.assertEqual(switch.state_for(self.c.owner).reason, "company_off")
+            switch.set_mode(self.c.owner, "on")
+            self.assertEqual(switch.state_for(self.c.owner).recheck_s, 60)

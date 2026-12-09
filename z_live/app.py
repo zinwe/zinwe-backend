@@ -26,6 +26,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -50,6 +51,16 @@ C_NORMAL, C_TOO_BIG, C_RESTART, C_FULL = 1000, 1009, 1012, 1013
 C_BAD_FRAME, C_AUTH, C_OFF, C_NO_AUTH, C_REPLACED, C_UPDATE, C_TOO_MANY = 4400, 4401, 4403, 4408, 4409, 4426, 4429
 
 CONTROL_TYPES = frozenset({"session.revoked", "member.closed", "company.closed", "live.off"})
+# A cursor / `after` is ASCII digits only (`str.isdigit()` also takes "²", which `int()` refuses).
+CURSOR_RE = re.compile(r"^[0-9]{1,19}$")
+
+
+def _cursor(raw: Any) -> int | None:
+    """The cursor as an int, or None when it isn't one (bools and non-ASCII digits refused)."""
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        return None
+    text = str(raw)
+    return int(text) if CURSOR_RE.match(text) else None
 
 
 def _env_float(name: str, default: float) -> float:
@@ -88,6 +99,10 @@ class Limits:
     queue_max: int = 2000
     sqlite_poll_s: float = 0.5
     pg_safety_poll_s: float = 2.0
+    control_keep_s: float = 30.0      # control rows remembered for checks that were running when they arrived
+    room_cache_max: int = 10000       # typing room answers kept at most (oldest dropped first)
+    bad_rooms_per_min: int = 5        # `bad_room` answers per socket per minute; one more -> close 4429
+    recheck_batch: int = 500          # tickets per DB job in the 10-minute recheck
 
 
 class Clock:
@@ -133,8 +148,10 @@ class Conn:
     closed: asyncio.Event = field(default_factory=asyncio.Event)
     close_code: int | None = None
     writer: asyncio.Task | None = None
+    bad_rooms: deque = field(default_factory=deque)
 
     def put(self, frame: dict[str, Any], now: float) -> bool:
+        """Queue a frame (LiveApp.put also enforces the slow-consumer cap)."""
         if self.close_code is not None:
             return False
         self.queue.put_nowait(frame)
@@ -152,6 +169,40 @@ class Stream:
     open: bool = False
     last_poll: float = -1e9
     last_answer: float | None = None
+
+
+@dataclass(eq=False)
+class Held:
+    """A long-poll being answered: a control row for its session ends it with 401/403 at once (core §3.11, §4.4)."""
+
+    subject: str
+    sid: str
+    owner_id: int
+    member_id: int | None
+    waiter: asyncio.Event | None = None
+    refusal: tuple[int, str] | None = None
+
+
+@dataclass(frozen=True)
+class Control:
+    """One control (core §3.7): a row or a `c:` NOTIFY payload, and what it closes."""
+
+    seq: int
+    at: float
+    type: str
+    subject: str
+    sids: frozenset
+    owner_id: int | None
+    member_id: int | None
+    code: int
+    reason: str
+
+    def hits(self, subject: str, sid: str, owner_id: int, member_id: int | None) -> bool:
+        if self.type == "session.revoked":
+            return subject == self.subject and sid in self.sids
+        if self.type == "member.closed":
+            return self.member_id is not None and member_id == self.member_id
+        return self.owner_id is not None and owner_id == self.owner_id  # company.closed, live.off, `c:` payload
 
 
 class LiveApp:
@@ -177,8 +228,12 @@ class LiveApp:
         self.rooms: dict[str, tuple[float, Any]] = {}
         self.deliveries: dict[int, set[int]] = {}  # member id -> admin chat line ids written to their sockets
         self.counters = {"late_gap_expired": 0, "late_filled": 0, "closed_slow": 0}
+        self.control_seq = 0
+        self.recent_controls: deque[Control] = deque()
+        self.held_polls: set[Held] = set()
         self.last_read: float | None = None
         self.last_recheck = 0.0
+        self._recheck_task: asyncio.Task | None = None
         self.listening = False
         self.wake = asyncio.Event()
         self._pump_lock = asyncio.Lock()
@@ -293,6 +348,9 @@ class LiveApp:
         for task in self._tasks:
             task.cancel()
         self._tasks = []
+        if self._recheck_task is not None:
+            self._recheck_task.cancel()
+            self._recheck_task = None
         for conn in list(self.conns):
             self.close(conn, C_RESTART, "restart", frame=False)
         await asyncio.sleep(0)
@@ -357,8 +415,8 @@ class LiveApp:
             owner_id = int(data["o"])
         except (ValueError, KeyError, TypeError):
             return
-        for conn in [c for c in self.conns if c.owner_id == owner_id]:
-            self.close(conn, C_AUTH, str(data.get("reason") or "company_closed"))
+        self._apply_control("company.closed", f"o{owner_id}", frozenset(), owner_id, None, C_AUTH,
+                            str(data.get("reason") or "company_closed"))
 
     # --- reading the outbox -------------------------------------------------------------------------------------------
 
@@ -395,6 +453,8 @@ class LiveApp:
             return len(rows) >= store.READ_LIMIT
 
     def route(self, rows: list[Any], late: set[int] = frozenset()) -> None:  # type: ignore[assignment]
+        """Each row to its subject's sockets whose ticket is of the row's company (a member who moved to another
+        company keeps their `m<id>`, L53), and wakes the subject's held polls."""
         now = self.clock.monotonic()
         by_subject: dict[str, list[Any]] = {}
         for row in rows:
@@ -408,12 +468,26 @@ class LiveApp:
                 self.late_fills.setdefault(row.recipient, deque()).append((now, row))
         for subject, subject_rows in by_subject.items():
             for conn in list(self.by_subject.get(subject, ())):
+                mine = [r for r in subject_rows if r.owner_id == conn.owner_id]
+                if not mine:
+                    continue
                 if conn.replaying:
-                    conn.pending.extend(subject_rows)
+                    conn.pending.extend(mine)
                 else:
-                    self.write_rows(conn, subject_rows)
+                    self.write_rows(conn, mine)
             for waiter in self.waiters.get(subject, ()):
                 waiter.set()
+
+    def put(self, conn: Conn, frame: dict[str, Any], now: float) -> bool:
+        """Queue one frame. Over `queue_max` queued frames (a client that doesn't read) the socket closes 1013
+        "slow" (core §3.12), whatever the frame: `ev`, `hb`, `pong`, `typing` or `error`."""
+        if not conn.put(frame, now):
+            return False
+        if conn.queue.qsize() > self.limits.queue_max:
+            self.counters["closed_slow"] += 1
+            self.close(conn, C_FULL, "slow")
+            return False
+        return True
 
     def write_rows(self, conn: Conn, rows: list[Any]) -> None:
         """`ev` frames in id order; each cursor stops below the next row of this subject not written yet, and is
@@ -423,13 +497,9 @@ class LiveApp:
         for i, row in enumerate(rows):
             limit = rows[i + 1].id - 1 if i + 1 < len(rows) else self.watermark
             conn.cursor = max(conn.cursor, min(self.watermark, limit))
-            if not conn.put(row.frame(conn.cursor), now):
+            if not self.put(conn, row.frame(conn.cursor), now):
                 return
             self._note_delivery(conn, row)
-            if conn.queue.qsize() > self.limits.queue_max:
-                self.counters["closed_slow"] += 1
-                self.close(conn, C_FULL, "slow", frame=False)
-                return
 
     def _note_delivery(self, conn: Conn, row: Any) -> None:
         """An admin chat line written to a member's socket is "delivered" (core §3.7), batched each second. Only the
@@ -452,30 +522,50 @@ class LiveApp:
             self.rooms.pop(f"t{data['task_id']}", None)
 
     def control(self, row: Any) -> None:
-        """Control rows close sockets (core §3.7); they are never forwarded or replayed."""
+        """Control rows close sockets and end held polls (core §3.7); they are never forwarded or replayed."""
         data = row.data if isinstance(row.data, dict) else {}
         reason = str(data.get("reason") or "")
         subject = row.recipient
-        if row.type == "session.revoked":
-            sids = set(data.get("sids") or [])
-            targets = [c for c in self.by_subject.get(subject, ()) if c.sid in sids]
-            code = C_AUTH
-        elif row.type == "member.closed":
-            member_id = int(subject[1:]) if subject.startswith("m") and subject[1:].isdigit() else None
-            targets = [c for c in self.conns if member_id is not None and c.member_id == member_id]
-            code = C_AUTH
-        elif row.type == "company.closed":
-            owner_id = int(subject[1:]) if subject.startswith("o") and subject[1:].isdigit() else None
-            targets = [c for c in self.conns if owner_id is not None and c.owner_id == owner_id]
-            code = C_AUTH
-        else:  # live.off
-            owner_id = int(subject[1:]) if subject.startswith("o") and subject[1:].isdigit() else None
-            targets = [c for c in self.conns if owner_id is not None and c.owner_id == owner_id]
-            code, reason = C_OFF, reason or "live_off"
-        for conn in targets:
-            self.close(conn, code, reason or "signed_out")
-        if row.type in ("session.revoked", "member.closed", "company.closed", "live.off"):
-            self.poll_sessions.clear()  # a poll stream of a closed session is checked again at its next poll
+        number = int(subject[1:]) if subject[1:].isdigit() else None
+        member_id = number if subject.startswith("m") else None
+        owner_id = number if subject.startswith("o") else None
+        sids = frozenset(str(s) for s in (data.get("sids") or []))
+        if row.type == "live.off":
+            self._apply_control(row.type, subject, sids, owner_id, member_id, C_OFF, reason or "live_off")
+        else:
+            self._apply_control(row.type, subject, sids, owner_id, member_id, C_AUTH, reason or "signed_out")
+
+    def _apply_control(self, type: str, subject: str, sids: frozenset, owner_id: int | None, member_id: int | None,
+                       code: int, reason: str) -> None:
+        """Close the sockets it names, end their held polls, and remember it for `control_keep_s`: a session check
+        that was running when it arrived (handshake, poll) tests against it before letting the client in."""
+        self.control_seq += 1
+        rule = Control(self.control_seq, self.clock.monotonic(), type, subject, sids, owner_id, member_id, code,
+                       reason)
+        self.recent_controls.append(rule)
+        if type in ("session.revoked", "member.closed"):
+            candidates = list(self.by_subject.get(subject, ()))
+        else:
+            candidates = list(self.conns)
+        for conn in candidates:
+            if rule.hits(conn.subject, conn.sid, conn.owner_id, conn.member_id):
+                self.close(conn, code, reason)
+        for held in list(self.held_polls):
+            if held.refusal is None and rule.hits(held.subject, held.sid, held.owner_id, held.member_id):
+                held.refusal = (code, reason)
+                if held.waiter is not None:
+                    held.waiter.set()
+        self.poll_sessions.clear()  # a poll stream of a closed session is checked again at its next poll
+
+    def control_hit(self, since: int, subject: str, sid: str, owner_id: int, member_id: int | None) \
+            -> tuple[int, str] | None:
+        """(code, reason) of a control that arrived after `since` (a `control_seq`) and names this session."""
+        for rule in reversed(self.recent_controls):
+            if rule.seq <= since:
+                break
+            if rule.hits(subject, sid, owner_id, member_id):
+                return rule.code, rule.reason
+        return None
 
     # --- the timer ----------------------------------------------------------------------------------------------------
 
@@ -487,10 +577,15 @@ class LiveApp:
         for conn in list(self.conns):
             if not conn.replaying and now - conn.last_sent >= self.limits.heartbeat_s:
                 conn.cursor = max(conn.cursor, self.watermark)
-                conn.put({"t": "hb", "cursor": str(conn.cursor), "server_time": server_time}, now)
+                self.put(conn, {"t": "hb", "cursor": str(conn.cursor), "server_time": server_time}, now)
         for n, until in list(self.used_nonces.items()):
             if until <= now:
                 del self.used_nonces[n]
+        for room, (until, _found) in list(self.rooms.items()):
+            if until <= now:
+                del self.rooms[room]
+        while self.recent_controls and now - self.recent_controls[0].at > self.limits.control_keep_s:
+            self.recent_controls.popleft()
         for subject, fills in list(self.late_fills.items()):
             while fills and now - fills[0][0] > self.limits.poll_memory_s:
                 fills.popleft()
@@ -500,9 +595,11 @@ class LiveApp:
             if not stream.open and now - stream.last_poll > self.limits.poll_memory_s:
                 del self.streams[stream_id]
         await self.flush_deliveries()
-        if now - self.last_recheck >= self.limits.recheck_s:
+        if now - self.last_recheck >= self.limits.recheck_s and (self._recheck_task is None
+                                                                  or self._recheck_task.done()):
+            # Its own task: the heartbeats and clean-up above never wait for it.
             self.last_recheck = now
-            await self.recheck()
+            self._recheck_task = asyncio.ensure_future(self._recheck_logged())
 
     async def flush_deliveries(self) -> None:
         from . import store
@@ -514,25 +611,40 @@ class LiveApp:
             except Exception:  # noqa: BLE001 -- the PC's next poll marks them anyway
                 logger.exception("live: delivery marks failed")
 
+    async def _recheck_logged(self) -> None:
+        try:
+            await self.recheck()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 -- the next recheck tries again
+            logger.exception("live: recheck failed")
+
     async def recheck(self) -> None:
-        """Every open socket's session, switch and plan (core §3.15): the safety net for a missed control row."""
+        """Every open socket's session, switch and plan (core §3.15): the safety net for a missed control row.
+        Batched (one query per ticket kind, the switch once per company), `recheck_batch` sockets per DB job so other
+        jobs (replays, handshakes) get the DB threads in between."""
         from . import store
 
         conns = [c for c in self.conns if c.close_code is None]
-        if not conns:
-            return
-        refusals = await self.db(store.check_many, [c.ticket for c in conns])
-        for conn, refusal in zip(conns, refusals):
-            if refusal is not None:
-                self.close(conn, refusal.code, refusal.reason)
+        size = max(1, self.limits.recheck_batch)
+        for start in range(0, len(conns), size):
+            batch = conns[start:start + size]
+            refusals = await self.db(store.check_many, [c.ticket for c in batch])
+            for conn, refusal in zip(batch, refusals):
+                if refusal is not None:
+                    self.close(conn, refusal.code, refusal.reason)
         self.poll_sessions.clear()
 
     # --- sockets ------------------------------------------------------------------------------------------------------
 
     def close(self, conn: Conn, code: int, reason: str, frame: bool = True) -> None:
-        """`closing` (when the client should know why), then the close; the writer sends both in order."""
+        """`closing` (when the client should know why), then the close; the writer sends both next. Frames still
+        queued are dropped first (the client resumes from its cursor), so a slow or revoked socket gets its close
+        code without waiting behind its backlog."""
         if conn.close_code is not None:
             return
+        while not conn.queue.empty():
+            conn.queue.get_nowait()
         if frame:
             conn.queue.put_nowait({"t": "closing", "code": code, "reason": reason})
         conn.close_code = code
@@ -616,10 +728,17 @@ class LiveApp:
         self.by_ip[ip] = self.by_ip.get(ip, 0) + 1
         conn: Conn | None = None
         try:
-            conn = await self._handshake(ip, receive, send)
-            if conn is None:
+            found = await self._handshake(ip, receive, send)
+            if found is None:
                 return
-            await self._read_frames(conn, receive)
+            conn, cursor = found
+            try:
+                await self._open(conn, cursor)
+            except Exception:  # noqa: BLE001 -- e.g. a DB error in the replay: never leave a half-open socket behind
+                logger.exception("live: socket start failed")
+                self.close(conn, C_FULL, "try_again")
+            if conn.close_code is None:
+                await self._read_frames(conn, receive)
         finally:
             self.by_ip[ip] -= 1
             if self.by_ip[ip] <= 0:
@@ -627,8 +746,8 @@ class LiveApp:
             if conn is not None:
                 if conn.close_code is None:
                     conn.close_code = C_NORMAL
-                    self._forget(conn)
                     conn.queue.put_nowait(_CLOSE)
+                self._forget(conn)  # also when `close` ran: forgetting twice is a no-op
                 if conn.writer is not None:
                     try:
                         await asyncio.wait_for(asyncio.shield(conn.writer), 1)
@@ -640,7 +759,9 @@ class LiveApp:
             await send({"type": "websocket.send", "text": _dumps({"t": "closing", "code": code, "reason": reason})})
         await send({"type": "websocket.close", "code": code})
 
-    async def _handshake(self, ip: str, receive: Receive, send: Send) -> Conn | None:
+    async def _handshake(self, ip: str, receive: Receive, send: Send) -> tuple[Conn, int | None] | None:
+        """The `auth` frame, the ticket and the session check (core §3.4). Returns the socket, not admitted yet, and
+        its cursor; or None after refusing it."""
         from . import store
 
         try:
@@ -666,11 +787,14 @@ class LiveApp:
             await self._refuse(send, C_BAD_FRAME)
             return None
         cursor_raw = frame.get("cursor")
-        if cursor_raw is not None and not (isinstance(cursor_raw, (str, int)) and str(cursor_raw).isdigit()):
+        cursor = _cursor(cursor_raw) if cursor_raw is not None else None
+        if cursor_raw is not None and cursor is None:
             await self._refuse(send, C_BAD_FRAME)
             return None
         data = tickets.read(frame.get("ticket"), tickets.SOCKET_MAX_AGE)
-        if data is None:
+        if data is None or tickets.is_renewed(data):
+            # A long-poll's `next_ticket` is renewed by z_live without the ticket view's throttle and consent gate:
+            # it serves its poll stream only, never a socket (a socket starts from a Django ticket).
             await self._refuse(send, C_AUTH, "bad_ticket")
             return None
         now = self.clock.monotonic()
@@ -678,31 +802,57 @@ class LiveApp:
             await self._refuse(send, C_AUTH, "ticket_used")
             return None
         self.used_nonces[data["n"]] = now + self.limits.nonce_keep_s
+        since = self.control_seq
         refusal = await self.db(store.check, data)
-        if refusal is not None:
-            await self._refuse(send, refusal.code, refusal.reason)
+        hit = None if refusal is not None else self.control_hit(since, data["s"], data["sid"], data["o"],
+                                                                data.get("m"))
+        if refusal is not None or hit is not None:
+            code, reason = (refusal.code, refusal.reason) if refusal is not None else hit  # type: ignore[misc]
+            await self._refuse(send, code, reason)
             return None
         conn = Conn(send=send, ip=ip, ticket=data, opened=now, subject=data["s"], sid=data["sid"],
                     owner_id=data["o"], member_id=data.get("m"))
+        return conn, cursor
+
+    async def _open(self, conn: Conn, cursor: int | None) -> None:
+        """Admit (no await between the session check and this, so no control row is missed), start the writer, then
+        `ready`, the replay and `synced`."""
         self._admit(conn)
         conn.writer = asyncio.ensure_future(self._writer(conn))
-        cursor = int(cursor_raw) if cursor_raw is not None else None
+        now = self.clock.monotonic()
         conn.cursor = cursor if cursor is not None else 0
-        conn.put({"t": "ready", "subject": conn.subject, "cursor": str(cursor if cursor is not None else
-                                                                        self.watermark),
-                  "heartbeat_s": int(self.limits.heartbeat_s), "server_time": _iso(self.clock.now())}, now)
+        self.put(conn, {"t": "ready", "subject": conn.subject,
+                        "cursor": str(cursor if cursor is not None else self.watermark),
+                        "heartbeat_s": int(self.limits.heartbeat_s), "server_time": _iso(self.clock.now())}, now)
         await self.replay(conn, cursor)
-        return conn
 
     def _admit(self, conn: Conn) -> None:
-        """Register, closing the subject's oldest socket with 4409 when it is over its limit (core §3.12)."""
-        cap = self.limits.sockets_owner if conn.subject.startswith("o") else self.limits.sockets_member
-        peers = self.by_subject.setdefault(conn.subject, [])
-        while len(peers) >= cap:
-            self.close(peers[0], C_REPLACED, "replaced")
-            peers = self.by_subject.setdefault(conn.subject, [])
-        peers.append(conn)
+        """Register. Over the subject's limit (sockets + poll streams, core §3.11, §3.12): forget the oldest idle
+        poll stream first, else close the oldest socket with 4409, else stop counting the oldest held poll."""
+        self._make_room(conn.subject, for_socket=True)
+        self.by_subject.setdefault(conn.subject, []).append(conn)
         self.conns.add(conn)
+
+    def _make_room(self, subject: str, for_socket: bool) -> bool:
+        """Free one place for a newcomer of `subject`. A new poll stream never closes a socket: with no idle stream
+        to forget it answers 429 (returns False)."""
+        cap = self._cap(subject)
+        while self._subject_count(subject) >= cap:
+            idle = [(sid, s) for sid, s in self.streams.items() if s.subject == subject and not s.open]
+            if idle:
+                del self.streams[min(idle, key=lambda item: item[1].last_poll)[0]]
+                continue
+            if not for_socket:
+                return False
+            peers = self.by_subject.get(subject)
+            if peers:
+                self.close(peers[0], C_REPLACED, "replaced")
+                continue
+            held = [(sid, s) for sid, s in self.streams.items() if s.subject == subject]
+            if not held:
+                break
+            del self.streams[min(held, key=lambda item: item[1].last_poll)[0]]
+        return True
 
     async def replay(self, conn: Conn, cursor: int | None) -> None:
         """Replay from the client's cursor, then `synced` (or `resync`), then the rows routed meanwhile."""
@@ -712,25 +862,29 @@ class LiveApp:
         if cursor is None:
             conn.replaying = False
             conn.cursor = self.watermark
-            conn.put({"t": "synced", "cursor": str(conn.cursor), "replayed": 0}, now)
+            self.put(conn, {"t": "synced", "cursor": str(conn.cursor), "replayed": 0}, now)
             pending, conn.pending = conn.pending, []
             self.write_rows(conn, pending)
             return
         since = self.clock.now() - timedelta(seconds=self.limits.late_window_s)
-        result = await self.db(store.replay, conn.subject, cursor, since)
+        result = await self.db(store.replay, conn.subject, cursor, since, conn.owner_id)
         if conn.close_code is not None:
             return
         conn.replaying = False
         pending, conn.pending = conn.pending, []
         if result.resync:
             conn.cursor = max(self.watermark, 0)
-            conn.put({"t": "resync", "reason": result.resync, "cursor": str(conn.cursor)}, self.clock.monotonic())
+            self.put(conn, {"t": "resync", "reason": result.resync, "cursor": str(conn.cursor)},
+                     self.clock.monotonic())
             self.write_rows(conn, pending)
             return
         rows = sorted({r.id: r for r in [*result.rows, *pending]}.values(), key=lambda r: r.id)
         self.write_rows(conn, rows)
+        if conn.close_code is not None:
+            return
         conn.cursor = max(conn.cursor, self.watermark)
-        conn.put({"t": "synced", "cursor": str(conn.cursor), "replayed": len(result.rows)}, self.clock.monotonic())
+        self.put(conn, {"t": "synced", "cursor": str(conn.cursor), "replayed": len(result.rows)},
+                 self.clock.monotonic())
 
     async def _read_frames(self, conn: Conn, receive: Receive) -> None:
         closed = asyncio.ensure_future(conn.closed.wait())
@@ -764,23 +918,23 @@ class LiveApp:
             self.close(conn, C_TOO_MANY, "too_many_frames")
             return
         if sum(1 for t in conn.frames if now - t <= 10) > self.limits.frames_per_10s:
-            conn.put({"t": "error", "code": "rate_limited", "detail": "Too many frames; slow down."}, now)
+            self.put(conn, {"t": "error", "code": "rate_limited", "detail": "Too many frames; slow down."}, now)
             return
         try:
             body = json.loads(text) if text is not None else None
         except ValueError:
             body = None
         if not isinstance(body, dict):
-            conn.put({"t": "error", "code": "bad_frame", "detail": "Frames are JSON objects."}, now)
+            self.put(conn, {"t": "error", "code": "bad_frame", "detail": "Frames are JSON objects."}, now)
             return
         op = body.get("op")
         if op == "ping":
             n = body.get("n")
-            conn.put({"t": "pong", "n": n if isinstance(n, (int, str)) else None}, now)
+            self.put(conn, {"t": "pong", "n": n if isinstance(n, (int, str)) else None}, now)
         elif op == "typing":
             await self.typing(conn, body)
         else:
-            conn.put({"t": "error", "code": "bad_frame", "detail": "Unknown op."}, now)
+            self.put(conn, {"t": "error", "code": "bad_frame", "detail": "Unknown op."}, now)
 
     # --- typing (core §3.9): memory only ----------------------------------------------------------------------------
 
@@ -792,7 +946,10 @@ class LiveApp:
         if hit is not None and hit[0] > now:
             return hit[1]
         found = await self.db(store.room_members, room)
-        self.rooms[room] = (now + self.limits.room_cache_s, found)
+        self.rooms.pop(room, None)
+        while self.rooms and len(self.rooms) >= self.limits.room_cache_max:
+            del self.rooms[next(iter(self.rooms))]  # the oldest answer first (insertion order)
+        self.rooms[room] = (self.clock.monotonic() + self.limits.room_cache_s, found)
         return found
 
     async def typing(self, conn: Conn, body: dict[str, Any]) -> None:
@@ -801,15 +958,24 @@ class LiveApp:
         now = self.clock.monotonic()
         room, state = body.get("room"), body.get("state")
         if parse(room) is None or state not in ("on", "off"):
-            conn.put({"t": "error", "code": "bad_frame", "detail": "typing needs a room and state on/off."}, now)
+            self.put(conn, {"t": "error", "code": "bad_frame", "detail": "typing needs a room and state on/off."}, now)
             return
         if state == "on":
             last = conn.typing_on.get(room)
             if last is not None and now - last < self.limits.typing_every_s:
                 return  # extra frames dropped silently
         members = await self.room_members(room)
+        if conn.close_code is not None:
+            return
         if not members or conn.subject not in members:
-            conn.put({"t": "error", "code": "bad_room", "detail": "You can't type in that room."}, now)
+            # Each unknown room costs a DB query: a socket that keeps probing rooms is closed (core §3.12 4429).
+            conn.bad_rooms.append(now)
+            while conn.bad_rooms and now - conn.bad_rooms[0] > 60:
+                conn.bad_rooms.popleft()
+            if len(conn.bad_rooms) > self.limits.bad_rooms_per_min:
+                self.close(conn, C_TOO_MANY, "too_many_bad_rooms")
+                return
+            self.put(conn, {"t": "error", "code": "bad_room", "detail": "You can't type in that room."}, now)
             return
         if state == "on":
             conn.typing_on[room] = now
@@ -819,14 +985,12 @@ class LiveApp:
             if subject == conn.subject:
                 continue  # never to the sender's own connections
             for peer in list(self.by_subject.get(subject, ())):
-                if not peer.replaying:
-                    peer.put(out, now)
+                if not peer.replaying and peer.owner_id == conn.owner_id:
+                    self.put(peer, out, now)
 
     # --- long-poll (core §3.11) ------------------------------------------------------------------------------------
 
     async def poll(self, scope: Scope, receive: Receive, send: Send) -> None:
-        from . import store
-
         headers = _headers(scope)
         auth = headers.get("authorization", "")
         keyword, _, raw = auth.partition(" ")
@@ -835,27 +999,34 @@ class LiveApp:
             await _json(send, 401, {"code": "bad_ticket", "detail": "Get a new live ticket."})
             return
         query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
-        after_raw = (query.get("after") or [""])[0]
-        if not after_raw.isdigit():
+        after = _cursor((query.get("after") or [""])[0])
+        if after is None:
             await _json(send, 400, {"after": ["A cursor (digits) is required."]})
             return
-        after = int(after_raw)
         try:
             wait = float((query.get("wait") or ["25"])[0])
         except ValueError:
             wait = 25.0
+        if wait != wait:  # NaN
+            wait = 25.0
         wait = max(0.0, min(wait, self.limits.poll_wait_max_s))
+        # The session first: a dead session's poll never takes a place from (or kicks) a live one.
+        since = self.control_seq
+        refusal = await self._poll_session(data)
+        hit = None if refusal is not None else self.control_hit(since, data["s"], data["sid"], data["o"],
+                                                                data.get("m"))
+        if refusal is not None or hit is not None:
+            code, reason = (refusal.code, refusal.reason) if refusal is not None else hit  # type: ignore[misc]
+            await self._refused_poll(send, code, reason)
+            return
         now = self.clock.monotonic()
         stream_id = tickets.stream_of(data)
         stream = self.streams.get(stream_id)
         if stream is None:
-            if self._subject_count(data["s"]) >= self._cap(data["s"]):
-                peers = self.by_subject.get(data["s"], [])
-                if not peers:
-                    await _json(send, 429, {"code": "rate_limited", "detail": "Too many live connections.",
-                                            "retry_after": 30})
-                    return
-                self.close(peers[0], C_REPLACED, "replaced")
+            if not self._make_room(data["s"], for_socket=False):
+                await _json(send, 429, {"code": "rate_limited", "detail": "Too many live connections.",
+                                        "retry_after": 30})
+                return
             stream = self.streams[stream_id] = Stream(data["s"], data["o"], data.get("m"))
         if stream.open or now - stream.last_poll < self.limits.poll_gap_s:
             await _json(send, 429, {"code": "rate_limited", "detail": "One poll at a time, at most one a second.",
@@ -863,18 +1034,19 @@ class LiveApp:
             return
         stream.open, stream.last_poll = True, now
         try:
-            refusal = await self._poll_session(data)
-            if refusal is not None:
-                status = 401 if refusal.code == C_AUTH else 403
-                await _json(send, status, {"code": refusal.reason, "detail": "Live updates are not available."})
-                return
             answer = await self._poll_answer(stream, data, after, wait, receive)
             if answer is None:
                 return  # the client went away while held
+            if isinstance(answer, tuple):
+                await self._refused_poll(send, *answer)
+                return
             await _json(send, 200, answer)
-            stream.last_answer = self.clock.monotonic()
         finally:
             stream.open = False  # `last_poll` stays the start time: polls of a stream start >= 1 s apart
+
+    async def _refused_poll(self, send: Send, code: int, reason: str) -> None:
+        status = 401 if code == C_AUTH else 403
+        await _json(send, status, {"code": reason, "detail": "Live updates are not available."})
 
     def _cap(self, subject: str) -> int:
         return self.limits.sockets_owner if subject.startswith("o") else self.limits.sockets_member
@@ -896,44 +1068,57 @@ class LiveApp:
         return refusal
 
     async def _poll_answer(self, stream: Stream, data: dict[str, Any], after: int, wait: float,
-                           receive: Receive) -> dict[str, Any] | None:
+                           receive: Receive) -> dict[str, Any] | tuple[int, str] | None:
+        """The answer (dict), a refusal `(close code, reason)` when a control row ends the session while held, or None
+        when the client went away. `stream.last_answer` = the time just before the answer's DB read, so a gap filled
+        after that read reaches the next poll as a late fill."""
         from . import store
 
         subject = data["s"]
         late_since = None if stream.last_answer is not None else \
             self.clock.now() - timedelta(seconds=self.limits.late_window_s)
         deadline = self.clock.monotonic() + wait
+        held = Held(subject, data["sid"], data["o"], data.get("m"))
+        self.held_polls.add(held)
         gone = asyncio.ensure_future(_http_disconnected(receive))
         try:
             while True:
                 watermark = self.watermark
-                waiter = asyncio.Event()
+                waiter = held.waiter = asyncio.Event()
                 self.waiters.setdefault(subject, set()).add(waiter)
+                read_at = self.clock.monotonic()
                 try:
-                    result = await self.db(store.replay, subject, after, late_since)
+                    result = await self.db(store.replay, subject, after, late_since, stream.owner_id)
+                    if held.refusal is not None:
+                        return held.refusal
                     if result.resync:
+                        stream.last_answer = read_at
                         return self._poll_json(data, {"resync": True, "reason": result.resync,
                                                       "cursor": str(max(watermark, 0))})
                     rows = {r.id: r for r in result.rows}
                     if stream.last_answer is not None:
                         for at, row in self.late_fills.get(subject, ()):
-                            if at >= stream.last_answer:
+                            if at >= stream.last_answer and row.owner_id == stream.owner_id:
                                 rows.setdefault(row.id, row)
-                    if rows or wait <= 0:
+                    remaining = deadline - self.clock.monotonic()
+                    if rows or wait <= 0 or remaining <= 0:
+                        stream.last_answer = read_at
                         ordered = sorted(rows.values(), key=lambda r: r.id)
                         return self._poll_json(data, {"events": [r.poll_json() for r in ordered],
                                                       "cursor": str(max(watermark, after))})
-                    remaining = deadline - self.clock.monotonic()
-                    if remaining <= 0:
-                        return self._poll_json(data, {"events": [], "cursor": str(max(watermark, after))})
                     woke = asyncio.ensure_future(waiter.wait())
                     done, _ = await asyncio.wait({woke, gone}, timeout=remaining,
                                                  return_when=asyncio.FIRST_COMPLETED)
                     woke.cancel()
                     if gone in done:
                         return None
+                    if held.refusal is not None:
+                        return held.refusal
                     if woke not in done:
-                        return self._poll_json(data, {"events": [], "cursor": str(max(self.watermark, after))})
+                        # Timed out. The cursor is the watermark read before the DB read: a row routed since then has
+                        # a higher id (or filled a gap: a late fill, after `read_at`), so the next poll still gets it.
+                        stream.last_answer = read_at
+                        return self._poll_json(data, {"events": [], "cursor": str(max(watermark, after))})
                 finally:
                     waiters = self.waiters.get(subject)
                     if waiters is not None:
@@ -942,6 +1127,7 @@ class LiveApp:
                             del self.waiters[subject]
         finally:
             gone.cancel()
+            self.held_polls.discard(held)
 
     def _poll_json(self, data: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
         body["server_time"] = _iso(self.clock.now())

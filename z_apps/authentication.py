@@ -92,7 +92,7 @@ def _revoked() -> MemberAuthFailed:
     return MemberAuthFailed("session_revoked", "You were signed out. Sign in again.")
 
 
-def check_session(session: MemberSession, now: Any = None) -> None:
+def check_session(session: MemberSession, now: Any = None, access_on: bool | None = None) -> None:
     """
     The member session check (core §4.2), used by `MemberTokenAuthentication` and later by the live ticket and z_live:
     not revoked, not idle-expired, the company account active, the member active, app access on. Raises
@@ -103,6 +103,9 @@ def check_session(session: MemberSession, now: Any = None) -> None:
     A session revoked because the owner turned the app off or removed the member says so while that lasts (core §4.4
     rows 4, 5, `STATE_REVOKE_REASONS`), and `session_revoked` once it is over (app access back on only allows signing
     in again, core §4.3).
+
+    `access_on`: the member's app access when the caller already read it (z_live's batched recheck); read here
+    otherwise.
     """
     now = now or timezone.now()
     if session.revoked_at is not None and session.revoke_reason not in STATE_REVOKE_REASONS:
@@ -127,7 +130,7 @@ def check_session(session: MemberSession, now: Any = None) -> None:
     if not member.is_active:
         raise MemberAuthFailed("member_inactive", f"You're no longer on this team in Zinwe. "
                                                   f"Ask {_owner_first_name(owner)}.")
-    if not app_access_on(member.pk):
+    if not (app_access_on(member.pk) if access_on is None else access_on):
         raise MemberAuthFailed("app_access_off", f"{_owner_first_name(owner)} turned off the Zinwe app for you.")
     if session.revoked_at is not None:
         raise _revoked()

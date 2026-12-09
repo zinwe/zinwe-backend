@@ -17,6 +17,7 @@ from django.utils import timezone
 from .publish import CONTROL_TYPES
 
 REPLAY_LIMIT = 500             # core §3.8: more waiting rows -> `backlog_too_big`
+LATE_LIMIT = 1000              # late-fill rows (id <= cursor, last 10 min) read at most; more -> `backlog_too_big`
 LATE_WINDOW = timedelta(minutes=10)
 READ_LIMIT = 2000              # rows per wake-up read; the rest on the next one
 
@@ -29,6 +30,9 @@ class Row:
     at: str
     data: Any
     fetch: bool
+    # The company the row was written for. A member moved to another company (L53) keeps their `m<id>` subject, so
+    # z_live writes a row only to sockets / polls whose ticket `o` is this company.
+    owner_id: int = 0
 
     def frame(self, cursor: int) -> dict[str, Any]:
         out: dict[str, Any] = {"t": "ev", "id": str(self.id), "cursor": str(cursor), "type": self.type, "at": self.at,
@@ -49,8 +53,8 @@ def _iso(value: datetime) -> str:
 
 
 def _rows(qs: Any) -> list[Row]:
-    return [Row(r["id"], r["recipient"], r["type"], _iso(r["created_at"]), r["data"], r["fetch"])
-            for r in qs.values("id", "recipient", "type", "created_at", "data", "fetch")]
+    return [Row(r["id"], r["recipient"], r["type"], _iso(r["created_at"]), r["data"], r["fetch"], r["owner_id"])
+            for r in qs.values("id", "recipient", "type", "created_at", "data", "fetch", "owner_id")]
 
 
 def start_ids(now: datetime | None = None) -> tuple[list[int], int]:
@@ -86,11 +90,13 @@ class Replay:
     resync: str = ""   # cursor_too_old | cursor_unknown | backlog_too_big
 
 
-def replay(subject: str, cursor: int, late_since: datetime | None, limit: int = REPLAY_LIMIT) -> Replay:
+def replay(subject: str, cursor: int, late_since: datetime | None, owner_id: int, limit: int = REPLAY_LIMIT,
+           late_limit: int = LATE_LIMIT) -> Replay:
     """
-    The subject's rows with `id > cursor` (at most `limit`) plus, when `late_since` is set, its rows with
-    `id <= cursor` made since then (late fills, F-06); one list in ascending id (X-09). Control rows are never
-    replayed. Or why the cursor can't be served (core §3.8 "Resync").
+    The subject's rows of company `owner_id` with `id > cursor` (at most `limit`) plus, when `late_since` is set, its
+    rows with `id <= cursor` made since then (late fills, F-06; at most `late_limit`); one list in ascending id
+    (X-09). Control rows are never replayed. Or why the cursor can't be served (core §3.8 "Resync"). Rows of another
+    company (a member who moved, L53) are never replayed.
     """
     from .models import LiveEvent
 
@@ -100,12 +106,14 @@ def replay(subject: str, cursor: int, late_since: datetime | None, limit: int = 
         return Replay([], "cursor_unknown")
     if lo is not None and cursor < lo - 1:
         return Replay([], "cursor_too_old")
-    mine = LiveEvent.objects.filter(recipient=subject).exclude(type__in=CONTROL_TYPES)
+    mine = LiveEvent.objects.filter(recipient=subject, owner_id=owner_id).exclude(type__in=CONTROL_TYPES)
     rows = _rows(mine.filter(id__gt=cursor).order_by("id")[:limit + 1])
     if len(rows) > limit:
         return Replay([], "backlog_too_big")
     if late_since is not None:
-        late = _rows(mine.filter(id__lte=cursor, created_at__gte=late_since).order_by("id"))
+        late = _rows(mine.filter(id__lte=cursor, created_at__gte=late_since).order_by("id")[:late_limit + 1])
+        if len(late) > late_limit:
+            return Replay([], "backlog_too_big")
         rows = sorted({r.id: r for r in late + rows}.values(), key=lambda r: r.id)
     return Replay(rows)
 
@@ -117,10 +125,10 @@ def check(ticket: dict[str, Any]) -> Any:
 
 
 def check_many(tickets: list[dict[str, Any]]) -> list[Any]:
-    """The 10-minute recheck of every open socket (core §3.15)."""
-    from .sessions import check as session_check
+    """The 10-minute recheck of open sockets (core §3.15): one query per ticket kind, the switch once per company."""
+    from .sessions import check_many as session_check_many
 
-    return [session_check(t) for t in tickets]
+    return session_check_many(tickets)
 
 
 def room_members(room: str) -> dict[str, dict[str, Any]] | None:

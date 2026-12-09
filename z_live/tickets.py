@@ -78,3 +78,8 @@ def read(token: Any, max_age: int = SOCKET_MAX_AGE) -> dict[str, Any] | None:
     if not isinstance(data.get("n"), str) or not data["n"]:
         return None
     return data
+
+
+def is_renewed(data: dict[str, Any]) -> bool:
+    """A long-poll `next_ticket` (it carries its stream id `st`): good for that poll stream only, never a socket."""
+    return bool(data.get("st"))

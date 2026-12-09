@@ -21,12 +21,12 @@ from rest_framework.test import APIClient
 
 from z_apps._testing import make_session
 from z_apps.models import MemberSession
-from z_devices.models import Message
+from z_devices.models import Member, Message
 from z_devices.services import send_message
 
-from . import events, tickets
+from . import events, store, tickets
 from ._testing import LiveCase
-from .app import Clock, LiveApp, Limits
+from .app import _CLOSE, Clock, Conn, LiveApp, Limits
 from .models import LiveEvent
 
 
@@ -724,13 +724,405 @@ class PollTests(_Case):
         self.go(go)
 
     def test_a_poll_stream_counts_toward_the_subject_cap(self) -> None:
-        polls = [self.owner_ticket(), self.owner_ticket()]
+        polls = [self.owner_ticket(), self.owner_ticket(), self.owner_ticket()]
 
         async def go() -> None:
             app = await self.started(sockets_owner=1)
-            first = await Poll(app, polls[0], after=app.watermark).result()
-            self.assertEqual(first.status, 200)
+            held = Poll(app, polls[0], after=app.watermark, wait=2)
+            await settle()
+            self.assertIsNone(held.status)
             second = await Poll(app, polls[1], after=app.watermark).result()
-            self.assertEqual(second.status, 429)
+            self.assertEqual(second.status, 429)  # the place is taken by a stream that is polling now
+            self.add(self.o)
+            await app.pump()
+            self.assertEqual((await held.result()).status, 200)
+            # Now idle: a new stream takes its place (the idle one is forgotten), never a 429.
+            third = await Poll(app, polls[2], after=app.watermark).result()
+            self.assertEqual(third.status, 200)
+            self.assertEqual(app._subject_count(self.o), 1)
+
+        self.go(go)
+
+
+# --- wave 3: K3/K4 review fixes ---------------------------------------------------------------------------------------
+
+
+class SlowWS(WS):
+    """A client that never reads: every `websocket.send` waits until `release` is set."""
+
+    def __init__(self, app: LiveApp, release: asyncio.Event) -> None:
+        self.release = release
+        super().__init__(app)
+
+    async def send(self, message: dict[str, Any]) -> None:
+        if message["type"] == "websocket.send":
+            await self.release.wait()
+        await super().send(message)
+
+
+class Wave3Tests(_Case):
+    def hooked(self, before: Any = None, after: Any = None, **limits: Any) -> LiveApp:
+        """An app whose DB calls run inline, with `before(fn, args)` / `after(fn, args)` awaited around each one."""
+        async def run_db(fn: Callable[..., Any], *args: Any) -> Any:
+            if before is not None:
+                await before(fn, args)
+            out = outside_loop(fn, *args)
+            if after is not None:
+                await after(fn, args)
+            return out
+
+        return LiveApp(limits=Limits(**limits), clock=self.clock, run_db=run_db, background=False)
+
+    def revoke_row(self, subject: str, sid: str) -> store.Row:
+        return store.Row(0, subject, "session.revoked", "", {"sids": [sid], "reason": "signed_out"}, False,
+                         self.c.owner.pk)
+
+    # finding 1
+    def test_a_row_routed_while_a_timed_out_poll_resumes_is_not_lost(self) -> None:
+        ticket = self.owner_ticket()
+
+        async def go() -> None:
+            app = await self.started()
+            real_wait = asyncio.wait
+            made: list[LiveEvent] = []
+
+            async def racing_wait(fs: Any, *, timeout: Any = None, return_when: Any = asyncio.ALL_COMPLETED) -> Any:
+                done, pending = await real_wait(fs, timeout=timeout, return_when=return_when)
+                if not done and not made:
+                    made.append(self.add(self.o))
+                    await app.pump()  # routed before the timed-out poll resumes: its waiter is set, not yet done
+                return done, pending
+
+            with mock.patch.object(asyncio, "wait", racing_wait):
+                first = await Poll(app, ticket, after=app.watermark, wait=0.05).result()
+            body = first.json()
+            self.assertEqual(body["events"], [])
+            self.assertLess(int(body["cursor"]), made[0].pk)
+            self.clock.t += 1
+            nxt = await Poll(app, body["next_ticket"], after=body["cursor"]).result()
+            self.assertEqual([e["id"] for e in nxt.json()["events"]], [str(made[0].pk)])
+
+        self.go(go)
+
+    # findings 2, 14
+    def test_a_signed_out_phone_poll_never_kicks_a_live_socket(self) -> None:
+        pc = self.ticket(f"Device {self.c.device_token}")
+        session, phone_token = make_session(self.c.member)
+        phone = self.ticket(f"Member {phone_token}")
+        MemberSession.objects.filter(pk=session.pk).update(revoked_at=timezone.now(), revoke_reason="signed_out")
+
+        async def go() -> None:
+            app = await self.started(sockets_member=1)
+            ws = await self.connect(app, pc)
+            r = await Poll(app, phone, after=app.watermark).result()
+            self.assertEqual((r.status, r.json()["code"]), (401, "session_revoked"))
+            self.assertIsNone(ws.close_code)
+            self.assertEqual(app.streams, {})
+            await ws.gone()
+
+        self.go(go)
+
+    # findings 5, 14
+    def test_streams_and_sockets_share_the_cap_and_idle_streams_go_first(self) -> None:
+        pc = self.ticket(f"Device {self.c.device_token}")
+        polls = [self.karan_ticket() for _ in range(4)]
+        second_socket = self.karan_ticket()
+
+        async def go() -> None:
+            app = await self.started(sockets_member=2)
+            ws = await self.connect(app, pc)
+            self.assertEqual((await Poll(app, polls[0], after=app.watermark).result()).status, 200)
+            # Socket + an idle stream = the cap: a new stream forgets the idle one, never the socket.
+            self.assertEqual((await Poll(app, polls[1], after=app.watermark).result()).status, 200)
+            held = Poll(app, polls[2], after=app.watermark, wait=2)
+            await settle()
+            self.assertIsNone(held.status)
+            self.assertEqual(app._subject_count(self.k), 2)  # the socket + the held stream
+            # No idle stream left: a new stream is refused, the socket stays.
+            refused = await Poll(app, polls[3], after=app.watermark).result()
+            self.assertEqual((refused.status, refused.json()["retry_after"]), (429, 30))
+            self.assertIsNone(ws.close_code)
+            # A new socket replaces the oldest socket (streams count, so sockets + streams stay at the cap).
+            ws2 = await self.connect(app, second_socket)
+            await asyncio.wait_for(ws.task, 2)
+            self.assertEqual(ws.close_code, 4409)
+            self.assertEqual(ws2.kinds(), ["ready", "synced"])
+            self.assertEqual(app._subject_count(self.k), 2)
+            self.add(self.k)
+            await app.pump()
+            await held.result()
+            await ws2.gone()
+
+        self.go(go)
+
+    # finding 6
+    def test_a_gap_filled_during_a_poll_answer_reaches_the_next_poll(self) -> None:
+        base = self.add(self.k).pk
+        ticket = self.owner_ticket()
+        fired: list[bool] = []
+        holder: dict[str, LiveApp] = {}
+
+        async def after(fn: Any, args: Any) -> None:
+            if fn is store.replay and not fired:
+                fired.append(True)
+                self.clock.t += 0.5
+                self.add(self.o, id=base + 1)  # the slow transaction commits while the answer is being made
+                await holder["app"].pump()
+                self.clock.t += 0.5
+
+        async def go() -> None:
+            app = holder["app"] = self.hooked(after=after)
+            await app.start()
+            self.add(self.o, id=base + 2)
+            await app.pump()
+            self.clock.t += 6
+            await app.tick()
+            self.assertEqual(app.watermark, base + 2)  # the gap settled; the cursor passes it
+            first = (await Poll(app, ticket, after=base + 2).result()).json()
+            self.assertEqual(([e["id"] for e in first["events"]], first["cursor"]), ([str(base + 2)], str(base + 2)))
+            self.clock.t += 1
+            second = (await Poll(app, first["next_ticket"], after=first["cursor"]).result()).json()
+            self.assertEqual([e["id"] for e in second["events"]], [str(base + 1)])
+
+        self.go(go)
+
+    # findings 4, 13
+    def test_a_bad_cursor_or_a_failed_replay_leaves_nothing_behind(self) -> None:
+        tickets_ = [self.owner_ticket() for _ in range(3)]
+
+        async def go() -> None:
+            app = await self.started()
+            ws = WS(app)
+            ws.say({"op": "auth", "ticket": tickets_[0], "cursor": "\u00b2"})  # isdigit() is True, int() refuses
+            await asyncio.wait_for(ws.task, 2)
+            self.assertEqual(ws.close_code, 4400)
+            ws = WS(app)
+            ws.say({"op": "auth", "ticket": tickets_[0], "cursor": True})
+            await asyncio.wait_for(ws.task, 2)
+            self.assertEqual(ws.close_code, 4400)
+            self.assertEqual((await Poll(app, tickets_[1], after="\u00b2").result()).status, 400)
+            with mock.patch.object(store, "replay", side_effect=RuntimeError("database is locked")), \
+                    self.assertLogs("zinwe.live", "ERROR"):
+                ws = await self.connect(app, tickets_[2], cursor=app.watermark)
+                await asyncio.wait_for(ws.task, 2)
+            self.assertEqual((ws.close_code, ws.frames[-1]["reason"]), (1013, "try_again"))
+            self.assertEqual((app.conns, app.by_subject, app.by_ip), (set(), {}, {}))
+
+        self.go(go)
+
+    # finding 8
+    def test_close_drops_the_backlog_and_sends_the_close_first(self) -> None:
+        async def go() -> None:
+            app = self.make_app()
+            conn = Conn(send=None, ip="x", ticket={}, opened=0.0, subject=self.o)  # type: ignore[arg-type]
+            for i in range(3):
+                conn.queue.put_nowait({"t": "ev", "id": str(i)})
+            app.close(conn, 4401, "signed_out")
+            out = []
+            while not conn.queue.empty():
+                out.append(conn.queue.get_nowait())
+            self.assertEqual(out, [{"t": "closing", "code": 4401, "reason": "signed_out"}, _CLOSE])
+
+        self.go(go)
+
+    # findings 9, 15
+    def test_room_answers_are_capped_and_pruned_and_probing_closes_4429(self) -> None:
+        ticket = self.owner_ticket()
+
+        async def go() -> None:
+            app = await self.started(room_cache_max=2, bad_rooms_per_min=2)
+            ws = await self.connect(app, ticket)
+            for n in (1, 2, 3):
+                ws.say({"op": "typing", "room": f"g{900000 + n}", "state": "off"})
+                await settle()
+            await asyncio.wait_for(ws.task, 2)
+            self.assertEqual([e["code"] for e in ws.of("error")], ["bad_room", "bad_room"])
+            self.assertEqual((ws.close_code, ws.frames[-1]["reason"]), (4429, "too_many_bad_rooms"))
+            self.assertEqual(list(app.rooms), ["g900002", "g900003"])  # the oldest answer was dropped
+            self.clock.t += 61
+            await app.tick()
+            self.assertEqual(app.rooms, {})
+
+        self.go(go)
+
+    # findings 10, 17 (1)
+    def test_a_revoke_routed_during_the_handshake_check_is_not_missed(self) -> None:
+        karan = self.karan_ticket()
+        sid = tickets.read(karan)["sid"]
+        holder: dict[str, LiveApp] = {}
+
+        async def after(fn: Any, args: Any) -> None:
+            if fn is store.check:
+                holder["app"].control(self.revoke_row(self.k, sid))
+
+        async def go() -> None:
+            app = holder["app"] = self.hooked(after=after)
+            await app.start()
+            ws = await self.connect(app, karan)
+            await asyncio.wait_for(ws.task, 2)
+            self.assertEqual((ws.close_code, ws.frames[-1]["reason"]), (4401, "signed_out"))
+            self.assertEqual(app.conns, set())
+
+        self.go(go)
+
+    # finding 17 (2)
+    def test_a_control_row_ends_a_held_poll_at_once(self) -> None:
+        karan = self.karan_ticket()
+        sid = tickets.read(karan)["sid"]
+
+        async def go() -> None:
+            app = await self.started()
+            held = Poll(app, karan, after=app.watermark, wait=20)
+            await settle()
+            self.assertIsNone(held.status)
+            self.add(self.k, "session.revoked", {"sids": [sid], "reason": "signed_out"})
+            await app.pump()
+            await held.result()
+            self.assertEqual((held.status, held.json()["code"]), (401, "signed_out"))
+            self.assertEqual(app.held_polls, set())
+
+        self.go(go)
+
+    # findings 11, 16
+    def test_the_recheck_runs_beside_the_ticker_in_batches(self) -> None:
+        ticket = self.karan_ticket()
+        gate: dict[str, asyncio.Event] = {}
+        calls: list[int] = []
+
+        async def before(fn: Any, args: Any) -> None:
+            if fn is store.check_many:
+                calls.append(len(args[0]))
+                await gate["open"].wait()
+
+        async def go() -> None:
+            gate["open"] = asyncio.Event()
+            app = self.hooked(before=before, recheck_s=600, heartbeat_s=25)
+            await app.start()
+            ws = await self.connect(app, ticket)
+            outside_loop(lambda: MemberSession.objects.filter(member=self.c.member).update(
+                revoked_at=timezone.now(), revoke_reason="signed_out"))
+            self.clock.t += 600
+            await app.tick()  # starts the recheck and returns although the recheck waits for the DB
+            await settle()
+            self.assertFalse(app._recheck_task.done())
+            self.clock.t += 25
+            await app.tick()  # the ticker keeps going: heartbeats still go out
+            await settle()
+            self.assertEqual(len(ws.of("hb")), 2)
+            self.assertIsNone(ws.close_code)
+            gate["open"].set()
+            await asyncio.wait_for(ws.task, 2)
+            self.assertEqual((ws.close_code, ws.frames[-1]["reason"]), (4401, "session_revoked"))
+            self.assertEqual(calls, [1])
+
+        self.go(go)
+
+    def test_the_batched_check_reads_each_kind_once(self) -> None:
+        sessions = [make_session(self.c.member)[0] for _ in range(4)]
+        datas = [{"a": "member", "s": self.k, "o": self.c.owner.pk, "m": self.c.member.pk, "sid": f"s{s.pk.hex}"}
+                 for s in sessions]
+        owner = tickets.read(self.owner_ticket())
+        pc = tickets.read(self.ticket(f"Device {self.c.device_token}"))
+        from . import sessions as live_sessions
+
+        with self.assertNumQueries(7):  # sessions, app access, PCs, owners, tokens, switch, plan
+            one = live_sessions.check_many(datas[:1] + [owner, pc])
+        with self.assertNumQueries(7):  # sessions, app access, PCs, owners, tokens, switch, plan
+            many = live_sessions.check_many(datas + [owner, owner, pc, pc])
+        self.assertEqual((one, many), ([None] * 3, [None] * 8))
+        MemberSession.objects.filter(pk=sessions[1].pk).update(revoked_at=timezone.now(), revoke_reason="signed_out")
+        self.assertEqual([r.reason if r else None for r in live_sessions.check_many(datas)],
+                         [None, "session_revoked", None, None])
+
+    # finding 18
+    def test_a_client_that_never_reads_is_closed_slow(self) -> None:
+        ticket = self.owner_ticket()
+
+        async def go() -> None:
+            app = await self.started(queue_max=3)
+            release = asyncio.Event()
+            ws = SlowWS(app, release)
+            ws.auth(ticket)
+            await settle()
+            for i in range(6):
+                ws.say({"op": "ping", "n": i})  # pings only: no `ev` row ever queued
+                await settle()
+            self.assertEqual(app.counters["closed_slow"], 1)
+            self.assertEqual(app.conns, set())
+            release.set()
+            await asyncio.wait_for(ws.task, 3)
+            self.assertEqual((ws.close_code, ws.frames[-1]), (1013, {"t": "closing", "code": 1013, "reason": "slow"}))
+
+        self.go(go)
+
+    # finding 19
+    def test_late_fills_are_capped(self) -> None:
+        rows = [self.add(self.o) for _ in range(3)]
+        since = timezone.now() - timedelta(minutes=10)
+        capped = store.replay(self.o, rows[-1].pk, since, self.c.owner.pk, late_limit=2)
+        self.assertEqual((capped.rows, capped.resync), ([], "backlog_too_big"))
+        fine = store.replay(self.o, rows[-1].pk, since, self.c.owner.pk, late_limit=3)
+        self.assertEqual([r.id for r in fine.rows], [r.pk for r in rows])
+
+    # finding 20
+    def test_a_renewed_poll_ticket_never_opens_a_socket(self) -> None:
+        ticket = self.owner_ticket()
+
+        async def go() -> None:
+            app = await self.started()
+            body = (await Poll(app, ticket, after=app.watermark).result()).json()
+            ws = await self.connect(app, body["next_ticket"])
+            await asyncio.wait_for(ws.task, 2)
+            self.assertEqual((ws.close_code, ws.frames[-1]["reason"]), (4401, "bad_ticket"))
+
+        self.go(go)
+
+    def test_a_session_that_has_not_accepted_the_notice_gets_no_live(self) -> None:
+        socket_ticket, poll_ticket, later = self.karan_ticket(), self.karan_ticket(), self.karan_ticket()
+
+        async def go() -> None:
+            app = await self.started(recheck_s=600)
+            open_ws = await self.connect(app, later)
+            outside_loop(lambda: MemberSession.objects.filter(member=self.c.member).update(consent_version=""))
+            ws = await self.connect(app, socket_ticket)
+            await asyncio.wait_for(ws.task, 2)
+            self.assertEqual((ws.close_code, ws.frames[-1]["reason"]), (4401, "consent_required"))
+            r = await Poll(app, poll_ticket, after=app.watermark).result()
+            self.assertEqual((r.status, r.json()["code"]), (401, "consent_required"))
+            self.clock.t += 600  # the recheck closes a socket opened before the notice changed
+            await app.tick()
+            await asyncio.wait_for(open_ws.task, 2)
+            self.assertEqual((open_ws.close_code, open_ws.frames[-1]["reason"]), (4401, "consent_required"))
+
+        self.go(go)
+
+    # finding 12
+    def test_a_member_who_moved_never_gets_the_old_company_rows(self) -> None:
+        Member.objects.filter(pk=self.c.member.pk).update(owner=self.other.owner)
+        self.c.member.refresh_from_db()
+        _, token = make_session(self.c.member)
+        socket_ticket, poll_ticket = self.ticket(f"Member {token}"), self.ticket(f"Member {token}")
+
+        def add_for(owner: Any) -> LiveEvent:
+            return outside_loop(lambda: LiveEvent.objects.create(owner=owner, recipient=self.k, type="feed.changed",
+                                                                 data={"n": 1}))
+
+        start = self.add(self.o).pk
+        old = add_for(self.c.owner)
+        new = add_for(self.other.owner)
+
+        async def go() -> None:
+            app = await self.started()
+            ws = await self.connect(app, socket_ticket, cursor=start)
+            self.assertEqual([e["id"] for e in ws.of("ev")], [str(new.pk)])  # replay: never the old company's row
+            add_for(self.c.owner)
+            newer = add_for(self.other.owner)
+            await app.pump()
+            await settle()
+            self.assertEqual([e["id"] for e in ws.of("ev")], [str(new.pk), str(newer.pk)])
+            polled = (await Poll(app, poll_ticket, after=start).result()).json()
+            self.assertEqual([e["id"] for e in polled["events"]], [str(new.pk), str(newer.pk)])
+            self.assertNotIn(str(old.pk), [e["id"] for e in polled["events"]])
+            await ws.gone()
 
         self.go(go)

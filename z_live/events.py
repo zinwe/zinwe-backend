@@ -5,6 +5,10 @@ the change (K5: chat and admin chat; D7: tasks); never from `on_commit`.
 
 Subjects: `o<owner id>` for the owner (every browser and the Business app), `m<member id>` for a member (their PC,
 phones and member web share one stream, core §3.2). `m…` rows use the member REST shape (`route="member"`, X-12).
+
+A member's subject stays `m<id>` when staff move them to another company (L53), while their rows in the old company's
+chats and tasks stay behind. So every audience keeps only members of the object's own company (as REST does:
+`conversation__owner_id=member.owner_id`), and z_live writes a row only to tickets of the row's company.
 """
 from __future__ import annotations
 
@@ -24,19 +28,31 @@ def _iso(value: Any) -> str | None:
     return value.isoformat().replace("+00:00", "Z")
 
 
-def _members_by_subject(member_ids: Iterable[int]) -> dict[str, Any]:
+def _members_by_subject(member_ids: Iterable[int], owner_id: int) -> dict[str, Any]:
     Member = apps.get_model("z_devices", "Member")
     ids = list(dict.fromkeys(i for i in member_ids if i))
-    return {member_subject(m.pk): m for m in Member.objects.select_related("owner").filter(pk__in=ids)}
+    return {member_subject(m.pk): m
+            for m in Member.objects.select_related("owner").filter(pk__in=ids, owner_id=owner_id)}
+
+
+def _of_company(owner_id: int, member_ids: Iterable[int]) -> list[int]:
+    """The ids (order kept) of members who belong to company `owner_id` now."""
+    Member = apps.get_model("z_devices", "Member")
+    ids = list(dict.fromkeys(i for i in member_ids if i))
+    if not ids:
+        return []
+    here = set(Member.objects.filter(pk__in=ids, owner_id=owner_id).values_list("pk", flat=True))
+    return [i for i in ids if i in here]
 
 
 # --- team chat (z_chat) ------------------------------------------------------------------------------------------
 
 
 def _chat_rows(conv: Any) -> dict[str, Any]:
-    """subject -> ConversationMember row of every member still in the chat."""
+    """subject -> ConversationMember row of every member still in the chat (and still in its company, L53)."""
     return {member_subject(p.member_id): p
-            for p in conv.people.select_related("member__owner").filter(left_at__isnull=True)}
+            for p in conv.people.select_related("member__owner").filter(left_at__isnull=True,
+                                                                         member__owner_id=conv.owner_id)}
 
 
 def _chat_audience(conv: Any) -> tuple[list[str], dict[str, Any]]:
@@ -113,7 +129,7 @@ def chat_read(conv: Any, member_or_none: Any) -> int:
         row = rows.get(member_subject(member_or_none.pk))
         reader = {"kind": "member", "member_id": member_or_none.pk, "name": member_or_none.name}
         read_at = row.last_read_at if row is not None else None
-        if member_subject(member_or_none.pk) not in subjects:
+        if member_subject(member_or_none.pk) not in subjects and member_or_none.owner_id == conv.owner_id:
             subjects.append(member_subject(member_or_none.pk))
     return emit(conv.owner_id, "chat.read", subjects,
                 lambda _s: {"conversation_id": conv.pk, "reader": reader, "read_at": _iso(read_at)},
@@ -126,6 +142,8 @@ def chat_conversation_upsert(conv: Any, extra_members: Iterable[Any] = ()) -> in
 
     subjects, rows = _chat_audience(conv)
     for m in extra_members:
+        if getattr(m, "owner_id", conv.owner_id) != conv.owner_id:
+            continue
         s = member_subject(m.pk)
         if s not in subjects:
             subjects.append(s)
@@ -138,7 +156,8 @@ def chat_conversation_upsert(conv: Any, extra_members: Iterable[Any] = ()) -> in
             return {"conversation": group_json(conv, owner_request(conv.owner))}
         row = rows.get(subject)
         if row is None:
-            row = conv.people.select_related("member__owner").filter(member_id=kind[1]).first()
+            row = conv.people.select_related("member__owner").filter(member_id=kind[1],
+                                                                     member__owner_id=conv.owner_id).first()
         if row is None:
             return None
         return {"conversation": conversation_json(conv, row, row.member, member_request(row.member))}
@@ -151,7 +170,7 @@ def chat_conversation_removed(conv: Any, members: Iterable[Any], reason: str) ->
     """A group deleted, or these members removed / left. The owner gets it only when a group is deleted."""
     from z_chat.models import Conversation
 
-    subjects = [member_subject(m.pk) for m in members]
+    subjects = [member_subject(m.pk) for m in members if getattr(m, "owner_id", conv.owner_id) == conv.owner_id]
     if reason == "deleted" and conv.kind == Conversation.Kind.GROUP:
         subjects.insert(0, owner_subject(conv.owner_id))
     return emit(conv.owner_id, "chat.conversation.removed", subjects,
@@ -197,7 +216,8 @@ def _admin_audience(message: Any) -> list[str]:
     from z_devices.models import Message
 
     subjects = [owner_subject(message.owner_id)]
-    if message.member_id and message.channel != Message.Channel.EMAIL:
+    if (message.member_id and message.channel != Message.Channel.EMAIL
+            and _of_company(message.owner_id, [message.member_id])):
         subjects.append(member_subject(message.member_id))
     return subjects
 
@@ -226,6 +246,14 @@ def admin_line_updated(message: Any) -> int:
     return _admin_line("admin_chat.message.updated", message, {})
 
 
+def _read_guard(ids: list[int]) -> str:
+    """Guard (c) for `admin_chat.read`: any of these lines about a `private` personal task (one query)."""
+    from z_devices.models import Message
+
+    lines = Message.objects.filter(pk__in=ids, about_task__isnull=False).select_related("about_task")
+    return GUARD_PRIVATE_TASK_LINE if any(_is_private_task(m.about_task) for m in lines) else ""
+
+
 def admin_read(member: Any, side: str, state: str, ids: Iterable[int], at: Any = None) -> int:
     from django.utils import timezone
 
@@ -236,25 +264,26 @@ def admin_read(member: Any, side: str, state: str, ids: Iterable[int], at: Any =
     subjects = [owner_subject(member.owner_id), member_subject(member.pk)]
     return emit(member.owner_id, "admin_chat.read", subjects,
                 lambda _s: {"member_id": member.pk, "side": side, "state": state, "ids": id_list, "at": when},
-                ref=f"admin-read:{member.pk}")
+                ref=f"admin-read:{member.pk}", guard=_read_guard(id_list))
 
 
 # --- tasks (payloads: tasks.md §5, §8) -----------------------------------------------------------------------------
 
 
 def task_people_ids(task: Any) -> list[int]:
-    """Every person on the task (the legacy `Task.member` included)."""
+    """Every person on the task (the legacy `Task.member` included) who is still in the task's company (L53)."""
     ids = list(task.people.values_list("member_id", flat=True))
     if getattr(task, "member_id", None):
         ids.append(task.member_id)
-    return list(dict.fromkeys(ids))
+    return _of_company(task.owner_id, ids)
 
 
 def task_audience(task: Any, people: Iterable[int] | None = None) -> list[str]:
     """Owner (assigned; a personal task only when `owner_can_read`) + every person on the task (F-05c)."""
     subjects = [] if getattr(task, "kind", "assigned") == "personal" and getattr(task, "visibility", "") != \
         "owner_can_read" else [owner_subject(task.owner_id)]
-    return subjects + [member_subject(i) for i in (task_people_ids(task) if people is None else people)]
+    ids = task_people_ids(task) if people is None else _of_company(task.owner_id, people)
+    return subjects + [member_subject(i) for i in ids]
 
 
 def _task_guard(task: Any) -> str:
@@ -311,7 +340,7 @@ def _task_render(task: Any, members: dict[str, Any], build: Callable[[dict[str, 
 
 def task_upsert(task: Any, reason: str, actor: Any) -> int:
     subjects = task_audience(task)
-    members = _members_by_subject(task_people_ids(task))
+    members = _members_by_subject(task_people_ids(task), task.owner_id)
     rev = getattr(task, "rev", None)
     who = _actor_json(actor)
     render = _task_render(task, members, lambda body: {"task_id": task.pk, "rev": rev, "reason": reason,
@@ -322,7 +351,7 @@ def task_upsert(task: Any, reason: str, actor: Any) -> int:
 
 def task_removed(task: Any, members: Iterable[Any], reason: str) -> int:
     """The people who lost it (+ the owner on delete, same visibility rule)."""
-    subjects = [member_subject(getattr(m, "pk", m)) for m in members]
+    subjects = [member_subject(i) for i in _of_company(task.owner_id, [getattr(m, "pk", m) for m in members])]
     if reason == "deleted":
         subjects = [s for s in task_audience(task, people=[]) if s.startswith("o")] + subjects
     rev = getattr(task, "rev", None)

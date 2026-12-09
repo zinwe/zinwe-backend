@@ -4,6 +4,9 @@ shared by the API and the live process (which caches answers 60 s and drops them
 `task.*` events for the room).
 
 - `g<conversation id>`: a group or direct chat. The owner only for a group; a member only with an active row.
+
+A member counts only while they belong to the room's company: staff can move a member to another company (L53) and
+their old chat rows and task places stay behind.
 - `a<member id>`: the admin chat between the owner and that member: the owner of that member, and that member.
 - `t<task id>`: a task thread: the task's owner and its people. A personal task: the member, plus the owner only when
   `owner_can_read` (D3).
@@ -41,7 +44,8 @@ def members(room: str) -> dict[str, dict[str, Any]] | None:
             return None
         if conv.kind == Conversation.Kind.GROUP:
             out[f"o{conv.owner_id}"] = _owner_by(conv.owner, owner_first_name)
-        for p in conv.people.select_related("member").filter(left_at__isnull=True, member__is_active=True):
+        for p in conv.people.select_related("member").filter(left_at__isnull=True, member__is_active=True,
+                                                             member__owner_id=conv.owner_id):
             out[f"m{p.member_id}"] = _member_by(p.member)
         return out
     if kind == "a":
@@ -63,7 +67,7 @@ def members(room: str) -> dict[str, dict[str, Any]] | None:
     ids = set(task.people.values_list("member_id", flat=True))
     if task.member_id:
         ids.add(task.member_id)
-    for m in Member.objects.filter(pk__in=ids, is_active=True):
+    for m in Member.objects.filter(pk__in=ids, is_active=True, owner_id=task.owner_id):
         out[f"m{m.pk}"] = _member_by(m)
     return out
 
