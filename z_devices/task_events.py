@@ -29,7 +29,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Iterable
 
-from .models import Member, Message, Task
+from .models import Member, Message, Task, TaskPerson
 
 # The `reason` words of contract tasks 8 for the actions that have their own word.
 _REASONS = {"undone": "undone", "due_moved": "due_moved", "reassigned": "reassigned"}
@@ -67,9 +67,14 @@ def member_actor(member: Member | None) -> dict[str, Any] | None:
     return {"kind": "member", "member_id": member.pk, "name": member.name}
 
 
-def upsert(task_id: int, reason: str, actor: Any, rev_before: int | None = None) -> bool:
+def upsert(task_id: int, reason: str, actor: Any, rev_before: int | None = None,
+           added: Iterable[int] | None = None) -> bool:
     """`task.upsert` for the task as it is now. Skipped when `rev_before` is given and the rev didn't move (a no-op
-    write shows nothing new). True when it was sent (or would have been, live being on)."""
+    write shows nothing new). True when it was sent (or would have been, live being on).
+
+    `added` = the member ids a `people_changed` / `reassigned` gave the task to (only they hear "New task", BE-04).
+    Live off for the company (DECISIONS L67): only the member phone push (`events.task_push`), which never depends on
+    the live switch (core §5.2); live on: `events.task_upsert`, which queues the same push itself. Never both."""
     from z_live import events
 
     from .work_tasks import with_details
@@ -81,10 +86,21 @@ def upsert(task_id: int, reason: str, actor: Any, rev_before: int | None = None)
     if rev_before is not None and rev == rev_before:
         return False
     if not _streaming(owner_id):
+        events.task_push(Task.objects.select_related("owner").get(pk=task_id), reason, actor, added)
         return False
     task = with_details(Task.objects.filter(pk=task_id)).first()
-    events.task_upsert(task, reason, actor)
+    events.task_upsert(task, reason, actor, added)
     return True
+
+
+def people_ids(task_id: int) -> set[int]:
+    """Every person on the task now (the legacy `Task.member` included, so a pre-1.4 task's row that `_ensure_people`
+    saves during an edit is not a new person)."""
+    ids = set(TaskPerson.objects.filter(task_id=task_id).values_list("member_id", flat=True))
+    member_id = Task.objects.filter(pk=task_id).values_list("member_id", flat=True).first()
+    if member_id:
+        ids.add(member_id)
+    return ids
 
 
 def moved(task_ids: Iterable[int], quiet: Iterable[int] = ()) -> int:

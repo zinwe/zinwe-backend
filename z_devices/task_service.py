@@ -805,11 +805,19 @@ def _check_rev(task_id: int, if_rev: int | None) -> Task:
 
 def edit(actor: Actor, task_id: int, data: dict[str, Any], *, if_rev: int | None = None,
          legacy: bool = False) -> Task:
-    """PATCH; `_edit` has the rules. D7: `task.upsert` (reason `edited`) in the same transaction when it changed."""
+    """PATCH; `_edit` has the rules. D7: `task.upsert` (reason `edited`) in the same transaction when it changed. An
+    edit that changes the task's people sends `people_changed` with the added ids instead (DECISIONS L67), so only the
+    added people get "New task"."""
     with transaction.atomic():
         before = task_events.rev_of(task_id)
+        people_before = task_events.people_ids(task_id)
         task = _edit(actor, task_id, data, if_rev=if_rev, legacy=legacy)
-        task_events.upsert(task_id, "edited", actor, rev_before=before)
+        people_after = task_events.people_ids(task_id)
+        if people_after != people_before:
+            added = sorted(people_after - people_before)
+            task_events.upsert(task_id, "people_changed", actor, rev_before=before, added=added)
+        else:
+            task_events.upsert(task_id, "edited", actor, rev_before=before)
     return task
 
 

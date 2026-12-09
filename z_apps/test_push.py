@@ -31,7 +31,7 @@ from z_devices.services import deactivate_member, send_message
 from z_devices.work_time import work_zone
 from z_live import events
 
-from . import fcm, push, revoke, services, versions
+from . import fcm, member_feed, push, revoke, services, versions
 from ._testing import make_company, make_session
 from .models import AppVersionRule, MemberAppAccess, MemberSession, PushDevice, PushPrefs, PushSent
 
@@ -620,7 +620,7 @@ class RevokePushRowTests(_Case):
 
     def test_owner_tokens_and_the_staff_block(self) -> None:
         revoke.owner_tokens(self.owner, "blocked", delete_push=False)
-        self.assertIn("biz-1", self.rows())                      # path 11 keeps them …
+        self.assertIn("biz-1", self.rows())                      # the switch still keeps them …
         User.objects.filter(pk=self.owner.pk).update(is_active=False)
         reply = Message.objects.create(owner=self.owner, member=self.karan, sender="member", body="Done")
         self.committed(web_push.announce, self.owner.pk, "chat", [reply.pk])
@@ -628,6 +628,24 @@ class RevokePushRowTests(_Case):
         Token.objects.create(user=self.owner)
         revoke.owner_tokens(self.owner, "password_changed")
         self.assertNotIn("biz-1", self.rows())                   # paths 8–10
+
+    def test_a_staff_block_deletes_the_owners_push_rows_c44(self) -> None:
+        """Path 11 (core C44, DECISIONS L68): the block deletes the Business app's rows, the members' stay; after an
+        unblock nothing reaches the owner's phone until the app registers again."""
+        from z_adminapi.services import set_blocked
+
+        set_blocked(self.owner, True, reason="Payment reversed")
+        self.assertEqual(self.rows(), {"karan-phone", "priya-phone"})
+        set_blocked(self.owner, False)
+        self.owner.refresh_from_db()
+        reply = Message.objects.create(owner=self.owner, member=self.karan, sender="member", body="Done")
+        self.committed(web_push.announce, self.owner.pk, "chat", [reply.pk])
+        self.assertNotIn("tok-owner", self.tokens())
+        token = Token.objects.create(user=self.owner)           # a new sign-in registers the app again
+        r = self.api(f"Token {token.key}", BIZ).put(
+            DEVICE, {"app": "zinwe_business", "install_id": "biz-1", "fcm_token": "tok-owner"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertIn("biz-1", self.rows())
 
 
 # --- due reminders (core §5.6) -------------------------------------------------------------------------------------------
@@ -886,6 +904,125 @@ class TaskPushWithLiveOffTests(_Case):
         fcm.STUB.clear()
         self.committed(events.task_upsert, task, "action:nudge", {"kind": "owner"})  # live off: still pushed
         self.assertEqual(sorted(self.tokens()), ["tok-karan", "tok-priya"])
+
+
+class TaskEventsPushWiringTests(_Case):
+    """DECISIONS L67: be-tasks `task_events.upsert` sends the phone push with live off (`events.task_push`), the
+    upsert (which queues the same push) with live on, never both; an owner edit that changes a task's people sends
+    `people_changed` with the added ids, so only they hear "New task"."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.phones()
+        from z_devices.task_service import Actor
+
+        self.boss = Actor.for_owner(self.owner)
+
+    def make(self, *people: Member, priority: str = "normal") -> Task:
+        from z_devices import task_service
+
+        with self.captureOnCommitCallbacks(execute=True):
+            task, _ = task_service.create(self.boss, title="Ship v2", who={"member_ids": [m.pk for m in people]},
+                                          priority=priority)
+        return task
+
+    def test_live_off_an_owner_task_still_reaches_the_phones(self) -> None:
+        from z_live.models import LiveEvent
+
+        task = self.make(self.karan, self.priya)
+        self.assertEqual(sorted(self.tokens()), ["tok-karan", "tok-priya"])
+        self.assertTrue(all(m["android"]["notification"]["title"].startswith("New task from") for m in self.sent()))
+        self.assertFalse(LiveEvent.objects.exists())
+        fcm.STUB.clear()
+        push.clear_pacing()
+        from z_devices import task_service
+
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.boss, task.pk, "nudge", member_id=self.karan.pk)
+        self.assertIn("tok-karan", self.tokens())
+        self.assertFalse(LiveEvent.objects.exists())
+
+    def test_task_push_or_task_upsert_never_both(self) -> None:
+        with mock.patch.object(events, "task_upsert", wraps=events.task_upsert) as up, \
+                mock.patch.object(events, "task_push", wraps=events.task_push) as only_push:
+            self.make(self.karan)
+            self.assertEqual((up.call_count, only_push.call_count), (0, 1))  # live off: the push alone
+            with self.settings(ZINWE_LIVE_ENABLED=True, ZINWE_LIVE_DEFAULT="on"):
+                from z_live import switch
+
+                switch.clear_cache()
+                self.make(self.priya)
+                switch.clear_cache()
+            self.assertEqual((up.call_count, only_push.call_count), (1, 1))  # live on: the upsert alone
+
+    def test_live_on_the_upsert_queues_one_push_per_person(self) -> None:
+        from z_live import switch
+        from z_live.models import LiveEvent
+
+        with self.settings(ZINWE_LIVE_ENABLED=True, ZINWE_LIVE_DEFAULT="on"):
+            switch.clear_cache()
+            with mock.patch.object(member_feed, "to_members", wraps=member_feed.to_members) as sends:
+                self.make(self.karan, self.priya)
+            switch.clear_cache()
+        self.assertEqual(sends.call_count, 1)
+        self.assertTrue(LiveEvent.objects.filter(type="task.upsert").exists())
+        self.assertEqual(sorted(self.tokens()), ["tok-karan", "tok-priya"])
+
+    def edit_adding(self, task: Task, person: Member, data: dict[str, Any]) -> Task:
+        """An owner edit whose `_edit` also puts `person` on the task (no v1.7 PATCH field does that yet; this is the
+        path L67 names for when one does)."""
+        from z_devices import task_service
+        from z_devices.models import TaskPerson
+
+        real = task_service._edit
+
+        def adding(*args: Any, **kw: Any) -> Any:
+            TaskPerson.objects.create(task_id=task.pk, member=person, position=9)
+            return real(*args, **kw)
+
+        with mock.patch.object(task_service, "_edit", side_effect=adding), \
+                self.captureOnCommitCallbacks(execute=True):
+            return task_service.edit(self.boss, task.pk, data)
+
+    def test_an_edit_that_adds_people_sends_people_changed_to_the_added_only(self) -> None:
+        task = self.make(self.karan)
+        fcm.STUB.clear()
+        push.clear_pacing()
+        with mock.patch.object(events, "task_push", wraps=events.task_push) as only_push:
+            self.edit_adding(task, self.priya, {"title": "Ship v2 today"})
+        reason, added = only_push.call_args.args[1], only_push.call_args.args[3]
+        self.assertEqual((reason, list(added)), ("people_changed", [self.priya.pk]))
+        self.assertEqual(self.tokens(), ["tok-priya"])
+        self.assertTrue(self.sent()[0]["android"]["notification"]["title"].startswith("New task from"))
+
+    def test_live_on_people_changed_carries_the_added_ids_into_the_upsert(self) -> None:
+        from z_live import switch
+        from z_live.models import LiveEvent
+
+        task = self.make(self.karan)
+        fcm.STUB.clear()
+        push.clear_pacing()
+        with self.settings(ZINWE_LIVE_ENABLED=True, ZINWE_LIVE_DEFAULT="on"):
+            switch.clear_cache()
+            self.edit_adding(task, self.priya, {"title": "Ship v2 today"})
+            switch.clear_cache()
+        reasons = {r.data.get("reason") for r in LiveEvent.objects.filter(type="task.upsert")}
+        self.assertEqual(reasons, {"people_changed"})
+        self.assertEqual(self.tokens(), ["tok-priya"])
+
+    def test_a_plain_edit_stays_edited_and_a_pre_14_tasks_saved_row_is_not_a_new_person(self) -> None:
+        from z_devices import task_service
+        from z_devices.models import TaskPerson
+
+        task = self.make(self.karan)
+        TaskPerson.objects.filter(task=task).delete()  # a task made by a pre-1.4 server: only `Task.member`
+        fcm.STUB.clear()
+        with mock.patch.object(events, "task_push", wraps=events.task_push) as only_push, \
+                self.captureOnCommitCallbacks(execute=True):
+            task_service.edit(self.boss, task.pk, {"checklist": [{"title": "Draft"}]})
+        self.assertTrue(TaskPerson.objects.filter(task=task, member=self.karan).exists())  # `_ensure_people` saved it
+        self.assertEqual(only_push.call_args.args[1], "edited")
+        self.assertEqual(self.sent(), [])  # an edit pushes nothing (member_feed)
 
 
 class CorsTests(TestCase):

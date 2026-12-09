@@ -187,7 +187,7 @@ def owner_tokens(user: Any, reason: str, tokens: QuerySet | None = None, *, dele
     """
     Delete owner API tokens (paths 8–11): `tokens` (default: all of the user's). The `sid`s are computed **before** the
     delete, then one `session.revoked` control on `o<id>`. The owner's phone push rows (Business app, v2.0) go too,
-    except on a staff block (path 11 keeps them; no push is sent while the account is inactive).
+    a staff block included (path 11, core C44 / DECISIONS L68); `delete_push=False` keeps them (no caller does now).
     """
     from rest_framework.authtoken.models import Token
 

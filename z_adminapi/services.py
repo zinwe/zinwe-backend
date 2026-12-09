@@ -270,7 +270,9 @@ def set_blocked(
         if blocked:
             # Sign them out everywhere now, and close every live socket of the company (owner, PCs, phones). Member
             # sessions stay: the session check refuses them while the account is blocked, an unblock brings them back.
-            revoke.owner_tokens(user, "blocked", delete_push=False)
+            # The owner's phone push rows go too (core C44, DECISIONS L68): after an unblock their Business app gets
+            # nothing until it signs in and registers again.
+            revoke.owner_tokens(user, "blocked", delete_push=True)
             revoke.company(user, "blocked")
     actor = staff.email if staff else ""
     if blocked:
