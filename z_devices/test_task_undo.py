@@ -489,7 +489,16 @@ class UndoRaceTests(TransactionTestCase):
     """Contract 9.4 T2: a member's undo racing the owner's approve on the same task. One wins, the other is refused."""
 
     client_class = APIClient
-    setUp = TaskTestCase.setUp
+    def setUp(self) -> None:
+        # Not `setUp = TaskTestCase.setUp`: its zero-arg super() needs a TaskTestCase instance and fails here.
+        DeviceTestCase.setUp(self)
+        self.token = self.enroll().json()["device_token"]
+
+    @contextmanager
+    def captureOnCommitCallbacks(self, *, using: str = "default", execute: bool = False):  # noqa: N802
+        # TransactionTestCase commits for real, so on_commit callbacks already ran; the borrowed helpers only need the block.
+        yield []
+
     enroll = DeviceTestCase.enroll
     make = TaskTestCase.make
     create = TaskTestCase.create
