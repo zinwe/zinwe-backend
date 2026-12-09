@@ -267,6 +267,8 @@ class FileRegisterSerializer(serializers.Serializer):
     duration_s = serializers.FloatField(min_value=0, max_value=10 ** 7, required=False, allow_null=True, default=None)
     batch_id = serializers.UUIDField(required=False, allow_null=True, default=None)
     browser_id = serializers.CharField(max_length=64, required=False, allow_blank=True, allow_null=True, default=None)
+    # CHAT-04 (v1.7 D8): sent by the recorder. Needs an allowed audio type and `duration_s` of at most 2 minutes.
+    voice_note = serializers.BooleanField(required=False, default=False)
 
 
 class FilePatchSerializer(serializers.Serializer):

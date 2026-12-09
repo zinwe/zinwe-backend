@@ -57,6 +57,12 @@ AUDIO_EXTS = frozenset({"mp3", "wav", "m4a", "aac", "ogg", "oga", "opus", "flac"
 DOCUMENT_EXTS = frozenset({
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "rtf", "odt", "ods", "odp", "md",
 })
+# CHAT-04 (v1.7 D8, DECISIONS L34): a voice note is a chat file the recorder registers with `voice_note: true`. It
+# stays on the sender's device like every file (no storage change); the server checks the type and the length.
+VOICE_MIMES = frozenset({"audio/webm", "audio/ogg", "audio/mp4"})
+VOICE_MAX_SECONDS = 120  # 2 minutes (L34); `duration_s` is stored rounded, so 120.4 s passes and 120.5 s does not
+# Containers that hold sound or pictures: with an `audio/*` type from the allow-list they are audio, not video.
+AUDIO_CONTAINER_EXTS = frozenset({"webm", "mp4", "ogg"})
 RISKY_EXTS = frozenset({
     "exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta", "lnk", "reg", "jar",
     "appx", "msix",
@@ -81,6 +87,9 @@ BAD_THUMB = "The preview must be a JPEG or WebP picture of up to 40 KB."
 BAD_SHA = "A SHA-256 is 64 hex characters."
 SHA_CHANGED = "The file changed. Share it again."
 BAD_BROWSER = "Not a valid browser id."
+VOICE_BAD_TYPE = "A voice note is WebM, Ogg or MP4 audio."
+VOICE_NO_LENGTH = "Say how long the voice note is."
+VOICE_TOO_LONG = "A voice note can be up to 2 minutes."
 
 OWNER_ROUTE = "/api/chat/files/{id}/"
 DEVICE_ROUTE = "/api/devices/chat/files/{id}/"
@@ -134,11 +143,31 @@ def is_risky(name: str) -> bool:
     return extension(name) in RISKY_EXTS
 
 
+def base_mime(mime: str) -> str:
+    """The type without its parameters, lower case: "audio/webm;codecs=opus" -> "audio/webm"."""
+    return (mime or "").split(";", 1)[0].strip().lower()
+
+
+def voice_note_duration(mime: str, duration: Any) -> int:
+    """CHAT-04: the checks a voice note's registration gets (type on the allow-list, a length of at most 2 minutes);
+    returns the stored length in whole seconds (at least 1)."""
+    if base_mime(mime) not in VOICE_MIMES:
+        raise FileRefused(VOICE_BAD_TYPE, field="mime")
+    if duration is None or duration <= 0:
+        raise FileRefused(VOICE_NO_LENGTH, field="duration_s")
+    seconds = int(round(duration))
+    if seconds > VOICE_MAX_SECONDS:
+        raise FileRefused(VOICE_TOO_LONG, field="duration_s")
+    return max(seconds, 1)
+
+
 def kind_for(name: str, mime: str = "") -> str:
     """image | video | audio | document | file, from the extension first, then the claimed type. A program is a file."""
     ext = extension(name)
     if ext in RISKY_EXTS:
         return ChatFile.Kind.FILE
+    if ext in AUDIO_CONTAINER_EXTS and base_mime(mime) in VOICE_MIMES:
+        return ChatFile.Kind.AUDIO  # a recorded voice note ("Voice note.webm", audio/webm;codecs=opus)
     for exts, kind in ((IMAGE_EXTS, ChatFile.Kind.IMAGE), (VIDEO_EXTS, ChatFile.Kind.VIDEO),
                        (AUDIO_EXTS, ChatFile.Kind.AUDIO), (DOCUMENT_EXTS, ChatFile.Kind.DOCUMENT)):
         if ext in exts:
@@ -267,12 +296,16 @@ def register(owner_id: int, by_member_id: int | None, holder: str, max_mb: int, 
     name = safe_name(data.get("name"))
     mime = (data.get("mime") or "")[:100]
     duration = data.get("duration_s")
+    seconds = int(round(duration)) if duration is not None else None
+    kind = kind_for(name, mime)
+    if data.get("voice_note"):  # CHAT-04: always audio, whatever the name says
+        seconds, kind = voice_note_duration(mime, duration), ChatFile.Kind.AUDIO
     now = timezone.now()
     return ChatFile.objects.create(
         id=uuid.uuid4(), owner_id=owner_id, by_member_id=by_member_id, name=name, mime=mime, size=size, sha256=sha,
-        kind=kind_for(name, mime), holder=holder, local_ref=data["local_ref"], thumb=thumb,
+        kind=kind, holder=holder, local_ref=data["local_ref"], thumb=thumb,
         width=data.get("width"), height=data.get("height"),
-        duration_s=int(round(duration)) if duration is not None else None,
+        duration_s=seconds,
         batch_id=data.get("batch_id"), created_at=now, expires_at=now + timedelta(days=FILE_KEEP_DAYS),
     )
 

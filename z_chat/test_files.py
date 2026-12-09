@@ -244,6 +244,81 @@ class RegisterTests(FileCase):
         self.assertEqual(self.register(token=self.karan_token).status_code, 404)
 
 
+class VoiceNoteTests(FileCase):
+    """CHAT-04 (v1.7 D8, DECISIONS L34): a voice note is a file registration with `voice_note: true`. Only
+    `audio/webm`, `audio/ogg`, `audio/mp4`; `duration_s` required, at most 2 minutes; always kind audio; it stays on
+    the sender's device like any file (no storage change)."""
+
+    def voice(self, token: str | None = None, **extra: Any) -> Any:
+        extra.setdefault("mime", "audio/webm;codecs=opus")
+        extra.setdefault("duration_s", 14.6)
+        return self.register("Voice note.webm", 61234, token=token, voice_note=True, **extra)
+
+    def test_a_voice_note_from_the_browser_and_a_pc(self) -> None:
+        r = self.voice()
+        self.assertEqual(r.status_code, 201, r.content)
+        f = r.json()
+        self.assertEqual(set(f), FILE_KEYS)  # no new key: a voice note is an audio file with a length
+        self.assertEqual((f["kind"], f["duration_s"], f["mime"]), ("audio", 15, "audio/webm;codecs=opus"))
+        row = ChatFile.objects.get(pk=f["id"])
+        self.assertEqual((row.kind, row.duration_s, row.holder), ("audio", 15, f"b{self.owner.id}.{BROWSER}"))
+        self.assertFalse(hasattr(settings, "CHAT_FILES_ROOT"))  # still only a record: the bytes stay with the sender
+        for mime, name in (("audio/ogg", "Voice note.ogg"), ("audio/mp4", "Voice note.m4a"), ("AUDIO/MP4", "v.mp4")):
+            g = self.registered(name, 9000, token=self.karan_token, voice_note=True, mime=mime, duration_s=3)
+            self.assertEqual((g["kind"], g["duration_s"]), ("audio", 3), mime)
+
+    def test_only_the_three_audio_types(self) -> None:
+        bad = {"mime": ["A voice note is WebM, Ogg or MP4 audio."]}
+        for mime in ("video/webm", "audio/mpeg", "audio/wav", "", "application/octet-stream", "audio/webmx"):
+            r = self.voice(mime=mime)
+            self.assertEqual((r.status_code, r.json()), (400, bad), mime)
+        self.assertFalse(ChatFile.objects.exists())
+
+    def test_the_length_is_required_and_at_most_two_minutes(self) -> None:
+        none = {"duration_s": ["Say how long the voice note is."]}
+        long = {"duration_s": ["A voice note can be up to 2 minutes."]}
+        self.assertEqual(self.voice(duration_s=None).json(), none)
+        self.assertEqual(self.voice(duration_s=0).json(), none)
+        body = {"name": "Voice note.webm", "size": 10, "mime": "audio/webm", "local_ref": "C:\\v.webm",
+                "browser_id": BROWSER, "voice_note": True}
+        self.as_owner()
+        self.assertEqual(self.client.post(OWNER_FILES, body, format="json").json(), none)  # left out
+        self.assertEqual(self.voice(duration_s=120.6).json(), long)
+        self.assertEqual(self.voice(duration_s=600).json(), long)
+        self.assertEqual(self.voice(duration_s=120).json()["duration_s"], 120)
+        self.assertEqual(self.voice(duration_s=120.4).json()["duration_s"], 120)
+        self.assertEqual(self.voice(duration_s=0.3).json()["duration_s"], 1)  # a blip still says 0:01
+
+    def test_a_voice_note_goes_in_a_line_and_follows_the_plan_size_and_sharing_switch(self) -> None:
+        g = self.make_group()
+        line = self.group_file_line(g, body="", name="Voice note.webm", size=61234, voice_note=True,
+                                    mime="audio/webm", duration_s=14.6)
+        self.assertEqual((line["file"]["kind"], line["file"]["duration_s"]), ("audio", 15))
+        r = self.register("Voice note.webm", 10 ** 12, voice_note=True, mime="audio/webm", duration_s=10)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("size", r.json())  # the plan's file limit still applies
+        self.as_owner()
+        self.client.patch("/api/chat/settings/", {"allow_files": False}, format="json")
+        self.assertEqual(self.voice().status_code, 403)  # the owner's file sharing switch covers voice notes
+
+    def test_without_the_flag_nothing_changes_but_recorded_audio_is_audio(self) -> None:
+        clip = self.registered("clip.webm", 9000, mime="video/webm", duration_s=200)
+        self.assertEqual((clip["kind"], clip["duration_s"]), ("video", 200))  # a long video is fine
+        sound = self.registered("memo.webm", 9000, mime="audio/webm", duration_s=200)
+        self.assertEqual((sound["kind"], sound["duration_s"]), ("audio", 200))  # not a voice note: no 2 min cap
+        self.assertEqual(self.registered("song.mp3", 9000, mime="audio/mpeg")["kind"], "audio")
+        self.assertEqual(self.registered("film.mp4", 9000, mime="video/mp4")["kind"], "video")
+        self.assertEqual(self.registered("film.mp4", 9000, mime="")["kind"], "video")
+
+    def test_kind_for_and_base_mime(self) -> None:
+        from z_chat import files
+
+        self.assertEqual(files.base_mime(" Audio/WebM ; codecs=opus"), "audio/webm")
+        self.assertEqual(files.kind_for("Voice note.webm", "audio/webm;codecs=opus"), "audio")
+        self.assertEqual(files.kind_for("Voice note.mp4", "audio/mp4"), "audio")
+        self.assertEqual(files.kind_for("run.exe", "audio/webm"), "file")  # a program never becomes audio
+
+
 class AttachTests(FileCase):
     def test_owner_group_line_old_and_new_shape(self) -> None:
         g = self.make_group()
