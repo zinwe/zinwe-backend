@@ -358,17 +358,30 @@ class FrozenMoveTests(ApiCase):
                           for m in Message.objects.select_related("about_task")))
         return out
 
+    @staticmethod
+    def clock(start: datetime) -> Any:
+        """
+        Finding be-int17 #2: both scenarios run on the same made-up clock (a start, then 1 ms more per call), so every
+        stamp and every auto_now field gets the same value in both runs. With the real clock the two runs started a
+        moment apart and a time could round to the other side of a second (382249 vs 382248), a flaky failure.
+        """
+        ticks = iter(range(10 ** 9))
+        return mock.patch("django.utils.timezone.now", side_effect=lambda: start + timedelta(milliseconds=next(ticks)))
+
     def run_both(self) -> tuple[dict[str, Any], dict[str, Any]]:
         from django.apps import apps
         from django.db import transaction
 
         from .migrations import _todo_move_0035 as frozen
 
+        start = timezone.now().replace(microsecond=0)
         sid = transaction.savepoint()
-        live_side = self.scenario(lambda now: move_todos(now=now))
+        with self.clock(start):
+            live_side = self.scenario(lambda now: move_todos(now=now))
         transaction.savepoint_rollback(sid)
         self.assertFalse(Task.objects.exists())
-        frozen_side = self.scenario(lambda now: frozen.move_todos(frozen.Models.historical(apps), now=now))
+        with self.clock(start):
+            frozen_side = self.scenario(lambda now: frozen.move_todos(frozen.Models.historical(apps), now=now))
         return live_side, frozen_side
 
     def test_frozen_and_live_move_give_the_same_rows_l61(self) -> None:
@@ -387,13 +400,14 @@ class FrozenMoveTests(ApiCase):
 
     @staticmethod
     def normal(value: Any, now: datetime) -> Any:
-        """Times relative to the scenario's start (the two runs start a moment apart); owner/member ids are the same."""
+        """Times relative to the scenario's start (both runs share one made-up clock, so these are exact); owner/member
+        ids are the same."""
         if isinstance(value, dict):
             return {k: FrozenMoveTests.normal(v, now) for k, v in value.items()}
         if isinstance(value, (list, tuple)):
             return type(value)(FrozenMoveTests.normal(v, now) for v in value)
         if isinstance(value, datetime):
-            return round((value - now).total_seconds())
+            return (value - now).total_seconds()
         return value
 
     def test_files_on_moved_tasks_block_the_reverse(self) -> None:
