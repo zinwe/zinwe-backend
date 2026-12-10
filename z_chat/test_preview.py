@@ -118,6 +118,25 @@ class ParseTests(TestCase):
         for a in private:
             self.assertFalse(preview.is_public(ipaddress.ip_address(a)), a)
 
+    def test_hosts_written_as_numbers_are_judged_as_the_address_they_mean(self) -> None:
+        """Finding be-int17 #12: decimal / octal / hex / short forms never reach the resolver; no glibc reliance."""
+        for url in ("http://2130706433/", "http://0177.0.0.1/", "http://0x7f.1/", "http://0x7f000001/",
+                    "http://127.1/", "http://017700000001/", "http://0xa9.0xfe.0xa9.0xfe/", "http://167772161/",
+                    "http://0/", "http://0x7F.0.0.1./"):
+            with self.assertRaises(preview._Stop, msg=url) as ctx:
+                preview.parse(url)
+            self.assertEqual(ctx.exception.answer.status, 422, url)
+        self.assertEqual(preview.parse("http://0x08080808/").host, "8.8.8.8")
+        self.assertEqual(preview.parse("http://134744072/a").url, "http://8.8.8.8/a")
+        self.assertEqual(preview.parse("http://8.8.8.8/").host, "8.8.8.8")
+        for url in ("http://1.2.3.4.5/", "http://0x7g.1/", "http://256.1.1.1/", "http://example.123/",
+                    "http://09.1.1.1/", "http://1.16777216/"):
+            with self.assertRaises(preview._Stop, msg=url) as ctx:
+                preview.parse(url)
+            self.assertEqual(ctx.exception.answer.status, 400, url)
+        self.assertEqual(preview.parse("https://web3.example/").host, "web3.example")  # a name with digits is a name
+        self.assertEqual(preview.parse("https://1password.com/").host, "1password.com")
+
     def test_the_real_open_never_runs_in_tests(self) -> None:
         with self.assertRaisesMessage(RuntimeError, "tried the network"):
             preview._open(preview.parse("https://example.com/"), "93.184.216.34", 0, 10)
@@ -151,6 +170,15 @@ class GuardTests(_Case):
         self.assertNotIn("inside.example", [o[0] for o in self.web.opened])
         self.web.site("short3.example", **{"/x": _Reply(302, {"location": "gopher://example.com/"})})
         self.assertEqual(self.card("https://short3.example/x").status, 422)  # the link was fine, its target isn't
+
+    def test_a_redirect_to_a_number_host_or_an_ipv6_with_a_private_ipv4_inside_is_refused(self) -> None:
+        """Finding be-int17 #12: each hop is parsed again, so these never get a connection."""
+        for i, location in enumerate(("http://2130706433/", "http://0177.0.0.1:8080/", "http://[::ffff:127.0.0.1]/",
+                                      "http://[::ffff:a9fe:a9fe]/latest/", "http://[2002:a00:1::]/",
+                                      "https://[64:ff9b::a00:1]/")):
+            self.web.site(f"hop{i}.example", **{"/x": _Reply(302, {"location": location})})
+            self.assertEqual(self.card(f"https://hop{i}.example/x").status, 422, location)
+        self.assertEqual({o[0] for o in self.web.opened}, {f"hop{i}.example" for i in range(6)})
 
     def test_redirects_are_followed_three_times_at_most(self) -> None:
         self.web.site("a.example", **{"/": _Reply(301, {"location": "https://b.example/start"})})
@@ -238,6 +266,71 @@ class CardTests(_Case):
             self.assertEqual((answer.status, answer.retry_after), (status, retry), path)
         self.assertEqual(self.card("https://nowhere.example/").status, 404)  # the name doesn't exist
 
+    def test_tls_errors_a_bad_certificate_is_no_card_a_dropped_handshake_is_ask_later(self) -> None:
+        """Finding be-int17 #6: only a TLS failure that is the site's own (certificate, no TLS spoken) is cached."""
+        import ssl
+
+        wrong_version = ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number")
+        wrong_version.reason = "WRONG_VERSION_NUMBER"
+        odd = ssl.SSLError(1, "[SSL] something else")
+        odd.reason = "BAD_RECORD_MAC"
+        self.web.site("t.example", **{
+            "/cert": ssl.SSLCertVerificationError(1, "certificate verify failed"),
+            "/plain": wrong_version,
+            "/eof": ssl.SSLEOFError(8, "EOF occurred in violation of protocol"),
+            "/zero": ssl.SSLZeroReturnError(6, "TLS/SSL connection has been closed"),
+            "/syscall": ssl.SSLSyscallError(5, "reset"),
+            "/odd": odd,
+        })
+        cases = {"/cert": (422, None), "/plain": (422, None), "/eof": (502, 60), "/zero": (502, 60),
+                 "/syscall": (502, 60), "/odd": (502, 60)}
+        for path, (status, retry) in cases.items():
+            for _ in range(2):
+                answer = self.card(f"https://t.example{path}")
+                self.assertEqual((answer.status, answer.retry_after), (status, retry), path)
+            opened = sum(1 for o in self.web.opened if o[1] == path)
+            self.assertEqual(opened, 1 if status == 422 else 2, path)  # a no-card answer is cached, ask-later is not
+
+    def test_a_name_lookup_that_never_answers_is_cut_at_the_deadline(self) -> None:
+        """Finding be-int17 #1/#9: `getaddrinfo` has no timeout; the lookup is abandoned at the deadline (504)."""
+        import threading
+        import time
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def stuck(host: str, port: int) -> list[str]:
+            release.wait(10)
+            return ["93.184.216.34"]
+
+        with mock.patch.object(preview, "_resolve", side_effect=stuck), mock.patch.object(preview, "TIMEOUT_S", 0.3):
+            start = time.monotonic()
+            answer = self.card("https://hangs.example/")
+            took = time.monotonic() - start
+        self.assertEqual((answer.status, answer.retry_after), (504, 60))
+        self.assertLess(took, 1.0)
+        self.assertEqual(self.web.opened, [])
+        release.set()
+
+    def test_lookups_at_once_are_bounded(self) -> None:
+        import threading
+        import time
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+        slots = threading.BoundedSemaphore(1)
+        with mock.patch.object(preview, "_dns_slots", slots), \
+                mock.patch.object(preview, "_resolve", side_effect=lambda h, p: (release.wait(10), ["8.8.8.8"])[1]):
+            with self.assertRaises(TimeoutError):
+                preview._lookup("a.example", 443, time.monotonic() + 0.2)  # holds the only slot
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                preview._lookup("b.example", 443, time.monotonic() + 0.2)  # waits for a slot, never starts a thread
+            self.assertLess(time.monotonic() - start, 0.6)
+            release.set()
+            time.sleep(0.05)
+            self.assertEqual(preview._lookup("c.example", 443, time.monotonic() + 1), ["8.8.8.8"])
+
     def test_answers_are_cached_per_url_but_never_ask_later(self) -> None:
         self.web.site("c.example", **{"/": page("Once"), "/err": _Reply(502, {})})
         self.assertEqual(self.card("https://c.example/").body["title"], "Once")
@@ -312,6 +405,111 @@ class ReadLoopTests(TestCase):
     def test_a_slow_drip_hits_the_deadline(self) -> None:
         with self.assertRaises(TimeoutError):
             self.run_open(self.FakeResponse(chunks=10 ** 6, slow=True), 10 ** 9, seconds=0.1)
+
+
+class WallClockDeadlineTests(TestCase):
+    """Finding be-int17 #1/#9: the real `_open` against a local server on 127.0.0.1 (loopback only, the guard is
+    bypassed on purpose by calling `_open` with the address): a server that drips the status line, the headers, a chunk
+    size or the TLS handshake a byte at a time is cut off at the deadline, not after each byte's own timeout."""
+
+    DEADLINE = 0.6
+    SLACK = 0.5
+
+    def serve(self, handler: Any) -> int:
+        import threading
+
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        stop = threading.Event()
+
+        def run() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                threading.Thread(target=self._guarded, args=(handler, conn, stop), daemon=True).start()
+
+        threading.Thread(target=run, daemon=True).start()
+
+        def close() -> None:
+            stop.set()
+            srv.close()
+
+        self.addCleanup(close)
+        return srv.getsockname()[1]
+
+    @staticmethod
+    def _guarded(handler: Any, conn: socket.socket, stop: Any) -> None:
+        try:
+            handler(conn, stop)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    @staticmethod
+    def drip(data: bytes, every: float = 0.15) -> Any:
+        def handler(conn: socket.socket, stop: Any) -> None:
+            conn.recv(4096)
+            for b in data:
+                if stop.wait(every):
+                    return
+                conn.sendall(bytes([b]))
+            stop.wait(10)
+
+        return handler
+
+    def run_open(self, port: int, scheme: str = "http") -> float:
+        import time
+
+        target = preview._Target(scheme, "example.com", port, "/", f"{scheme}://example.com/")
+        start = time.monotonic()
+        with mock.patch.object(preview.sys, "argv", ["manage.py", "runserver"]), self.assertRaises(TimeoutError):
+            preview._open(target, "127.0.0.1", start + self.DEADLINE, 64 * 1024)
+        return time.monotonic() - start
+
+    def test_a_status_line_and_headers_drip(self) -> None:
+        port = self.serve(self.drip(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Pad: " + b"a" * 200))
+        self.assertLess(self.run_open(port), self.DEADLINE + self.SLACK)
+
+    def test_a_chunk_size_drip(self) -> None:
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+        def handler(conn: socket.socket, stop: Any) -> None:
+            conn.recv(4096)
+            conn.sendall(head)
+            for b in b"0" * 200:
+                if stop.wait(0.15):
+                    return
+                conn.sendall(bytes([b]))
+
+        self.assertLess(self.run_open(self.serve(handler)), self.DEADLINE + self.SLACK)
+
+    def test_a_few_bytes_then_silence(self) -> None:
+        port = self.serve(self.drip(b"HTTP/1.1 200 OK\r\nX", every=0.02))
+        self.assertLess(self.run_open(port), self.DEADLINE + self.SLACK)
+
+    def test_a_tls_handshake_that_never_answers(self) -> None:
+        def silent(conn: socket.socket, stop: Any) -> None:
+            stop.wait(10)
+
+        self.assertLess(self.run_open(self.serve(silent), "https"), self.DEADLINE + self.SLACK)
+
+    def test_a_fast_page_still_reads(self) -> None:
+        import time
+
+        def handler(conn: socket.socket, stop: Any) -> None:
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n"
+                         b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+
+        port = self.serve(handler)
+        target = preview._Target("http", "example.com", port, "/", "http://example.com/")
+        with mock.patch.object(preview.sys, "argv", ["manage.py", "runserver"]):
+            reply = preview._open(target, "127.0.0.1", time.monotonic() + 3, 64 * 1024)
+        self.assertEqual((reply.status, reply.body, reply.truncated), (200, b"hello world", False))
 
 
 class ViewTests(_Case):

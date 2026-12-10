@@ -15,8 +15,12 @@ is resolved here and EVERY address it resolves to must be public (`is_global`, n
 (incl. the cloud metadata address 169.254.169.254), shared CGNAT, multicast, reserved, unspecified, ULA, or an IPv6
 address that embeds one of those); the connection goes to that checked address (no second lookup, so DNS rebinding
 can't swap it) with the real name for Host and TLS (certificates are verified); redirects are followed by hand, at most
-3, and each hop is checked the same way. One deadline of 3 s covers the page and its icon; at most 64 KB of the page is
-read, never decompressed (`Accept-Encoding: identity`). Answers are cached per URL.
+3, and each hop is checked the same way. A host written as a number (`2130706433`, `0177.0.0.1`, `0x7f.1`) is read as
+the IPv4 address it means and checked like one, never handed to the resolver. One wall-clock deadline of 3 s covers
+the name lookup, the connection, the TLS handshake, the status line and headers, the body (chunk sizes included) and the
+icon: the lookup runs in a bounded helper thread that is abandoned at the deadline, and every socket wait is given only
+the time left, so no slow drip can hold a worker (finding be-int17 #1/#9). At most 64 KB of the page is read,
+never decompressed (`Accept-Encoding: identity`). Answers are cached per URL.
 
 Tests never touch the network: `_open` (one HTTP exchange with a checked address) and `_resolve` are the seams the
 tests replace, and in the test run the real `_open` refuses to run.
@@ -31,6 +35,7 @@ import re
 import socket
 import ssl
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -56,6 +61,14 @@ RETRY_AFTER_S = 60
 USER_AGENT = "ZinweLinkPreview/1.0 (+https://zinwe.io)"
 NO_CARD = (400, 404, 410, 422)
 _PATH_SAFE = "/%:@!$&'()*+,;=-._~"
+DNS_SLOTS = 8  # name lookups running at once; one that never answers holds a slot until the resolver gives up
+_dns_slots = threading.BoundedSemaphore(DNS_SLOTS)
+# TLS failures that mean "this site's HTTPS is broken" (no card, cacheable). Any other TLS error (a reset, an EOF in the
+# handshake, ...) can be a passing network fault: ask later, never cached (finding be-int17 #6).
+SSL_NO_CARD_REASONS = frozenset({
+    "WRONG_VERSION_NUMBER", "UNSUPPORTED_PROTOCOL", "TLSV1_ALERT_PROTOCOL_VERSION", "NO_PROTOCOLS_AVAILABLE",
+    "SSLV3_ALERT_HANDSHAKE_FAILURE", "TLSV1_UNRECOGNIZED_NAME", "UNKNOWN_PROTOCOL", "VERSION_TOO_LOW",
+})
 
 
 @dataclass
@@ -124,6 +137,9 @@ def parse(url: str) -> _Target:
     if parts.username is not None or parts.password is not None:
         raise _Stop(400, "That isn't a web link.")
     host = _ascii_host(parts.hostname)
+    number = _numeric_ipv4(host)
+    if number is not None:
+        host = str(number)
     port = port or (443 if scheme == "https" else 80)
     if port not in PORTS[scheme]:
         raise _Stop(422, "No preview for this link.")
@@ -139,6 +155,44 @@ def parse(url: str) -> _Target:
     if parts.port:
         netloc += f":{port}"
     return _Target(scheme, host, port, path, urlunsplit((scheme, netloc, raw_path, raw_query, "")))
+
+
+_NUMBER_LABEL = re.compile(r"(?:[0-9]+|0x[0-9a-f]*)")
+
+
+def _numeric_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """
+    A host whose last label is a number is an IPv4 address in the URL standard's sense (browsers and C resolvers read
+    `2130706433`, `0177.0.0.1`, `0x7f.1` as 127.0.0.1). It is turned into that address here, so the guard judges the
+    address itself and never relies on how the resolver reads it. None for an ordinary name; 400 for a broken number.
+    """
+    if ":" in host:  # an IPv6 literal (its embedded IPv4 is judged by `is_public`)
+        return None
+    labels = host.split(".")
+    if not _NUMBER_LABEL.fullmatch(labels[-1]):
+        return None
+    if len(labels) > 4:
+        raise _Stop(400, "That isn't a web link.")
+    numbers = []
+    for label in labels:
+        if label.startswith("0x"):
+            value = int(label[2:] or "0", 16) if all(c in "0123456789abcdef" for c in label[2:]) else None
+        elif len(label) > 1 and label.startswith("0"):
+            value = int(label, 8) if all(c in "01234567" for c in label) else None
+        elif label.isdigit() and label.isascii():
+            value = int(label)
+        else:
+            value = None
+        if value is None:
+            raise _Stop(400, "That isn't a web link.")
+        numbers.append(value)
+    *front, last = numbers
+    if any(n > 255 for n in front) or last >= 256 ** (5 - len(numbers)):
+        raise _Stop(400, "That isn't a web link.")
+    value = last
+    for i, n in enumerate(front):
+        value += n << (8 * (3 - i))
+    return ipaddress.IPv4Address(value)
 
 
 def _is_ip(host: str) -> bool:
@@ -169,71 +223,190 @@ def _resolve(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(info[4][0] for info in infos))
 
 
+def _lookup(host: str, port: int, deadline: float) -> list[str]:
+    """`_resolve` under the deadline: `getaddrinfo` has no timeout of its own, so it runs in a helper thread that is
+    abandoned (TimeoutError) when the deadline passes. At most DNS_SLOTS lookups run at once, so names that never answer
+    cannot pile up threads; a caller that finds every slot busy until the deadline gets TimeoutError too."""
+    left = deadline - time.monotonic()
+    if left <= 0 or not _dns_slots.acquire(timeout=left):
+        raise TimeoutError("preview DNS deadline")
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["addresses"] = _resolve(host, port)
+        except BaseException as exc:  # noqa: BLE001 -- handed back to the caller below
+            box["error"] = exc
+        finally:
+            _dns_slots.release()
+
+    helper = threading.Thread(target=run, name="zinwe-preview-dns", daemon=True)
+    helper.start()
+    helper.join(max(deadline - time.monotonic(), 0))
+    if helper.is_alive():
+        raise TimeoutError("preview DNS deadline")
+    if "error" in box:
+        raise box["error"]
+    return box["addresses"]
+
+
+def _wait_left(sock: Any) -> None:
+    """Before every socket wait: the timeout is the time left until the deadline (TimeoutError once it is gone)."""
+    left = sock.deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("preview deadline")
+    sock.settimeout(left)
+
+
+class _DeadlineSocket(socket.socket):
+    """A TCP socket whose every wait (connect, send, each recv of the status line, headers, chunk sizes and body) ends
+    at one wall-clock deadline. A per-recv timeout alone lets a server that drips a byte just inside it hold the
+    worker for as long as it likes (finding be-int17 #1/#9)."""
+
+    deadline = 0.0
+
+    def connect(self, address: Any) -> None:
+        _wait_left(self)
+        super().connect(address)
+
+    def recv(self, *args: Any) -> bytes:
+        _wait_left(self)
+        return super().recv(*args)
+
+    def recv_into(self, *args: Any) -> int:
+        _wait_left(self)
+        return super().recv_into(*args)
+
+    def send(self, *args: Any) -> int:
+        _wait_left(self)
+        return super().send(*args)
+
+    def sendall(self, *args: Any) -> None:
+        _wait_left(self)
+        super().sendall(*args)
+
+
+class _DeadlineSSLSocket(ssl.SSLSocket):
+    """The same for TLS: the handshake and every TLS read / write (OpenSSL's retries share one timeout per call)."""
+
+    deadline = 0.0
+
+    def do_handshake(self, *args: Any) -> None:
+        _wait_left(self)
+        super().do_handshake(*args)
+
+    def recv(self, *args: Any) -> bytes:
+        _wait_left(self)
+        return super().recv(*args)
+
+    def recv_into(self, *args: Any) -> int:
+        _wait_left(self)
+        return super().recv_into(*args)
+
+    def send(self, *args: Any) -> int:
+        _wait_left(self)
+        return super().send(*args)
+
+    def sendall(self, *args: Any) -> None:
+        _wait_left(self)
+        super().sendall(*args)
+
+
+def _connect(ip: str, port: int, deadline: float) -> _DeadlineSocket:
+    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    sock = _DeadlineSocket(family, socket.SOCK_STREAM)
+    sock.deadline = deadline
+    try:
+        sock.connect((ip, port))
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
 class _PinnedHTTPS(http_client.HTTPSConnection):
     """HTTPS to an address already checked, with the real name for SNI and the certificate check."""
 
-    def __init__(self, ip: str, host: str, port: int, timeout: float) -> None:
-        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+    def __init__(self, ip: str, host: str, port: int, deadline: float) -> None:
+        context = ssl.create_default_context()
+        context.sslsocket_class = _DeadlineSSLSocket
+        super().__init__(host, port, timeout=max(deadline - time.monotonic(), 0.01), context=context)
         self._ip = ip
+        self._deadline = deadline
 
     def connect(self) -> None:
-        sock = socket.create_connection((self._ip, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)  # type: ignore[attr-defined]
+        sock = _connect(self._ip, self.port, self._deadline)
+        tls = self._context.wrap_socket(  # type: ignore[attr-defined]
+            sock, server_hostname=self.host, do_handshake_on_connect=False)
+        tls.deadline = self._deadline
+        self.sock = tls
+        tls.do_handshake()
 
 
 class _PinnedHTTP(http_client.HTTPConnection):
-    def __init__(self, ip: str, host: str, port: int, timeout: float) -> None:
-        super().__init__(host, port, timeout=timeout)
+    def __init__(self, ip: str, host: str, port: int, deadline: float) -> None:
+        super().__init__(host, port, timeout=max(deadline - time.monotonic(), 0.01))
         self._ip = ip
+        self._deadline = deadline
 
     def connect(self) -> None:
-        self.sock = socket.create_connection((self._ip, self.port), self.timeout)
+        self.sock = _connect(self._ip, self.port, self._deadline)
 
 
 def _open(target: _Target, ip: str, deadline: float, cap: int) -> _Reply:
-    """One GET to `ip` (already checked public) for `target`; reads at most `cap` bytes before `deadline`."""
+    """
+    One GET to `ip` (already checked public) for `target`; reads at most `cap` bytes. `deadline` is a wall-clock limit
+    for the whole exchange: every socket wait (connect, TLS handshake, status line, headers, chunk sizes, body) is at
+    most the time left, so a server that drips any of them a byte at a time is cut off on time (TimeoutError).
+    """
     if sys.argv[1:2] == ["test"]:  # the test run never reaches the internet
         raise RuntimeError("link preview tried the network in a test: mock z_chat.preview._open")
-    left = max(deadline - time.monotonic(), 0.05)
+    if deadline - time.monotonic() <= 0:
+        raise TimeoutError("preview deadline")
     conn_cls = _PinnedHTTPS if target.scheme == "https" else _PinnedHTTP
-    conn = conn_cls(ip, target.host, target.port, left)
+    conn = conn_cls(ip, target.host, target.port, deadline)
     try:
-        conn.request("GET", target.path, headers={
-            "User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml;q=0.9,image/*;q=0.8",
-            "Accept-Encoding": "identity", "Accept-Language": "en-IN,en;q=0.8", "Connection": "close",
-        })
-        resp = conn.getresponse()
-        headers = {k.lower(): v for k, v in resp.getheaders()}
-        chunks: list[bytes] = []
-        size = 0
-        truncated = False
-        if 200 <= resp.status < 300:
-            while size < cap:
-                if time.monotonic() > deadline:
-                    raise TimeoutError("preview read deadline")
-                if conn.sock is not None:
-                    conn.sock.settimeout(max(deadline - time.monotonic(), 0.05))
-                chunk = resp.read1(min(8192, cap - size))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                size += len(chunk)
-            else:
-                truncated = bool(resp.read1(1))
-        return _Reply(resp.status, headers, b"".join(chunks), truncated)
+        return _exchange(conn, target, deadline, cap)
     finally:
         conn.close()
+
+
+def _exchange(conn: Any, target: _Target, deadline: float, cap: int) -> _Reply:
+    """The request and the read (the 64 KB cap; each socket wait is at most the time left)."""
+    conn.request("GET", target.path, headers={
+        "User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml;q=0.9,image/*;q=0.8",
+        "Accept-Encoding": "identity", "Accept-Language": "en-IN,en;q=0.8", "Connection": "close",
+    })
+    resp = conn.getresponse()
+    headers = {k.lower(): v for k, v in resp.getheaders()}
+    chunks: list[bytes] = []
+    size = 0
+    truncated = False
+    if 200 <= resp.status < 300:
+        while size < cap:
+            if time.monotonic() > deadline:
+                raise TimeoutError("preview read deadline")
+            chunk = resp.read1(min(8192, cap - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        else:
+            truncated = bool(resp.read1(1))
+    return _Reply(resp.status, headers, b"".join(chunks), truncated)
 
 
 # --- fetch with the guard ---------------------------------------------------------------------------------------------
 
 
-def _checked_ip(target: _Target) -> str:
+def _checked_ip(target: _Target, deadline: float) -> str:
     """The address to connect to: every address of the name must be public (422 otherwise; 404 when none)."""
     if _is_ip(target.host):
         return target.host
     try:
-        addresses = _resolve(target.host, target.port)
+        addresses = _lookup(target.host, target.port, deadline)
+    except TimeoutError:
+        raise _Stop(504, "That site was too slow. Try again later.", RETRY_AFTER_S) from None
     except socket.gaierror as exc:
         if exc.errno == getattr(socket, "EAI_AGAIN", object()):  # the DNS server didn't answer: ask later
             raise _Stop(502, "Couldn't reach that site. Try again later.", RETRY_AFTER_S) from None
@@ -261,13 +434,15 @@ def fetch(url: str, deadline: float, cap: int, page: bool = True) -> tuple[_Targ
     page itself (a 404 / 410 there is the answer); for an icon every failure is just "no icon"."""
     target = parse(url)
     for _hop in range(MAX_REDIRECTS + 1):
-        ip = _checked_ip(target)
+        ip = _checked_ip(target, deadline)
         try:
             reply = _open(target, ip, deadline, cap)
         except (TimeoutError, socket.timeout):
             raise _Stop(504, "That site was too slow. Try again later.", RETRY_AFTER_S) from None
-        except ssl.SSLError:
-            raise _Stop(422, "No preview for this link.") from None
+        except ssl.SSLError as exc:
+            if _ssl_no_card(exc):
+                raise _Stop(422, "No preview for this link.") from None
+            raise _Stop(502, "Couldn't reach that site. Try again later.", RETRY_AFTER_S) from None
         except (OSError, http_client.HTTPException):
             raise _Stop(502, "Couldn't reach that site. Try again later.", RETRY_AFTER_S) from None
         except ValueError:  # a header or URL http.client won't send / parse
@@ -294,6 +469,17 @@ def fetch(url: str, deadline: float, cap: int, page: bool = True) -> tuple[_Targ
                 raise _Stop(422, "No preview for this link.")
         return target, reply
     raise _Stop(422, "No preview for this link.")
+
+
+def _ssl_no_card(exc: ssl.SSLError) -> bool:
+    """A certificate that fails the check, or a site whose TLS can't be spoken at all: no card (cached). Anything
+    else (EOF or reset in the handshake, a closed TLS stream, a syscall error) may pass: ask later."""
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    if isinstance(exc, (ssl.SSLEOFError, ssl.SSLZeroReturnError, ssl.SSLSyscallError, ssl.SSLWantReadError,
+                        ssl.SSLWantWriteError)):
+        return False
+    return (getattr(exc, "reason", None) or "") in SSL_NO_CARD_REASONS
 
 
 def _retry_after(value: str | None) -> int:
