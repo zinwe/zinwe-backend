@@ -186,7 +186,8 @@ class TasksView(_TasksView):
 
     def day(self, request: Request, q: dict[str, Any]) -> Response:
         """`view=day` (D6, contract 6.3): the whole board for the caller, each task with its `board`; no cursor.
-        `truncated` (tasks C34, DECISIONS L71, additive): True when the 500 open tiles cap left older ones out."""
+        `truncated` (tasks C34, DECISIONS L71, additive): True when a cap left tiles out (500 open, newest
+        first; 100 done today, latest first)."""
         if q["changed_since"] is not None or q["cursor"]:
             return Response({"view": ["The day board loads in full: no changed_since or cursor."]},
                             status=status.HTTP_400_BAD_REQUEST)

@@ -1344,8 +1344,9 @@ def day_board(actor: Actor, *, scope: str = "all", member_id: int | None = None,
     Next, Done; inside Today and Next the tiles without a placement first, newest first (6.1), then placed tiles by
     `rank`; Done by the time it became done, newest first. The whole board in one answer (no cursor). Returns {"results", "boards": {task_id: board}, "server_time", "truncated"}.
 
-    Caps (review finding 6): at most DAY_BOARD_MAX open tiles (the newest; `truncated` True and a warning logged when
-    more exist) and, apart from them, at most DAY_BOARD_DONE_MAX tiles done today, so the Done lane always shows.
+    Caps (review finding 6): at most DAY_BOARD_MAX open tiles (the newest) and, apart from them, at most
+    DAY_BOARD_DONE_MAX tiles done today (the latest), so the Done lane always shows. `truncated` (tasks C34) is True
+    and a warning is logged when either cap left tiles out (finding be-int17 #4).
     The owner's board has assigned tasks only (finding 3).
     """
     from .work_time import day_start, work_zone
@@ -1371,7 +1372,12 @@ def day_board(actor: Actor, *, scope: str = "all", member_id: int | None = None,
         open_ids = open_ids[:DAY_BOARD_MAX]
         logger.warning("day board of %s %s holds more than %s open tasks: the oldest are left out",
                        "owner" if actor.is_owner else "member", actor.member_id or actor.owner.pk, DAY_BOARD_MAX)
-    done_ids = list(qs.filter(_done=1, _sort__gte=start).values_list("pk", flat=True)[:DAY_BOARD_DONE_MAX])
+    done_ids = list(qs.filter(_done=1, _sort__gte=start).values_list("pk", flat=True)[:DAY_BOARD_DONE_MAX + 1])
+    if len(done_ids) > DAY_BOARD_DONE_MAX:
+        done_ids = done_ids[:DAY_BOARD_DONE_MAX]
+        truncated = True
+        logger.warning("day board of %s %s holds more than %s tasks done today: the earliest are left out",
+                       "owner" if actor.is_owner else "member", actor.member_id or actor.owner.pk, DAY_BOARD_DONE_MAX)
     ids = open_ids + done_ids
     found = {t.pk: t for t in work_tasks.with_details(Task.objects.filter(pk__in=ids))}
     tasks = [found[i] for i in ids if i in found]  # newest first inside open, latest done first inside done

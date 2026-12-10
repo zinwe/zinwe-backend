@@ -319,6 +319,30 @@ class BoardReviewFixTests(BoardCase):
         self.assertTrue(board["truncated"])
         self.assertFalse(day_board(self.asha)["truncated"])
 
+    def test_the_done_cap_also_says_truncated_c34_finding_4(self) -> None:
+        """tasks C34 caps 500 open + 100 done today: a Done lane cut by its own cap says `truncated` too."""
+        from unittest import mock
+
+        done = [self.personal(self.asha, title=f"done {i}") for i in range(3)]
+        with self.captureOnCommitCallbacks(execute=True):
+            for task in done:
+                task_service.act(self.asha, task.pk, "done")
+        opened = self.personal(self.asha, title="open")
+        with mock.patch.object(task_service, "DAY_BOARD_DONE_MAX", 2), \
+                self.assertLogs("z_devices.task_service", "WARNING") as logs:
+            board = day_board(self.asha)
+        self.assertTrue(board["truncated"])
+        self.assertIn("done today", logs.output[0])
+        ids = [t.pk for t in board["results"]]
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(ids[0], opened.pk)  # the open tile is never pushed out by Done
+        self.assertTrue(set(ids[1:]) < {t.pk for t in done})
+        with mock.patch.object(task_service, "DAY_BOARD_DONE_MAX", 3):
+            self.assertFalse(day_board(self.asha)["truncated"])  # exactly at the cap: nothing left out
+        self.as_member(self.phone)
+        with mock.patch.object(task_service, "DAY_BOARD_DONE_MAX", 2), self.assertLogs("z_devices.task_service"):
+            self.assertIs(self.ok(self.call("get", API, view="day"))["truncated"], True)
+
     def test_the_api_carries_truncated_c34(self) -> None:
         """tasks C34 (DECISIONS L71): `GET /api/tasks/?view=day` adds `truncated: bool`; the list view doesn't."""
         from unittest import mock
