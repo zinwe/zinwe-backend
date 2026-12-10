@@ -86,6 +86,7 @@ INSTALLED_APPS = [
     "z_chat",
     "z_apps",  # v1.7 BE-03 member sign-in (later BE-04 phone push, BE-07 app versions)
     "z_live",  # v1.7 BE-01 live updates channel (outbox, switches, ticket; z_live.app is the socket process)
+    "z_drive",  # v1.8 BE-05 Google Drive (drive.file only; encrypted tokens; upload rules)
 ]
 
 MIDDLEWARE = [
@@ -299,6 +300,8 @@ REST_FRAMEWORK = {
         # v1.7 D9 (CHAT-03, core C43): link previews, per member / PC / owner. Answers are cached per URL, so a
         # chat full of the same link costs one fetch; this caps how many different links one caller can make us open.
         "chat_preview": env_str("ZINWE_THROTTLE_CHAT_PREVIEW", "60/min"),
+        # v1.8 FILE-01 (spec v18 §3.14): starting a Google Drive connect, per owner.
+        "drive_connect": "10/hour",
     },
     # Adds `retry_after` (seconds) to every 429 body.
     "EXCEPTION_HANDLER": "z_main.exceptions.exception_handler",
@@ -538,6 +541,29 @@ ZINWE_PHONE_PUSH_INLINE = sys.argv[1:2] == ["test"]
 # The rules' per-process cache (core §6: 60 s); 0 in the test run so a saved rule counts at once.
 ZINWE_APP_VERSION_CACHE_S = 0 if sys.argv[1:2] == ["test"] else 60
 
+# --- v1.8 BE-05 Google Drive (z_drive, spec v18 §3.3, §3.4, §5) ------------------------------------------------------
+# Drive is OFF unless the client id, secret, redirect URI and token key are all set (fail closed): every Drive route
+# then answers 503 `drive_off` and the callback redirects with `drive_error=off`. Scope: openid email drive.file only.
+ZINWE_DRIVE_ENABLED = env_bool("ZINWE_DRIVE_ENABLED", True)
+# The same Google Cloud project and OAuth client as Google sign-in unless set apart.
+ZINWE_DRIVE_CLIENT_ID = env_str("ZINWE_DRIVE_CLIENT_ID", GOOGLE_OAUTH_CLIENT_ID)
+ZINWE_DRIVE_CLIENT_SECRET = env_str("ZINWE_DRIVE_CLIENT_SECRET", GOOGLE_OAUTH_CLIENT_SECRET)
+# Exact, per flavour: https://<portal host>/api/drive/callback/ (local: http://localhost:5173/api/drive/callback/).
+ZINWE_DRIVE_REDIRECT_URI = env_str("ZINWE_DRIVE_REDIRECT_URI", "")
+# "k2:<base64 32 bytes>,k1:<base64 32 bytes>": the first key writes, every key reads (z_drive.crypto). Per flavour,
+# set with `zinwe-server set-env` (stdin), never committed, never printed, never in the backups.
+ZINWE_DRIVE_TOKEN_KEYS = env_str("ZINWE_DRIVE_TOKEN_KEYS", "")
+# Browser origins whose uploads Google may accept on a server-made session (portal + local dev; v18 §3.6).
+ZINWE_DRIVE_UPLOAD_ORIGINS = env_list("ZINWE_DRIVE_UPLOAD_ORIGINS", "")
+ZINWE_DRIVE_ROOT_NAME = env_str("ZINWE_DRIVE_ROOT_NAME", "Zinwe")
+# Where the callback sends the owner back to (the dashboard's Storage page). Defaults to this site.
+ZINWE_PORTAL_URL = env_str("ZINWE_PORTAL_URL", ZINWE_APP_URL).rstrip("/")
+# Google Picker for owners (Should, v18 §3.9.1): public values, restricted by origin at Google. Unset = no Picker.
+ZINWE_GOOGLE_PICKER_API_KEY = env_str("ZINWE_GOOGLE_PICKER_API_KEY", "")
+ZINWE_GOOGLE_APP_ID = env_str("ZINWE_GOOGLE_APP_ID", "")
+# Every Google call times out after this many seconds (v18 §5).
+ZINWE_DRIVE_HTTP_TIMEOUT = 10
+
 ZINWE_DEVICE_HEARTBEAT_SECONDS = 60
 ZINWE_DEVICE_OFFLINE_AFTER_SECONDS = 3 * ZINWE_DEVICE_HEARTBEAT_SECONDS
 # Where members download the Windows agent; included in the invite email when a member is added.
@@ -586,10 +612,15 @@ ZINWE_ISSUE_SCREENSHOT_MAX_BYTES = 5 * 1024 * 1024
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
+    # v1.8 (spec v18 §3.4): Google tokens, OAuth codes and upload session ids are replaced with [redacted]; a record is
+    # never dropped. z_drive.apps puts the same filter on the root logger and redacts every record as it is made
+    # (loggers and handlers set up later too, e.g. uvicorn's access log). No "root" entry here: dictConfig would remove
+    # the root logger's handlers.
+    "filters": {"redact": {"()": "z_drive.logredact.RedactFilter"}},
     "handlers": {
-        "console": {"class": "logging.StreamHandler"},
+        "console": {"class": "logging.StreamHandler", "filters": ["redact"]},
         # FR-37: each unhandled 500 also becomes an "error" row on the admin's Logs page (rate-limited, never raises).
-        "ops_errors": {"class": "z_analytics.error_log.OpsErrorHandler", "level": "ERROR"},
+        "ops_errors": {"class": "z_analytics.error_log.OpsErrorHandler", "level": "ERROR", "filters": ["redact"]},
     },
     "loggers": {
         "zinwe": {"handlers": ["console"], "level": "INFO" if DEBUG else "WARNING"},

@@ -27,3 +27,6 @@ defusedxml>=0.7,<1
 anthropic>=2.3,<3
 # Phone push (z_apps/fcm.py, v1.7 BE-04): the OAuth2 bearer for Firebase Cloud Messaging HTTP v1 (core §9)
 google-auth>=2.30,<3
+# Google Drive tokens at rest (z_drive/crypto.py, v1.8 BE-05): AES-256-GCM. Already installed through pywebpush; the pin
+# stops a pywebpush change from dropping it.
+cryptography>=44,<51
