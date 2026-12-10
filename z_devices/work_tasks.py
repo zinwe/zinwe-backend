@@ -275,12 +275,32 @@ def _clean_title(value: Any) -> str:
     return " ".join(str(value or "").split())[:200]
 
 
-def _card_moved(message_id: int, old_member_id: int | None) -> None:
-    """The task card `Message` was moved to the task's new member: core C45 `admin_chat.message.deleted` for the old
-    member + `admin_chat.message.new` for the new one, inside this transaction (DECISIONS L70)."""
+def card_moves_from(task: Task, old_member_id: int | None) -> None:
+    """
+    The task card `Message` is moving from `old_member_id` to the task's new member. Only remembered here: the events
+    go out in `flush_card_move` once the task row is saved, because `admin_chat.message.new` renders the card (with
+    its embedded Task JSON) from the database (finding be-int17 #3). The first old member of an action is kept.
+    """
+    if old_member_id and getattr(task, "_card_from", None) is None:
+        task._card_from = old_member_id  # type: ignore[attr-defined]
+
+
+def flush_card_move(task: Task) -> None:
+    """
+    After the task (and its people) are saved: the card's read ticks follow its new member (read = that person has
+    seen the task, at their `seen_at`; never the old member's ticks, finding be-int17 #7), then core C45
+    `admin_chat.message.deleted` for the old member + `admin_chat.message.new` for the new one, inside this transaction
+    (DECISIONS L70). Nothing when the card ends where it started.
+    """
+    old_member_id = task.__dict__.pop("_card_from", None)
+    if not old_member_id or not task.message_id or task.member_id == old_member_id:
+        return
     from z_live import events
 
-    events.admin_card_moved(Message.objects.select_related("owner", "member").filter(pk=message_id).first(),
+    seen_at = TaskPerson.objects.filter(task=task, member_id=task.member_id).values_list("seen_at", flat=True).first()
+    Message.objects.filter(pk=task.message_id).update(
+        member_id=task.member_id, read_by_member=seen_at is not None, read_by_member_at=seen_at, delivered_at=seen_at)
+    events.admin_card_moved(Message.objects.select_related("owner", "member").filter(pk=task.message_id).first(),
                             old_member_id)
 
 
@@ -732,12 +752,13 @@ def _reassign(owner: User, task: Task, people: list[TaskPerson], steps: list[Tas
         task.member = new
         if task.message_id:
             Message.objects.filter(pk=task.message_id).update(member=new)
-            _card_moved(task.message_id, old_member.pk)
+            card_moves_from(task, old_member.pk)
     task.cantdo_note = ""
     if task.status in (S.CANTDO, S.HELP) and not any(p.flag for p in people if p.pk != old.pk):
         _move(task, _derived_status(task, [p for p in people if p.pk != old.pk], steps), BY_OWNER, now)
     task.save()
     _log(task, BY_OWNER, "reassigned", f"{first_name(old_member.name)} to {first_name(new.name)}", at=now, member=new)
+    flush_card_move(task)
     return task_for_owner(owner, task.pk)  # type: ignore[return-value]
 
 
@@ -796,7 +817,7 @@ def _take(task: Task, people: list[TaskPerson], me: TaskPerson, now: datetime) -
         task.member = me.member
         if task.message_id:
             Message.objects.filter(pk=task.message_id).update(member=me.member)
-            _card_moved(task.message_id, old_member_id)
+            card_moves_from(task, old_member_id)  # sent by act_as_member after the save
     me.position = 0
     _log(task, BY_MEMBER, "took", f"{first_name(me.member.name)} took it", at=now, member=me.member)
     return [me]
@@ -857,6 +878,7 @@ def act_as_member(
     result = _member_do(task, people, me, steps, member, action, note, step_id, step_done, now)
     if undoable and result:
         task_undo.mark_undoable(task, since_id, BY_MEMBER, member, before, now)
+    flush_card_move(task)  # an any-mode take moved the card: its events, now the task is saved
     if result:
         transaction.on_commit(lambda: track(f"task.{result}", {"by": "member"}, actor_email=member_email, ref=task))
 
@@ -867,7 +889,8 @@ def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list
     closed = task.status in Task.CLOSED
 
     if action == "seen":
-        if me.seen_at is None:
+        first_seen = me.seen_at is None
+        if first_seen:
             me.seen_at = now
             me.save(update_fields=["seen_at"])
             if task.status != S.SENT:
@@ -875,12 +898,15 @@ def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list
                 # the owner's list (ordered by it). Accepted (int16 review): the v1.7 `changed_since` sync keys on
                 # updated_at, so a rev-only bump would hide this change from syncing clients.
                 task.save(update_fields=["updated_at"])
-        if task.status != S.SENT:
-            return ""
-        _move(task, S.SEEN, BY_MEMBER, now)
-        task.save()
-        _log(task, BY_MEMBER, "seen", at=now, member=member)
-        if task.message_id:
+        result = ""
+        if task.status == S.SENT:
+            _move(task, S.SEEN, BY_MEMBER, now)
+            task.save()
+            _log(task, BY_MEMBER, "seen", at=now, member=member)
+            result = "seen"
+        if (first_seen or result) and task.message_id:
+            # The card's "Seen" tick: also for a card that came to this member past `sent` (a reassign; finding
+            # be-int17 #7), on their first look. Only the card of this member, only when the tick moves.
             marked = Message.objects.filter(pk=task.message_id, member=member, read_by_member=False).update(
                 read_by_member=True, read_by_member_at=now, delivered_at=Coalesce(F("delivered_at"), Value(now))
             )
@@ -888,7 +914,7 @@ def _member_do(task: Task, people: list[TaskPerson], me: TaskPerson, steps: list
                 from z_live import events
 
                 events.admin_read(member, "member", "read", [task.message_id], now)
-        return "seen"
+        return result
 
     if action == "accept":
         first_seen = me.seen_at is None

@@ -222,6 +222,72 @@ class AdminCardTests(EventCase):
             task_service.act(self.asha, task.pk, "seen")  # already seen: no tick moves
         self.assertEqual(self.rows("admin_chat.read"), [])
 
+    def new_cards(self) -> dict[str, dict]:
+        return {r.recipient: r.data["message"] for r in self.rows("admin_chat.message.new")}
+
+    def test_the_moved_card_carries_the_saved_task_and_the_new_members_ticks_finding_3_7(self) -> None:
+        """Finding be-int17 #3: the `new` card is rendered after the task row is saved (its embedded task is the new
+        member's, with the new status). #7: the card's ticks are the new member's, not the old one's: unread until
+        their first look, which sends `admin_read` even though the task is past `sent`."""
+        task = self.assigned()
+        card = task.message_id
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.asha, task.pk, "seen")
+            task_service.act(self.asha, task.pk, "cantdo", note="Away this week")
+        self.assertTrue(Message.objects.get(pk=card).read_by_member)
+        self.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.boss, task.pk, "reassign", member_id=self.karan.pk)
+        cards = self.new_cards()
+        self.assertEqual(set(cards), {self.o, self.k})
+        for message in cards.values():
+            self.assertEqual(message["task"]["member_id"], self.karan.pk)
+            self.assertNotEqual(message["task"]["status"], "cantdo")
+            self.assertEqual([p["member_id"] for p in message["task"]["people"]], [self.karan.pk])
+            self.assertEqual((message["read_by_member"], message["read_by_member_at"], message["delivered_at"]),
+                             (False, None, None))
+        row = Message.objects.get(pk=card)
+        self.assertEqual((row.member_id, row.read_by_member, row.read_by_member_at), (self.karan.pk, False, None))
+        self.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.karan_a, task.pk, "seen")  # status is `seen`, not `sent`: still Karan's first look
+        rows = {r.recipient: r.data for r in self.rows("admin_chat.read")}
+        self.assertEqual(set(rows), {self.o, self.k})
+        self.assertEqual(rows[self.o]["ids"], [card])
+        self.assertTrue(Message.objects.get(pk=card).read_by_member)
+        self.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.karan_a, task.pk, "seen")
+        self.assertEqual(self.rows("admin_chat.read"), [])
+
+    def test_a_take_and_its_undo_render_the_saved_task_finding_3(self) -> None:
+        task = self.assigned(who={"member_ids": [self.member.pk, self.karan.pk]}, mode="any",
+                             checklist=[{"title": "Draft"}])  # one step: Karan's tick takes AND settles it
+        card = task.message_id
+        step = task.steps.order_by("position").first()
+        self.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.karan_a, task.pk, "tick", step_id=step.pk)
+        cards = self.new_cards()
+        self.assertEqual(set(cards), {self.o, self.k})
+        for message in cards.values():
+            self.assertEqual(message["task"]["member_id"], self.karan.pk)
+            self.assertEqual(message["task"]["status"], "review")  # saved before the render, never the old `sent`
+            self.assertEqual([p["member_id"] for p in message["task"]["people"]], [self.karan.pk])
+            self.assertTrue(message["read_by_member"])  # the taker has looked at it: it is theirs and started
+        self.clear()
+        with self.captureOnCommitCallbacks(execute=True):
+            task_service.act(self.karan_a, task.pk, "undo")
+        cards = self.new_cards()
+        self.assertEqual(set(cards), {self.o, self.a})
+        for message in cards.values():
+            self.assertEqual(message["task"]["member_id"], self.member.pk)
+            self.assertEqual(message["task"]["status"], "sent")
+            self.assertEqual(sorted(p["member_id"] for p in message["task"]["people"]),
+                             sorted([self.member.pk, self.karan.pk]))
+            self.assertFalse(message["read_by_member"])  # Asha never looked at it
+        self.assertFalse(Message.objects.get(pk=card).read_by_member)
+
     def test_live_off_sends_none_of_them(self) -> None:
         task = self.assigned()
         with self.settings(ZINWE_LIVE_DEFAULT="off"):

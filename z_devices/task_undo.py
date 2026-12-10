@@ -265,6 +265,9 @@ def undo(task: Task, by: str, member: Member | None, undo_of: int | None = None,
     row.save(update_fields=["undone_at"])
     _log(task, by, "undone", row.action, at=now, member=member)
     task.save()
+    from .work_tasks import flush_card_move
+
+    flush_card_move(task)
     return row
 
 
@@ -315,15 +318,13 @@ def _restore(task: Task, before: dict[str, Any]) -> None:
     for k, v in (before.get("task") or {}).items():
         setattr(task, k, _parse(k, v))
     if "member_id" in (before.get("task") or {}) and task.message_id:  # L15: the take moved the message card too
-        from z_live import events
-
         from .models import Message
+        from .work_tasks import card_moves_from
 
         card_member = Message.objects.filter(pk=task.message_id).values_list("member_id", flat=True).first()
         Message.objects.filter(pk=task.message_id).update(member_id=task.member_id)
         if card_member != task.member_id:  # core C45: the card leaves the taker's chat, back to the restored member
-            events.admin_card_moved(
-                Message.objects.select_related("owner", "member").filter(pk=task.message_id).first(), card_member)
+            card_moves_from(task, card_member)  # sent by `undo` once the task is saved (finding be-int17 #3)
     people = {str(p.member_id): p for p in TaskPerson.objects.filter(task=task)}
     position = max((p.position for p in people.values()), default=-1)
     for key, fields in (before.get("people") or {}).items():
