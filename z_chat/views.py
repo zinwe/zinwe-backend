@@ -20,6 +20,8 @@ from z_apps.authentication import IsMemberActor, MemberScopedThrottle, MemberTok
 from z_apps.consent import ConsentGate
 from z_auth import entitlements as plan
 from z_devices.authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsDevice, IsOwner
+from z_drive import status as drive_status
+from z_relay import tickets
 
 from . import files, preview, services
 from .models import ChatMessage
@@ -352,13 +354,22 @@ class _OwnerFileView(_OwnerView):
         return row
 
 
+def _owner_can_hold(request: Request) -> bool:
+    """v1.8 (spec v18 §3.5): the owner's browser can hold a file when it sends a valid `?browser_id=`; without one (the
+    Business app) it can't, so its files go to Drive."""
+    browser_id = request.query_params.get("browser_id") or ""
+    return bool(browser_id) and bool(tickets.BROWSER_ID_RE.match(browser_id))
+
+
 class FilesView(_OwnerView):
-    """GET /api/chat/files/ -> {allowed, max_bytes, keep_days}; POST (JSON) registers a file -> 201 FileJSON."""
+    """GET /api/chat/files/[?browser_id=] -> {allowed, max_bytes, keep_days, drive}; POST (JSON) registers a file ->
+    201 FileJSON. `drive` (v1.8, spec v18 §3.5) = the company's upload rules, read before the ask sheet."""
 
     def get(self, request: Request) -> Response:
         ent = plan.entitlements_for(request.user)
         return Response({"allowed": services.files_allowed(request.user), "max_bytes": ent.file_max_bytes,
-                         "keep_days": files.FILE_KEEP_DAYS})
+                         "keep_days": files.FILE_KEEP_DAYS,
+                         "drive": drive_status.drive_block(request.user.pk, _owner_can_hold(request))})
 
     def post(self, request: Request) -> Response:
         return _register(request, request.user, None, None)
@@ -595,12 +606,14 @@ class DeviceReportView(_DeviceView):
 
 
 class DeviceFilesView(_DeviceView):
-    """GET /api/devices/chat/files/ -> {allowed, max_bytes, keep_days}; POST (JSON) registers a file this PC holds."""
+    """GET /api/devices/chat/files/ -> {allowed, max_bytes, keep_days, drive}; POST (JSON) registers a file this PC
+    holds. `drive` (v1.8, spec v18 §3.5): the company's upload rules; a PC can always hold its files."""
 
     def get(self, request: Request) -> Response:
         allowed = bool(request.auth.member_id) and services.files_allowed(request.auth.owner)
         max_bytes = plan.entitlements_for(request.auth.owner).file_max_bytes
-        return Response({"allowed": allowed, "max_bytes": max_bytes, "keep_days": files.FILE_KEEP_DAYS})
+        return Response({"allowed": allowed, "max_bytes": max_bytes, "keep_days": files.FILE_KEEP_DAYS,
+                         "drive": drive_status.drive_block(request.auth.owner_id, True)})
 
     def post(self, request: Request) -> Response:
         if not self.allowed(request):

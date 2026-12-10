@@ -9,6 +9,7 @@ including views that set their own `permission_classes` (core §6 allows either)
 - PC calls (`Authorization: Device …`): the Windows app keeps `AgentRelease.required` (lead: device routes ungated);
 - `GET /api/app/version/`, `POST /api/member/auth/logout/`, `DELETE /api/push/device/` (core §6), so an old app can
   still learn what to do, sign out and stop its pushes;
+- `GET /api/drive/callback/` (v1.8, spec v18 §3.13): Google's OAuth redirect, a browser page load, never an app call;
 - staff routes `/api/admin/…` (the console that edits the rules must never lock itself out with a `web` rule);
 - CORS preflight (`OPTIONS`).
 """
@@ -25,6 +26,8 @@ EXEMPT: set[tuple[str, str]] = {
     ("GET", "/api/app/version/"),
     ("POST", "/api/member/auth/logout/"),
     ("DELETE", "/api/push/device/"),
+    # v1.8 (spec v18 §3.13): Google's OAuth redirect lands here in a browser, never from an app.
+    ("GET", "/api/drive/callback/"),
 }
 EXEMPT_PREFIXES = ("/api/admin/",)
 

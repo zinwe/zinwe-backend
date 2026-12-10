@@ -43,6 +43,8 @@ EVENT_TYPES = frozenset({
     "admin_chat.message.new", "admin_chat.message.updated", "admin_chat.message.deleted", "admin_chat.read",
     "task.upsert", "task.removed", "task.placed", "task.chat.message.new", "task.chat.read",
     "feed.changed",
+    # v1.8 (core C47, spec v18 §3.10): Drive connect / finish / disconnect / broken / rules change (z_drive.events).
+    "drive.changed",
 }) | CONTROL_TYPES
 # Names reserved for later releases (core §3.7 "Later", R1): no v1.7 code writes them.
 RESERVED_TYPES = frozenset({"todo.upsert", "todo.removed", "work.changed"})

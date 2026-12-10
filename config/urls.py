@@ -26,11 +26,14 @@ urlpatterns = [
     path("api/admin/live/", include("z_live.staff_urls")),  # v1.7 BE-01: per-company live switch (core §7.1)
     # v1.7 BE-07: minimum app version rules (core §6), before the catch-all admin API.
     path("api/admin/app-versions/", include("z_apps.staff_urls")),
+    # v1.8 BE-05 (spec v18 §3.13, console CN1): a customer's Drive pill (state only: no names, no email, no ids).
+    path("api/admin/customers/", include("z_drive.staff_urls")),
     path("api/admin/", include("z_adminapi.urls")),
     path("api/member/", include("z_apps.urls")),  # v1.7 BE-03: member apps (member-api.md §3)
     path("api/live/", include("z_live.urls")),  # v1.7 BE-01: live ticket + config (core §3.1, member-api X3)
     path("api/push/", include("z_apps.push_urls")),  # v1.7 BE-04: phone push (core §5.1, member-api X1-X2)
     path("api/app/version/", AppVersionView.as_view(), name="app-version"),  # v1.7 BE-07 (core §6, member-api X5)
+    path("api/drive/", include("z_drive.urls")),  # v1.8 BE-05 Google Drive (owner Token only; spec v18 §3.3)
 ]
 
 admin.site.site_header = "Zinwe admin"

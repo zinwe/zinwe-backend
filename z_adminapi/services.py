@@ -393,6 +393,11 @@ def delete_customer(user: User) -> None:
     from z_apps import revoke
 
     revoke.company(user, "deleted")  # before the delete (core §4.4 path 12: a NOTIFY-only control)
+    # v1.8 (spec v18 §3.3): revoke the company's Google Drive grant (and any parked one) before the cascade removes the
+    # encrypted tokens. A Google failure is logged and the delete goes on; the files stay in the customer's Drive.
+    from z_drive.tokens import revoke_account
+
+    revoke_account(user)
     user.delete()
 
     def remove_files() -> None:

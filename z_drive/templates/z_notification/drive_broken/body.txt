@@ -1,0 +1,10 @@
+{% autoescape off %}Hi {{ first_name }},
+
+Google Drive got disconnected from Zinwe. Connect it again on the Storage page:
+{{ storage_url }}
+
+Until then, new files stay on your team's PCs, and files already in your Google Drive open again once the same Google account is connected.
+
+The Zinwe team
+SKYTECHNO, New Delhi
+{% endautoescape %}

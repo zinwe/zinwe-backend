@@ -38,6 +38,11 @@ K2 (DECISIONS L25) adds the other kinds of member-api T-AUTH, as path lists chec
 - staff routes (`STAFF_PREFIXES` + `STAFF_PATHS`): only a staff `Token` gets in; an ordinary owner (token or cookie),
   a PC and a member are refused. A view with `IsAdminUser` outside the staff list, or a staff-listed view without it,
   fails the sweep.
+
+v1.8 (spec v18 §3.13, the "T" column) adds token-only owner routes (`TOKEN_ONLY_PREFIXES`: `/api/drive/`,
+`/api/storage/`, `/api/owner/`): only the owner's `Token` gets in. No `SessionAuthentication` (a cookie is never enough),
+`IsOwner` in the permissions, and an owner cookie, a staff `Token`, a PC and a member are refused. `PUBLIC_PATHS` under
+those prefixes (the Google OAuth callback) take no authentication class at all, so no cookie is ever read there.
 """
 from __future__ import annotations
 
@@ -58,6 +63,7 @@ from rest_framework.test import APIRequestFactory
 from rest_framework.views import APIView
 
 from z_auth.models import User
+from z_devices.authentication import IsOwner
 from z_devices.models import Device, Member
 
 from . import _probe
@@ -184,6 +190,9 @@ DEVICE_OR_OWNER: set[str] = {
 # L25: the staff routes (`IsAdminUser`): the admin console and the analytics summary.
 STAFF_PREFIXES = ("api/admin/",)
 STAFF_PATHS: set[str] = {"api/analytics/summary/"}
+# v18 §3.13 "T": owner `Token` only (Drive, Storage, owner Today); the public OAuth callback is the one exception.
+TOKEN_ONLY_PREFIXES = ("api/drive/", "api/storage/", "api/owner/")
+PUBLIC_PATHS: set[str] = {"api/drive/callback/"}
 
 MEMBER_KINDS = {"M", "M0", "T·D·M", "T·M"}
 MEMBER_ONLY_KINDS = {"M", "M0"}
@@ -195,7 +204,7 @@ MEMBER_OPENINGS = ("api/chat/preview/",)
 # X5 `GET /api/app/version/` is AllowAny and takes no credential at all (member-api §3).
 NO_CREDENTIAL = ("api/app/version/",)
 NEVER_MEMBER = ("api/devices/", "api/chat/", "api/admin/", "api/auth/", "api/support/", "api/payments/",
-                "api/analytics/", "api/marketing/", "admin/")
+                "api/analytics/", "api/marketing/", "admin/", *TOKEN_ONLY_PREFIXES)
 METHODS = ("get", "post", "put", "patch", "delete")
 
 
@@ -251,12 +260,18 @@ class Classes:
     device_or_owner: set[str]
     staff_prefixes: tuple[str, ...]
     staff_paths: set[str]
+    token_only_prefixes: tuple[str, ...] = ()
+    public_paths: set[str] = field(default_factory=set)
 
     def is_staff(self, path: str) -> bool:
         return path.startswith(self.staff_prefixes) or path in self.staff_paths
 
+    def is_token_only(self, path: str) -> bool:
+        return bool(self.token_only_prefixes) and path.startswith(self.token_only_prefixes) \
+            and path not in self.public_paths
 
-REAL_CLASSES = Classes(DEVICE_ONLY, DEVICE_OR_OWNER, STAFF_PREFIXES, STAFF_PATHS)
+
+REAL_CLASSES = Classes(DEVICE_ONLY, DEVICE_OR_OWNER, STAFF_PREFIXES, STAFF_PATHS, TOKEN_ONLY_PREFIXES, PUBLIC_PATHS)
 
 
 @dataclass
@@ -477,7 +492,16 @@ class Sweep:
                 self.problems.append(f"{route.path}: a staff view (IsAdminUser) outside the staff path lists")
             if c.is_staff(route.path) and not staff_view:
                 self.problems.append(f"{route.path}: on the staff path list but not an IsAdminUser view")
-        for path in sorted(device_listed | c.staff_paths):
+            if c.is_token_only(route.path):
+                if any(isinstance(a, SessionAuthentication) for a in view.get_authenticators()):
+                    self.problems.append(f"{route.path}: a token-only owner route with SessionAuthentication "
+                                         f"(a cookie would be enough)")
+                if IsOwner not in permission_types(view.get_permissions()):
+                    self.problems.append(f"{route.path}: a token-only owner route without IsOwner")
+            if route.path in c.public_paths and view.get_authenticators():
+                self.problems.append(f"{route.path}: a public path with authentication classes (it would read a "
+                                     f"cookie or a token)")
+        for path in sorted(device_listed | c.staff_paths | c.public_paths):
             if path not in seen:
                 self.problems.append(f"{path}: listed as a PC or staff route, but it is not a route")
 
@@ -563,6 +587,10 @@ class Sweep:
         if c.is_staff(path):
             self.admitted("staff_token", method, route, outcomes["staff_token"])
             for k in ("owner_token", "owner_session", "device", "bare_device"):
+                self.refused(k, method, route, *creds[k], kwargs)
+        if c.is_token_only(path):
+            self.admitted("owner_token", method, route, outcomes["owner_token"])
+            for k in ("owner_session", "staff_token", "device", "bare_device", "member"):
                 self.refused(k, method, route, *creds[k], kwargs)
 
     def run(self) -> list[str]:
@@ -842,6 +870,74 @@ class SweepConsentAndClassTests(_SweepCase):
         problems = self.run_classes([path("api/admin/loose/", v["loose_staff"])], classes)
         self.assertIn("api/admin/loose/: on the staff path list but not an IsAdminUser view", problems)
         self.assertTrue(any(p.startswith("owner_token: GET api/admin/loose/ admitted") for p in problems), problems)
+
+    # --- v18 §3.13: token-only owner routes and the public OAuth callback ---------------------------------------
+
+    def _owner_views(self) -> dict[str, Any]:
+        from rest_framework.authentication import TokenAuthentication
+        from rest_framework.permissions import AllowAny, IsAuthenticated
+        from rest_framework.response import Response as R
+
+        from z_drive.views import IsNotStaff
+
+        def view(auth: list, perms: list) -> Any:
+            return type("V", (APIView,), {"authentication_classes": auth, "permission_classes": perms,
+                                          "get": lambda self, request: R({})}).as_view()
+
+        return {
+            "ok": view([TokenAuthentication], [IsOwner, IsNotStaff]),
+            "cookie": view([TokenAuthentication, SessionAuthentication], [IsOwner, IsNotStaff]),
+            "loose": view([TokenAuthentication], [IsAuthenticated]),
+            "public": view([], [AllowAny]),
+            "public_with_auth": view([TokenAuthentication], [AllowAny]),
+        }
+
+    def drive_classes(self) -> Classes:
+        return Classes(set(), set(), (), set(), ("api/drive/",), {"api/drive/callback/"})
+
+    def test_a_token_only_owner_route_passes(self) -> None:
+        from django.urls import path
+
+        v = self._owner_views()
+        problems = self.run_classes([path("api/drive/", v["ok"]), path("api/drive/callback/", v["public"])],
+                                    self.drive_classes())
+        self.assertEqual(problems, [], problems)
+
+    def test_a_cookie_on_a_token_only_route_is_flagged(self) -> None:
+        from django.urls import path
+
+        problems = self.run_classes([path("api/drive/", self._owner_views()["cookie"])], self.drive_classes())
+        self.assertIn("api/drive/: a token-only owner route with SessionAuthentication (a cookie would be enough)",
+                      problems)
+        self.assertTrue(any(p.startswith("owner_session: GET api/drive/ admitted") for p in problems), problems)
+
+    def test_a_token_only_route_without_is_owner_is_flagged(self) -> None:
+        from django.urls import path
+
+        problems = self.run_classes([path("api/drive/", self._owner_views()["loose"])], self.drive_classes())
+        self.assertIn("api/drive/: a token-only owner route without IsOwner", problems)
+        self.assertTrue(any(p.startswith("staff_token: GET api/drive/ admitted") for p in problems), problems)
+
+    def test_the_public_callback_reads_no_credential(self) -> None:
+        from django.urls import path
+
+        problems = self.run_classes([path("api/drive/callback/", self._owner_views()["public_with_auth"])],
+                                    self.drive_classes())
+        self.assertIn("api/drive/callback/: a public path with authentication classes (it would read a cookie or a "
+                      "token)", problems)
+        problems = self.run_classes([], self.drive_classes())
+        self.assertIn("api/drive/callback/: listed as a PC or staff route, but it is not a route", problems)
+
+    def test_a_member_token_under_an_owner_only_prefix_is_flagged(self) -> None:
+        from django.urls import path
+
+        from rest_framework.response import Response as R
+
+        member_view = type("V", (APIView,), {"authentication_classes": [MemberTokenAuthentication],
+                                             "permission_classes": [IsMemberApp],
+                                             "get": lambda self, request: R({})}).as_view()
+        problems = self.sweep(walk([path("api/drive/", member_view)]), {}, {}).run()
+        self.assertIn("api/drive/: takes a Member token outside the member prefixes", problems)
 
 
 class MemberThrottleHazardTests(TestCase):
