@@ -296,6 +296,9 @@ REST_FRAMEWORK = {
         "push_device": "30/hour",
         "push_settings": "120/min",
         "app_version": "600/hour",
+        # v1.7 D9 (CHAT-03, core C43): link previews, per member / PC / owner. Answers are cached per URL, so a
+        # chat full of the same link costs one fetch; this caps how many different links one caller can make us open.
+        "chat_preview": env_str("ZINWE_THROTTLE_CHAT_PREVIEW", "60/min"),
     },
     # Adds `retry_after` (seconds) to every 429 body.
     "EXCEPTION_HANDLER": "z_main.exceptions.exception_handler",

@@ -8,14 +8,20 @@ from typing import Any
 
 from django.http import Http404, HttpResponse
 from rest_framework import serializers, status
+from rest_framework.authentication import TokenAuthentication
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from z_apps.actor import actor
+from z_apps.authentication import IsMemberActor, MemberScopedThrottle, MemberTokenAuthentication
+from z_apps.consent import ConsentGate
 from z_auth import entitlements as plan
 from z_devices.authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsDevice, IsOwner
 
-from . import files, services
+from . import files, preview, services
 from .models import ChatMessage
 
 
@@ -683,3 +689,45 @@ class DevicePeopleView(_DeviceView):
             m = p.pop("_m")
             out.append({**p, "picture": picture_payload(m, request)})
         return Response(out)
+
+
+# --- Link preview (v1.7 D9, CHAT-03, core C43) ----------------------------------------------------------------------
+
+
+class LinkPreviewView(APIView):
+    """
+    GET /api/chat/preview/?url=<http(s) url> -> 200 {title, site, icon} | 400/404/410/422 no card (clients may cache)
+    | 429/502/503/504 ask later (Retry-After). Auth T·D·M (core C43): the owner's Token, a PC with a member (Device), or
+    a member session (with the current notice, `ConsentGate`). No plan module: links show in every chat, the admin
+    chat included. Throttle `chat_preview` per member / PC / owner. The SSRF guard and the cache live in
+    `z_chat.preview`; nothing about the caller is sent to the site.
+    """
+
+    authentication_classes = [TokenAuthentication, DeviceTokenAuthentication, MemberTokenAuthentication]
+    permission_classes = [IsOwner | IsMemberActor, ConsentGate]
+    throttle_scope = "chat_preview"
+
+    def get_throttles(self):  # type: ignore[no-untyped-def]
+        kind = actor(self.request).kind
+        if kind == "member":
+            return [MemberScopedThrottle()]
+        if kind == "device":
+            return [DeviceScopedThrottle()]
+        if kind == "owner":
+            return [ScopedRateThrottle()]
+        raise PermissionDenied("Unknown caller.")
+
+    def get(self, request: Request) -> Response:
+        url = request.query_params.get("url", "")
+        answer = preview.preview(url)
+        if answer.status == 200:
+            response = Response(answer.body)
+            response["Cache-Control"] = "private, max-age=3600"
+            return response
+        response = Response(answer.body or {"detail": "No preview for this link."}, status=answer.status)
+        if answer.retry_after:
+            response["Retry-After"] = str(answer.retry_after)
+        if answer.status >= 500:
+            # The other site failed, not us: no "Bad Gateway" error row in the ops log (django.request).
+            response._has_been_logged = True  # type: ignore[attr-defined]
+        return response

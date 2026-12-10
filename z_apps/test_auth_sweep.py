@@ -96,6 +96,8 @@ ROUTE_KINDS: dict[str, str] = {
     "api/tasks/<int:task_id>/place/": "T·D·M",
     "api/tasks/<int:task_id>/attachments/": "T·D·M",
     "api/tasks/<int:task_id>/attachments/<uuid:file_id>/": "T·D·M",
+    # D9 (core C43): the chat link preview: owner Token, a PC with a member, a member session.
+    "api/chat/preview/": "T·D·M",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.
@@ -187,7 +189,9 @@ MEMBER_KINDS = {"M", "M0", "T·D·M", "T·M"}
 MEMBER_ONLY_KINDS = {"M", "M0"}
 DEVICE_KINDS = {"T·D·M"}
 # member-api M1: the prefix tells the token kind.
-MEMBER_PREFIXES = ("api/member/", "api/push/", "api/live/", "api/tasks/", "api/app/version/")
+MEMBER_PREFIXES = ("api/member/", "api/push/", "api/live/", "api/tasks/", "api/app/version/", "api/chat/preview/")
+# Exact routes under a NEVER_MEMBER prefix that a contract change row opens to members (core C43: link preview).
+MEMBER_OPENINGS = ("api/chat/preview/",)
 # X5 `GET /api/app/version/` is AllowAny and takes no credential at all (member-api §3).
 NO_CREDENTIAL = ("api/app/version/",)
 NEVER_MEMBER = ("api/devices/", "api/chat/", "api/admin/", "api/auth/", "api/support/", "api/payments/",
@@ -426,7 +430,8 @@ class Sweep:
             if takes_member and kind not in MEMBER_KINDS:
                 self.problems.append(f"{route.path}: takes a Member token but is not in ROUTE_KINDS "
                                      f"as M/M0/T·D·M/T·M (silent opening)")
-            if takes_member and (route.path.startswith(NEVER_MEMBER) or not route.path.startswith(MEMBER_PREFIXES)):
+            never = route.path.startswith(NEVER_MEMBER) and route.path not in MEMBER_OPENINGS
+            if takes_member and (never or not route.path.startswith(MEMBER_PREFIXES)):
                 self.problems.append(f"{route.path}: takes a Member token outside the member prefixes")
             if kind in MEMBER_KINDS and not takes_member:
                 self.problems.append(f"{route.path}: listed as {kind} but has no MemberTokenAuthentication")

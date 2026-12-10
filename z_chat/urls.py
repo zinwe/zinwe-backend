@@ -24,4 +24,6 @@ urlpatterns = [
     path("reports/<int:report_id>/handled/", views.ReportHandledView.as_view(), name="report-handled"),
     path("settings/", views.SettingsView.as_view(), name="settings"),
     path("prefs/", views.PrefsView.as_view(), name="prefs"),
+    # v1.7 D9 (CHAT-03, core C43): link preview, T·D·M (owner Token, a PC with a member, a member session).
+    path("preview/", views.LinkPreviewView.as_view(), name="preview"),
 ]
