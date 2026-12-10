@@ -274,6 +274,19 @@ class VoiceNoteTests(FileCase):
             self.assertEqual((r.status_code, r.json()), (400, bad), mime)
         self.assertFalse(ChatFile.objects.exists())
 
+    def test_a_program_or_other_name_is_never_a_voice_note_finding_5_10(self) -> None:
+        """Finding be-int17 #5/#10: `voice_note` can't turn "run.exe" (or any non-sound name) into an audio bubble."""
+        bad = {"name": ["A voice note is WebM, Ogg or MP4 audio."]}
+        for name in ("run.exe", "x.hta", "invoice.exe", "Voice note.webm.exe", "notes.pdf", "Voice note", "clip.mp3"):
+            r = self.register(name, 9000, voice_note=True, mime="audio/webm", duration_s=5)
+            self.assertEqual((r.status_code, r.json()), (400, bad), name)
+        self.assertFalse(ChatFile.objects.exists())
+        for name in ("Voice note.webm", "v.ogg", "v.oga", "v.opus", "v.m4a", "v.MP4"):
+            self.assertEqual(self.registered(name, 9000, voice_note=True, mime="audio/ogg", duration_s=5)["kind"],
+                             "audio", name)
+        program = self.registered("run.exe", 9000, mime="audio/webm", duration_s=5)  # without the flag: a file
+        self.assertEqual((program["kind"], program["risky"]), ("file", True))
+
     def test_the_length_is_required_and_at_most_two_minutes(self) -> None:
         none = {"duration_s": ["Say how long the voice note is."]}
         long = {"duration_s": ["A voice note can be up to 2 minutes."]}

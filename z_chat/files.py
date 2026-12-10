@@ -61,6 +61,9 @@ DOCUMENT_EXTS = frozenset({
 # stays on the sender's device like every file (no storage change); the server checks the type and the length.
 VOICE_MIMES = frozenset({"audio/webm", "audio/ogg", "audio/mp4"})
 VOICE_MAX_SECONDS = 120  # 2 minutes (L34); `duration_s` is stored rounded, so 120.4 s passes and 120.5 s does not
+# The names a voice note may have: a recorder's sound file (finding be-int17 #5/#10: `voice_note` never makes a
+# program or any other file "audio", whatever MIME type it claims).
+VOICE_EXTS = frozenset({"webm", "ogg", "oga", "opus", "m4a", "mp4"})
 # Containers that hold sound or pictures: with an `audio/*` type from the allow-list they are audio, not video.
 AUDIO_CONTAINER_EXTS = frozenset({"webm", "mp4", "ogg"})
 RISKY_EXTS = frozenset({
@@ -148,9 +151,11 @@ def base_mime(mime: str) -> str:
     return (mime or "").split(";", 1)[0].strip().lower()
 
 
-def voice_note_duration(mime: str, duration: Any) -> int:
-    """CHAT-04: the checks a voice note's registration gets (type on the allow-list, a length of at most 2 minutes);
-    returns the stored length in whole seconds (at least 1)."""
+def voice_note_duration(mime: str, duration: Any, name: str) -> int:
+    """CHAT-04: the checks a voice note's registration gets (a sound file's name, type on the allow-list, a length of
+    at most 2 minutes); returns the stored length in whole seconds (at least 1)."""
+    if extension(name) not in VOICE_EXTS:
+        raise FileRefused(VOICE_BAD_TYPE, field="name")
     if base_mime(mime) not in VOICE_MIMES:
         raise FileRefused(VOICE_BAD_TYPE, field="mime")
     if duration is None or duration <= 0:
@@ -298,8 +303,8 @@ def register(owner_id: int, by_member_id: int | None, holder: str, max_mb: int, 
     duration = data.get("duration_s")
     seconds = int(round(duration)) if duration is not None else None
     kind = kind_for(name, mime)
-    if data.get("voice_note"):  # CHAT-04: always audio, whatever the name says
-        seconds, kind = voice_note_duration(mime, duration), ChatFile.Kind.AUDIO
+    if data.get("voice_note"):  # CHAT-04: a sound file's name + an allowed audio type: always audio
+        seconds, kind = voice_note_duration(mime, duration, name), ChatFile.Kind.AUDIO
     now = timezone.now()
     return ChatFile.objects.create(
         id=uuid.uuid4(), owner_id=owner_id, by_member_id=by_member_id, name=name, mime=mime, size=size, sha256=sha,
