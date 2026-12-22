@@ -189,7 +189,19 @@ class _Case(LiveCase):
         return outside_loop(lambda: LiveEvent.objects.create(owner=self.c.owner, recipient=recipient, type=type,
                                                              data={"n": 1} if data is None else data, **kw))
 
+    def keep_newest(self) -> None:
+        """Start z_live on an outbox as production keeps it. `services.prune` never deletes the newest row, so a used
+        outbox is never empty and z_live starts at its real head. A test outbox that is empty is not: SQLite rolls its
+        id counter back with each test (the next id is 1), PostgreSQL never rolls a sequence back (the next id is
+        whatever earlier tests left, e.g. 2119). There z_live would start at 0, open every lower id as a gap (W stays
+        0 for 5 s) and answer a poll `after=0` with `cursor_too_old`, so a test would pass on one database and fail
+        on the other. One row of the other company (no subject here ever sees it) makes both start at the head."""
+        if not LiveEvent.objects.exists():
+            other = self.other.owner
+            LiveEvent.objects.create(owner=other, recipient=f"o{other.pk}", type="feed.changed", data={"n": 0})
+
     async def started(self, **limits: Any) -> LiveApp:
+        outside_loop(self.keep_newest)
         app = self.make_app(**limits)
         await app.start()
         return app
