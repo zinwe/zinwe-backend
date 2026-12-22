@@ -336,7 +336,8 @@ class TaskPlaceView(_TasksView):
     PUT /api/tasks/<id>/place/ -- {lane: today|next|done, after_id?} -> {task_id, board, updated_at} (D6, contract 6.3).
     Today / Next: the caller's own placement for today; the due date never changes (L37). Done: the matching action
     with its undo, answered with `task` too (its `my_undo`). Out of Done: the undo (a member after 5 min: 409
-    undo_locked), the owner reopens after the window.
+    undo_locked), the owner reopens after the window. A PC may add `client_updated_at` (tasks C38): its clock dates
+    the done / undo the drag runs on its member's personal task.
     """
 
     def put(self, request: Request, task_id: int) -> Response:
@@ -346,7 +347,8 @@ class TaskPlaceView(_TasksView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         try:
-            answer = task_service.place(self.caller, task_id, data["lane"], data["after_id"])
+            answer = task_service.place(self.caller, task_id, data["lane"], data["after_id"],
+                                        client_updated_at=data["client_updated_at"])
         except TaskRefused as exc:
             return _refused(exc)
         except TaskForbidden as exc:

@@ -229,6 +229,7 @@ class TaskPlaceSerializer(serializers.Serializer):
 
     lane = serializers.ChoiceField(choices=["today", "next", "done"])
     after_id = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
+    client_updated_at = serializers.DateTimeField(required=False, allow_null=True, default=None)  # C38, PCs only
 
 
 class TaskAttachSerializer(serializers.Serializer):

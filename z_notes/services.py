@@ -67,9 +67,12 @@ def one_of(value: Any, choices: Any) -> bool:
 
 
 class NoteRefused(Exception):
-    def __init__(self, message: str, field: str = "detail") -> None:
+    """400 `{"<field>": ["Plain sentence."]}`, plus `"code"` when the contract names one (v19 §3.6, L79:
+    `client_id_taken`)."""
+
+    def __init__(self, message: str, field: str = "detail", code: str | None = None) -> None:
         super().__init__(message)
-        self.message, self.field = message, field
+        self.message, self.field, self.code = message, field, code
 
 
 class NoteForbidden(Exception):
@@ -625,7 +628,8 @@ def create(viewer: Viewer, data: dict[str, Any]) -> tuple[Note, bool]:
         if found is None:
             if not client_id:
                 raise
-            raise NoteRefused("That client_id was already used. Send a new one.", field="client_id") from None
+            raise NoteRefused("That client_id was already used. Send a new one.", field="client_id",
+                              code="client_id_taken") from None
         return found, False
     return note, True
 
@@ -807,7 +811,7 @@ def soft_delete(note: Note, reason: str) -> None:
     """Delete a note in the caller's transaction: a Secret card's blob is wiped, the note's text is blanked (the row
     stays as the tombstone for syncs and, for a card, for its reveal log), its files stop, and the people who could
     read it get `note.removed` (earlier live rows of it are scrubbed)."""
-    from z_chat import files as chat_files
+    from z_chat.models import ChatFile
 
     from . import secrets
 
@@ -815,11 +819,12 @@ def soft_delete(note: Note, reason: str) -> None:
     now = timezone.now()
     if note.kind == Note.Kind.SECRET:
         secrets.wipe_card(note, now)
-    for nf in NoteFile.objects.filter(note=note).select_related("file"):
-        chat_files.stop(nf.file)
-    ink = NoteInk.objects.filter(note=note).select_related("png_file").first()
-    if ink is not None and ink.png_file is not None:
-        chat_files.stop(ink.png_file)
+    # BD5a: every file of the note (and its drawing's PNG) stops being shared. One UPDATE, not `files.stop()` per file:
+    # the note itself is removed below, so no `note.upsert` for a file state may go out first (tasks' `_stop_files`).
+    file_ids = list(NoteFile.objects.filter(note=note).values_list("file_id", flat=True))
+    file_ids += list(NoteInk.objects.filter(note=note, png_file__isnull=False).values_list("png_file_id", flat=True))
+    if file_ids:
+        ChatFile.objects.filter(pk__in=file_ids, stopped_at__isnull=True).update(stopped_at=now, thumb=None)
     NoteItem.objects.filter(note=note).delete()
     NoteInk.objects.filter(note=note).delete()
     Note.objects.filter(pk=note.pk).update(

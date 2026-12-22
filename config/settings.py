@@ -553,7 +553,8 @@ ZINWE_FCM_STUB_ALLOWED = DEBUG or sys.argv[1:2] == ["test"]
 ZINWE_PHONE_PUSH_INLINE = sys.argv[1:2] == ["test"]
 
 # --- v1.9 BE-09 AI voice (z_voice, specs/v19.md §8, §13) -------------------------------------------------------------
-# Master switch: off -> cloud voice to text answers 403 `ai_voice_off` (voice on the device always works).
+# Master switch: off -> cloud voice to text answers 403 `ai_voice_off` and voice commands read with the rules only
+# (voice on the device always works).
 ZINWE_AI_VOICE_ENABLED = env_bool("ZINWE_AI_VOICE_ENABLED", False)
 # The speech provider: "google" | "fake" | "off". Google Speech-to-Text v2 needs all four names below (the deploy's
 # `stt` step uploads the service account file into shared/; never in a repo, never read by an agent).
@@ -564,6 +565,9 @@ ZINWE_STT_GOOGLE_MODEL = env_str("ZINWE_STT_GOOGLE_MODEL", "")
 ZINWE_STT_GOOGLE_CREDENTIALS_FILE = env_str("ZINWE_STT_GOOGLE_CREDENTIALS_FILE", "")
 # The fake provider is honoured only with DEBUG or in the test run (like the FCM stub).
 ZINWE_STT_FAKE_ALLOWED = DEBUG or sys.argv[1:2] == ["test"]
+# Voice commands (VOICE-03, specs/v19.md §8.3, V12, Q19): a low rules read goes to this Anthropic model (key:
+# ANTHROPIC_API_KEY above) while ZINWE_AI_VOICE_ENABLED is on; a cheaper model only on the owner's word.
+ZINWE_VOICE_MODEL = env_str("ZINWE_VOICE_MODEL", "claude-opus-5-5")
 
 # --- v1.7 BE-07 minimum app version (z_apps.versions, core §6) -------------------------------------------------------
 # The rules' per-process cache (core §6: 60 s); 0 in the test run so a saved rule counts at once.

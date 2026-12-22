@@ -98,3 +98,39 @@ def scrub_note(note: Note, recipients: Iterable[str] | None = None) -> int:
         return changed
 
     return scrub(_ref(note), blank, recipients=list(recipients) if recipients is not None else None)
+
+
+def _bump_and_upsert(note_ids: Iterable[int], reason: str) -> int:
+    """A note's NoteJSON changed without anyone editing it (one of its files changed state): `rev` + 1 and
+    `note.upsert` with no actor, in the caller's transaction (core §3.14)."""
+    from django.db.models import F
+    from django.utils import timezone
+
+    from .render import with_details
+
+    sent = 0
+    for note_id in sorted(set(note_ids)):
+        if not Note.objects.filter(pk=note_id, deleted_at__isnull=True).update(rev=F("rev") + 1,
+                                                                               updated_at=timezone.now()):
+            continue
+        note = with_details(Note.objects.filter(pk=note_id)).get()
+        sent += note_upsert(note, reason, None)
+    return sent
+
+
+def note_file_changed(f: Any) -> int:
+    """BD5a: a note's file stopped being shared or its holder lost it (`z_chat.files._line_changed`): reason
+    `file_state` (the word L79 gives task files). A file already unlinked from its note sends nothing here."""
+    from .access import notes_of_file
+
+    return _bump_and_upsert(notes_of_file(f.pk), "file_state")
+
+
+def note_files_expired(file_ids: Iterable[Any]) -> int:
+    """BD5a: the hourly prune marked these files too old (30 days): their notes show "Not shared any more"."""
+    from .models import NoteFile, NoteInk
+
+    ids = list(file_ids)
+    note_ids = list(NoteFile.objects.filter(file_id__in=ids).values_list("note_id", flat=True))
+    note_ids += list(NoteInk.objects.filter(png_file_id__in=ids).values_list("note_id", flat=True))
+    return _bump_and_upsert(note_ids, "file_state")

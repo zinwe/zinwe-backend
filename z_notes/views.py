@@ -32,7 +32,7 @@ from z_apps.authentication import IsMemberActor, MemberScopedThrottle, MemberTok
 from z_apps.consent import ConsentGate
 from z_devices.authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsOwner
 
-from . import crypto, secrets, services
+from . import crypto, media, secrets, services
 from .viewer import Viewer, from_request
 
 NOT_FOUND = {"detail": "Note not found."}
@@ -42,7 +42,10 @@ SECRET_EXPIRED = {"code": "secret_expired", "detail": "This Secret card was dele
 
 def _error(exc: Exception, viewer: Viewer | None = None) -> Response:
     if isinstance(exc, services.NoteRefused):
-        return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
+        body: dict[str, Any] = {exc.field: [exc.message]}
+        if exc.code:
+            body["code"] = exc.code
+        return Response(body, status=status.HTTP_400_BAD_REQUEST)
     if isinstance(exc, services.NoteForbidden):
         return Response({"code": exc.code, "detail": exc.detail}, status=status.HTTP_403_FORBIDDEN)
     if isinstance(exc, services.NoteConflict):
@@ -256,3 +259,74 @@ class SecretLogView(_NotesView):
         response = Response(rows)
         response["Cache-Control"] = "no-store"
         return response
+
+
+# --- BD4 ink (§5) and BD5a files (§6) --------------------------------------------------------------------------------
+
+NO_DRAWING = {"detail": "This note has no drawing."}
+FILE_NOT_FOUND = {"detail": "That file isn't in this note."}
+
+
+class NoteInkView(_NotesView):
+    """PUT /api/notes/<id>/ink/ {"w", "h", "strokes", "thumb_b64", "png_file_id"?} -> NoteJSON · GET -> stroke JSON v1."""
+
+    def get(self, request: Request, note_id: int) -> Response:
+        strokes = media.get_ink(self.viewer, note_id)
+        if strokes is None:
+            note = services.get_note(self.viewer, note_id)
+            return Response(NOT_FOUND if note is None else NO_DRAWING, status=404)
+        response = Response(strokes)
+        response["Cache-Control"] = "private, no-cache"
+        return response
+
+    def put(self, request: Request, note_id: int) -> Response:
+        try:
+            note = media.put_ink(self.viewer, note_id, request.data)
+        except HANDLED as exc:
+            return _error(exc, self.viewer)
+        if note is None:
+            return Response(NOT_FOUND, status=404)
+        return Response(self.note_body(note))
+
+
+class NoteInkThumbView(_NotesView):
+    """GET /api/notes/<id>/ink/thumb/ -> the drawing's preview (image/jpeg or image/webp, <= 40 KB)."""
+
+    def get(self, request: Request, note_id: int) -> Any:
+        from django.http import HttpResponse
+
+        found = media.get_thumb(self.viewer, note_id)
+        if found is None:
+            return Response(NOT_FOUND, status=404)
+        data, mime = found
+        response = HttpResponse(data, content_type=mime)
+        response["Cache-Control"] = "private, no-cache"
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
+
+
+class NoteFilesView(_NotesView):
+    """POST /api/notes/<id>/files/ {"file_id"} -> NoteJSON (the caller's own registration, under 1 hour old)."""
+
+    def post(self, request: Request, note_id: int) -> Response:
+        try:
+            note = media.add_file(self.viewer, note_id, request.data)
+        except HANDLED as exc:
+            return _error(exc, self.viewer)
+        if note is None:
+            return Response(NOT_FOUND, status=404)
+        return Response(self.note_body(note))
+
+
+class NoteFileView(_NotesView):
+    """DELETE /api/notes/<id>/files/<file_id>/ -> NoteJSON (the file leaves the note and stops being shared)."""
+
+    def delete(self, request: Request, note_id: int, file_id: Any) -> Response:
+        try:
+            note = media.remove_file(self.viewer, note_id, file_id)
+        except HANDLED as exc:
+            return _error(exc, self.viewer)
+        if note is None:
+            visible = services.get_note(self.viewer, note_id)
+            return Response(NOT_FOUND if visible is None else FILE_NOT_FOUND, status=404)
+        return Response(self.note_body(note))

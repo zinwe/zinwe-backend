@@ -113,6 +113,16 @@ ROUTE_KINDS: dict[str, str] = {
     # `api/voice/settings/` takes the owner's Token only (no Member, no Device): it is no ROUTE_KINDS row.
     "api/voice/transcribe/": "T·D·M",
     "api/voice/usage/": "T·D·M",
+    # v1.9 BD4 / BD5a (specs/v19.md §3.4, §5, §6): a note's drawing and its files, same callers as the note itself.
+    "api/notes/<int:note_id>/ink/": "T·D·M",
+    "api/notes/<int:note_id>/ink/thumb/": "T·D·M",
+    "api/notes/<int:note_id>/files/": "T·D·M",
+    "api/notes/<int:note_id>/files/<uuid:file_id>/": "T·D·M",
+    # v1.9 BD8 (specs/v19.md §8.3): the voice command reader (writes nothing but the minutes row).
+    "api/voice/command/": "T·D·M",
+    # v1.9 BD9 (specs/v19.md §12, L79): the unread badge for the extension and the phones, owner Token or a member
+    # session, never a PC (the Windows app has its own counts).
+    "api/unread/": "T·M",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.
@@ -165,6 +175,10 @@ ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
     "api/notes/<int:note_id>/secret/": _note_id_of,
     "api/notes/<int:note_id>/secret/reveal/": _note_id_of,
     "api/notes/<int:note_id>/secret/log/": _note_id_of,
+    "api/notes/<int:note_id>/ink/": _note_id_of,
+    "api/notes/<int:note_id>/ink/thumb/": _note_id_of,
+    "api/notes/<int:note_id>/files/": _note_id_of,
+    "api/notes/<int:note_id>/files/<uuid:file_id>/": _note_id_of,  # file_id: a fresh uuid (404 either way)
 }
 # core §4.5: the member routes that stay open while a session hasn't accepted the current notice (path -> methods).
 CONSENT_EXEMPT: dict[str, set[str]] = {
@@ -230,7 +244,7 @@ MEMBER_ONLY_KINDS = {"M", "M0"}
 DEVICE_KINDS = {"T·D·M"}
 # member-api M1: the prefix tells the token kind.
 MEMBER_PREFIXES = ("api/member/", "api/push/", "api/live/", "api/tasks/", "api/app/version/", "api/chat/preview/",
-                   "api/notes/", "api/voice/")
+                   "api/notes/", "api/voice/", "api/unread/")
 # Exact routes under a NEVER_MEMBER prefix that a contract change row opens to members (core C43: link preview).
 MEMBER_OPENINGS = ("api/chat/preview/",)
 # X5 `GET /api/app/version/` is AllowAny and takes no credential at all (member-api §3).

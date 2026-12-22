@@ -454,6 +454,7 @@ class Task(models.Model):
         PAGE = "page", "Web page"
         VOICE = "voice", "Voice"
         SHARE = "share", "Shared from another app"
+        NOTE = "note", "Note"  # v1.9 BD9 (specs/v19.md §3.4, §12 row 4): "Make a task" from a note
 
     class Priority(models.TextChoices):
         NORMAL = "normal", "Normal"

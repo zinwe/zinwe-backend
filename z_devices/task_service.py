@@ -62,7 +62,7 @@ CLIENT_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 ORDERS = ("newest", "due", "updated")
 SCOPES = ("all", "assigned", "personal")
 STATUSES = ("open", "done", "all")
-SOURCE_KINDS = ("chat_line", "admin_line", "page", "voice", "share")
+SOURCE_KINDS = ("chat_line", "admin_line", "page", "voice", "share", "note")  # `note`: v1.9 BD9
 # Done for the viewer (contract 6.1 rule 1). A member also counts their own `done_at` on a team task.
 OWNER_DONE = (S.APPROVED, S.CANCELLED, S.DONE)
 MEMBER_DONE = (S.REVIEW, S.APPROVED, S.CANCELLED, S.DONE)
@@ -519,7 +519,8 @@ def _clean_checklist(items: Any, personal: bool) -> list[Any]:
 
 
 def _check_source(actor: Actor, source: Any) -> dict[str, Any]:
-    """`source` = {kind, id?, url?}: Make task from a line checks the caller can see that line (400 otherwise)."""
+    """`source` = {kind, id?, url?}: Make task from a line checks the caller can see that line (400 otherwise); from a
+    note (v1.9 BD9, specs/v19.md §3.4) that the caller is in the note's audience, and never a Secret card (400)."""
     if not source:
         return {}
     kind = str(source.get("kind") or "")
@@ -532,9 +533,29 @@ def _check_source(actor: Actor, source: Any) -> dict[str, Any]:
     if kind in ("chat_line", "admin_line"):
         if not isinstance(line_id, int) or isinstance(line_id, bool) or not _can_see_line(actor, kind, line_id):
             raise TaskRefused("That message wasn't found.", field="source")
+    elif kind == "note":
+        if not isinstance(line_id, int) or isinstance(line_id, bool) or not _can_see_note(actor, line_id):
+            raise TaskRefused("That note wasn't found.", field="source")
     elif kind == "page" and not url:
         raise TaskRefused("Give the page's link.", field="source")
     return {"source_kind": kind, "source_id": line_id if isinstance(line_id, int) else None, "source_url": url}
+
+
+def _can_see_note(actor: Actor, note_id: int) -> bool:
+    """BD9: the note is live and in the caller's audience (z_notes.access, the one audience rule), and not a Secret
+    card (its value is never copied anywhere, §3.4). A PC without a member sees no note."""
+    from z_notes.access import note_for_task
+    from z_notes.models import Note
+    from z_notes.viewer import Viewer
+
+    if actor.is_owner:
+        viewer = Viewer("owner", actor.owner)
+    elif actor.member is not None:
+        viewer = Viewer("member", actor.owner, actor.member, "device" if actor.device is not None else "member")
+    else:
+        return False
+    note = note_for_task(viewer, note_id)
+    return note is not None and note.kind != Note.Kind.SECRET
 
 
 def _can_see_line(actor: Actor, kind: str, line_id: int) -> bool:
@@ -1553,14 +1574,17 @@ def _save_placement(task: Task, viewer: Member | None, values: dict[str, Any]) -
         return row
 
 
-def place(actor: Actor, task_id: int, lane: Any, after_id: Any = None) -> dict[str, Any]:
+def place(actor: Actor, task_id: int, lane: Any, after_id: Any = None,
+          client_updated_at: datetime | None = None) -> dict[str, Any]:
     """
     PUT tasks/<id>/place/ {lane, after_id} (contract 6.3, 7). Today / Next: this viewer's placement for today only,
     never the due date (L37); `task.placed` to the viewer's own subject. Done: the matching action with undo (member
     `done`, owner `approve`, personal `done`). Out of Done: `undo` inside the window; after it, or when the tile was
     closed by someone else, a member gets 409 undo_locked (UndoRefused), the owner reopens (restores a cancelled
     one). The owner's board has no personal tasks: placing one is 403 (finding 3). Answer {task_id, board,
-    updated_at} (+ `task` when an action ran).
+    updated_at} (+ `task` when an action ran). `client_updated_at` (tasks C38, L79): a PC's clock for the done / undo
+    a drag runs on its member's personal task, as on `/action/` (`pc_clock`: dates it, never refuses it); a Today /
+    Next move changes no task, so it dates nothing.
     """
     if lane not in LANES:
         raise TaskRefused("Pick today, next or done.", field="lane")
@@ -1576,12 +1600,12 @@ def place(actor: Actor, task_id: int, lane: Any, after_id: Any = None) -> dict[s
         _lock_board(actor)
         if lane == "done":
             if not _is_done_for(actor, task):
-                act(actor, task.pk, "approve" if actor.is_owner else "done")
+                act(actor, task.pk, "approve" if actor.is_owner else "done", client_updated_at=client_updated_at)
                 acted = True
             task = _require(actor, task_id, legacy=False)
             return {"task_id": task.pk, "board": board_of(actor, task), "updated_at": None, "task": task}
         if _is_done_for(actor, task):
-            _drag_back(actor, task)
+            _drag_back(actor, task, client_updated_at)
             acted = True
             task = _require(actor, task_id, legacy=False)
             if _is_done_for(actor, task):
@@ -1609,7 +1633,7 @@ def _locked_tile(task: Task) -> task_undo.UndoRefused:
         "undo_locked", f"This task is locked. Ask {work_tasks.owner_first_name(task.owner)} to reopen it.")
 
 
-def _drag_back(actor: Actor, task: Task) -> None:
+def _drag_back(actor: Actor, task: Task, client_updated_at: datetime | None = None) -> None:
     """
     Out of Done (contract 6.3). A member: their own undo inside its window; any other refusal goes to the caller
     (undo_locked, undo_conflict...). A tile someone else closed (the owner approved or cancelled, a teammate settled
@@ -1619,7 +1643,7 @@ def _drag_back(actor: Actor, task: Task) -> None:
     """
     if not actor.is_owner:
         try:
-            act(actor, task.pk, "undo")
+            act(actor, task.pk, "undo", client_updated_at=client_updated_at)
         except task_undo.UndoRefused as exc:
             if exc.code != "nothing_to_undo":
                 raise

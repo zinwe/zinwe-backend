@@ -186,6 +186,7 @@ class RetryScopeTests(NotesCase):
                                    format="json")
         self.assertEqual(response.status_code, 400, response.content)
         self.assertIn("client_id", response.json())
+        self.assertEqual(response.json()["code"], "client_id_taken")  # v19 §3.6 (L79)
         self.assertNotIn(PLANTED, response.content.decode())
         self.assertNotIn("Diary", response.content.decode())
 
@@ -198,6 +199,7 @@ class RetryScopeTests(NotesCase):
         with self.assertRaises(services.NoteRefused) as refused:
             services.create(viewer, {"kind": "text", "title": "New place", "client_id": "n_moved_001"})
         self.assertEqual(refused.exception.field, "client_id")
+        self.assertEqual(refused.exception.code, "client_id_taken")
         self.assertEqual(Note.objects.get(pk=old["id"]).owner_id, self.a.owner.pk)
         fresh = services.create(viewer, {"kind": "text", "title": "New place", "client_id": "n_moved_002"})[0]
         self.assertEqual(fresh.owner_id, self.b.owner.pk)

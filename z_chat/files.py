@@ -354,6 +354,32 @@ def attach(f: ChatFile, caption: str, *, line: Any = None, message: Any = None) 
     return f
 
 
+def attach_to_note(f: ChatFile) -> ChatFile:
+    """v1.9 BD5a (specs/v19.md §6): tie a claimed registration to a note (a file in a note, or a drawing's PNG). Like
+    `attach()` but with no line: the link lives in z_notes (`NoteFile`, `NoteInk.png_file`), so z_chat needs no
+    migration. Sets `attached_at` (the hourly prune no longer deletes it as unsent) and `expires_at` (30 days, the chat
+    rule, Q29). Inside the caller's transaction, right after `claim()`."""
+    now = timezone.now()
+    values = {"attached_at": now, "expires_at": f.expires_at or f.created_at + timedelta(days=FILE_KEEP_DAYS)}
+    # Conditional, as attach(): a second attach of the same registration (a race on SQLite) changes nothing.
+    if ChatFile.objects.filter(pk=f.pk, attached_at__isnull=True).update(**values) != 1:
+        raise FileRefused(NOT_FOUND, field="file_id")
+    for k, v in values.items():
+        setattr(f, k, v)
+    return f
+
+
+def _note_access(f: ChatFile, *, owner: Any = None, member: Any = None) -> bool | None:
+    """v1.9 BD5a (§6): a file in a note or a note's drawing PNG is reachable by the note's audience only (z_notes).
+    None = not a note's file (the other rules decide). Only an attached file with no line, message or task can be one,
+    so other files cost no query."""
+    if f.attached_at is None or f.task_id or f.chat_line_id or f.member_message_id:
+        return None
+    from z_notes.access import file_access
+
+    return file_access(f, owner=owner, member=member)
+
+
 def file_of(obj: Any) -> ChatFile | None:
     """The file on a ChatMessage or z_devices.Message (reverse one-to-one), or None."""
     if obj is None:
@@ -480,6 +506,9 @@ def owner_may_get(user: Any, f: ChatFile) -> bool:
         return services.visible_lines(conv, None).filter(pk=line.pk, deleted_at__isnull=True).exists()
     if f.member_message_id:
         return f.member_message.owner_id == user.pk
+    in_note = _note_access(f, owner=user)  # BD5a: before the "own file" fallback (§6)
+    if in_note is not None:
+        return in_note
     return f.by_member_id is None
 
 
@@ -502,6 +531,9 @@ def member_may_get(member: Any, f: ChatFile) -> bool:
         return services.visible_lines(conv, row).filter(pk=line.pk, deleted_at__isnull=True).exists()
     if f.member_message_id:
         return f.member_message.member_id == member.pk
+    in_note = _note_access(f, member=member)  # BD5a: before the "own file" fallback (§6)
+    if in_note is not None:
+        return in_note
     return f.by_member_id == member.pk
 
 
@@ -545,6 +577,11 @@ def _line_changed(f: ChatFile, reason: str = "edited") -> None:
             task_events.upsert(task.pk, reason, actor)
         return
     if not f.member_message_id:
+        if not f.chat_line_id and f.attached_at is not None:
+            # v1.9 BD5a: a note's file (or drawing PNG) changed state: the note's `files` / `ink.png` changed too.
+            from z_notes.events import note_file_changed
+
+            note_file_changed(f)
         return
     from z_devices.models import Message
     from z_live import events
@@ -691,9 +728,17 @@ def prune_chat_files(now: datetime | None = None, dry_run: bool = False) -> File
             with transaction.atomic():
                 task_ids = sorted(set(old.filter(task__isnull=False, stopped_at__isnull=True, gone_at__isnull=True)
                                       .values_list("task_id", flat=True)))
+                # v1.9 BD5a: note files (attached, no line / message / task) that go ok -> old, like task files.
+                note_file_ids = list(old.filter(task__isnull=True, chat_line__isnull=True, member_message__isnull=True,
+                                                attached_at__isnull=False, stopped_at__isnull=True,
+                                                gone_at__isnull=True).values_list("pk", flat=True))
                 old.update(deleted_at=now, thumb=None)
                 stale.delete()
                 _tasks_files_expired(task_ids, now)
+                if note_file_ids:
+                    from z_notes.events import note_files_expired
+
+                    note_files_expired(note_file_ids)
         except Exception as exc:  # noqa: BLE001 -- reported, the other jobs carry on
             result.failed.append(repr(exc))
     return result

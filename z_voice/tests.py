@@ -87,6 +87,26 @@ class PlanMinutesTests(_Case):
                               .values_list("code", "ai_voice_minutes")),
                          {"free": 30, "startups": 300, "teams": 1000, "businesses": 3000})
 
+    def test_legacy_plans_get_thirty_minutes_l79(self) -> None:
+        # DECISIONS L79 (z_auth 0049): early-access and pro get the free plan's 30 minutes until the 5.1 rework.
+        self.assertEqual(dict(Plan.objects.filter(code__in=["early-access", "pro"])
+                              .values_list("code", "ai_voice_minutes")), {"early-access": 30, "pro": 30})
+
+    def test_the_legacy_migration_keeps_a_staff_number_and_goes_back(self) -> None:
+        import importlib
+
+        from django.apps import apps as django_apps
+
+        step = importlib.import_module("z_auth.migrations.0049_legacy_plans_ai_voice")
+        Plan.objects.filter(code="pro").update(ai_voice_minutes=120)
+        Plan.objects.filter(code="early-access").update(ai_voice_minutes=0)
+        step.give_minutes(django_apps, None)
+        self.assertEqual(dict(Plan.objects.filter(code__in=["early-access", "pro"])
+                              .values_list("code", "ai_voice_minutes")), {"early-access": 30, "pro": 120})
+        step.take_back(django_apps, None)
+        self.assertEqual(dict(Plan.objects.filter(code__in=["early-access", "pro"])
+                              .values_list("code", "ai_voice_minutes")), {"early-access": 0, "pro": 120})
+
     def test_entitlements_follow_the_plan_and_zero_means_off_not_the_fallback(self) -> None:
         self.assertEqual(entitlements_for(self.c.owner).ai_voice_seconds, 300 * 60)
         Plan.objects.filter(code="startups").update(ai_voice_minutes=0)

@@ -401,3 +401,68 @@ class PlaceRaceTests(CommitTestCase):
         out = self.race([(self.tasks[0].pk, "today"), (self.tasks[0].pk, "next")])
         self.assertFalse([o for o in out if isinstance(o, Exception)], out)
         self.assertEqual(TaskPlacement.objects.filter(task=self.tasks[0]).count(), 1)
+
+
+class PlacePcClockC38Tests(BoardCase):
+    """C38 (contract tasks.md change row; Wave 9 finding): `PUT /place/` takes the PC's optional `client_updated_at`
+    like the other PC writes (C37). Dragging to Done or out of it dates the write with the PC's clock; it is never
+    refused by it, the stored clock never moves back, a member session's value is ignored, a bad one is 400."""
+
+    from .test_tasks_api import DeviceLastWriteWinsC37Tests as _C37
+
+    T0 = _C37.T0
+    stamp = _C37.stamp
+    made_on_pc = _C37.made_on_pc
+
+    def place_at(self, task_id: int, lane: str, minutes: int | None, code: int = 200) -> Any:
+        body: dict[str, Any] = {"lane": lane}
+        if minutes is not None:
+            body["client_updated_at"] = self.stamp(minutes)
+        return self.ok(self.call("put", url(task_id, "place/"), body), code)
+
+    def stored(self, task_id: int) -> Task:
+        return Task.objects.get(pk=task_id)
+
+    def test_drag_to_done_and_back_take_the_pc_clock(self) -> None:
+        made = self.made_on_pc(0)
+        body = self.place_at(made["id"], "done", 3)
+        self.assertEqual(body["task"]["status"], "done")
+        self.assertEqual(self.stored(made["id"]).client_updated_at, self.T0 + timedelta(minutes=3))
+        back = self.place_at(made["id"], "today", 4)
+        self.assertEqual(back["board"]["lane"], "today")
+        task = self.stored(made["id"])
+        self.assertNotEqual(task.status, Task.Status.DONE)
+        self.assertEqual(task.client_updated_at, self.T0 + timedelta(minutes=4))
+        # An edit stamped after the drag applies (the finding: a slow PC clock lost its next edit).
+        later = (self.T0 + timedelta(minutes=4, seconds=10)).isoformat()
+        edited = self.ok(self.call("patch", url(made["id"]), {"title": "Call the bank now",
+                                                              "client_updated_at": later}))
+        self.assertEqual(edited["title"], "Call the bank now")
+
+    def test_an_older_clock_still_places_and_never_moves_back(self) -> None:
+        made = self.made_on_pc(10)
+        self.assertEqual(self.place_at(made["id"], "done", 5)["task"]["status"], "done")
+        self.assertEqual(self.stored(made["id"]).client_updated_at, self.T0 + timedelta(minutes=10))
+
+    def test_a_lane_move_without_done_writes_no_clock(self) -> None:
+        made = self.made_on_pc(0)
+        self.place_at(made["id"], "next", 30)
+        self.assertEqual(self.stored(made["id"]).client_updated_at, self.T0)
+
+    def test_without_a_clock_is_server_time_and_a_member_session_is_ignored(self) -> None:
+        made = self.made_on_pc(0)
+        before = timezone.now()
+        self.place_at(made["id"], "done", None)
+        self.assertGreaterEqual(self.stored(made["id"]).client_updated_at, before)
+        other = self.made_on_pc(0, client_id="pc-todo-0002")
+        self.as_member()
+        before = timezone.now()
+        self.place_at(other["id"], "done", 5)
+        self.assertGreaterEqual(self.stored(other["id"]).client_updated_at, before)
+
+    def test_a_bad_clock_is_400_and_places_nothing(self) -> None:
+        made = self.made_on_pc(0)
+        response = self.call("put", url(made["id"], "place/"), {"lane": "done", "client_updated_at": "yesterday"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("client_updated_at", response.json())
+        self.assertNotEqual(self.stored(made["id"]).status, Task.Status.DONE)

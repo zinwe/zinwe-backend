@@ -2,6 +2,7 @@
 from django.contrib import admin
 from django.urls import include, path
 
+from z_apps.views_unread import UnreadView
 from z_apps.views_versions import AppVersionView
 
 urlpatterns = [
@@ -34,7 +35,8 @@ urlpatterns = [
     path("api/app/version/", AppVersionView.as_view(), name="app-version"),  # v1.7 BE-07 (core §6, member-api X5)
     path("api/owner/", include("z_apps.owner_urls")),  # v1.8 BE-06: owner-only Business app routes (v18 §3.11.2)
     path("api/notes/", include("z_notes.urls")),  # v1.9 BE-08: notes and Secret cards (T·D·M, specs/v19.md §3.4)
-    path("api/voice/", include("z_voice.urls")),  # v1.9 BE-09: cloud voice to text, usage, settings (v19 §8)
+    path("api/voice/", include("z_voice.urls")),  # v1.9 BE-09: voice to text, commands, usage, settings (v19 §8)
+    path("api/unread/", UnreadView.as_view(), name="unread"),  # v1.9 BD9: badge counts (T·M, specs/v19.md §3.4)
 ]
 
 admin.site.site_header = "Zinwe admin"

@@ -985,3 +985,33 @@ class DeviceClockOnEveryWriteC37Tests(ApiCase):
         before = timezone.now()
         self.assertEqual(self.call("delete", url(made["id"])).status_code, 204)
         self.assertGreaterEqual(self.stored(made["id"]).client_updated_at, before)
+
+
+class DeletedTaskPatchC38Tests(ApiCase):
+    """C38: a PATCH on a deleted task answers 404, whatever its `client_updated_at` (the tombstone wins); the task
+    stays deleted and nothing is written."""
+
+    T0 = DeviceLastWriteWinsC37Tests.T0
+    stamp = DeviceLastWriteWinsC37Tests.stamp
+    made_on_pc = DeviceLastWriteWinsC37Tests.made_on_pc
+
+    def test_a_newer_pc_patch_on_a_deleted_task_is_404(self) -> None:
+        from urllib.parse import urlencode
+
+        made = self.made_on_pc(0)
+        self.assertEqual(self.call("delete", url(made["id"]) + "?" + urlencode(
+            {"client_updated_at": self.stamp(5)})).status_code, 204)
+        response = self.call("patch", url(made["id"]), {"title": "Back from the dead",
+                                                         "client_updated_at": self.stamp(60)})
+        self.assertEqual(response.status_code, 404, response.content)
+        task = Task.objects.get(pk=made["id"])
+        self.assertIsNotNone(task.deleted_at)
+        self.assertNotEqual(task.title, "Back from the dead")
+        self.assertEqual(task.client_updated_at, self.T0 + timedelta(minutes=5))
+
+    def test_a_member_session_patch_on_a_deleted_task_is_404(self) -> None:
+        made = self.made_on_pc(0)
+        self.assertEqual(self.call("delete", url(made["id"])).status_code, 204)
+        self.as_member()
+        self.assertEqual(self.call("patch", url(made["id"]), {"title": "x"}).status_code, 404)
+        self.assertIsNotNone(Task.objects.get(pk=made["id"]).deleted_at)

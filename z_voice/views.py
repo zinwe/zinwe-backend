@@ -13,6 +13,8 @@ v1.9 voice routes (specs/v19.md §8.2, §8.5; BE-09, VOICE-02).
   `ZINWE_AI_VOICE_ENABLED` is switched on in any flavour (wave 9 finding 11).
 - A PC without a member gets 403 `no_member` (§8.2) on every route here; a plan with 0 AI voice minutes and no extra
   minutes is "AI voice off" (403 `ai_voice_off`, usage `enabled: false`), not "minutes used" (wave 9 findings 3/12).
+- `POST /api/voice/command/` (T·D·M, throttle `voice`): a draft task / note / message from a command (§8.3,
+  `command.py`); writes nothing but the AI minutes rows (S10).
 - `GET /api/voice/usage/` (T·D·M): the owner's month (`used_s`, `limit_s`, `extra_s`, `left_s`, `resets_at`,
   `by_person`), a member's / PC's `{left_s, resets_at, enabled}`.
 - `GET` / `PATCH /api/voice/settings/` (the owner's Token only): `{"members_enabled": bool}`.
@@ -261,6 +263,57 @@ class UsageView(_VoiceView):
         if who.kind in ("member", "device"):
             return _no_store(Response({"left_s": b.left_s, "resets_at": resets, "enabled": voice_on(who, b)}))
         raise PermissionDenied("Unknown caller.")
+
+
+COMMAND_TEXT_MAX = 1000
+
+
+class CommandView(_VoiceView):
+    """
+    `POST /api/voice/command/` (T·D·M, throttle `voice`, VOICE-03, specs/v19.md §8.3): `{"text", "lang"?, "context"?:
+    {"screen"?, "conversation_id"?}}` -> a draft (`z_voice/command.py`). Writes nothing but the AI minutes rows
+    (S10). The text never reaches a log, a table or an error body.
+    """
+
+    throttle_scope = "voice"
+
+    @sensitive_variables("text", "data")
+    def post(self, request: Request) -> Response:
+        from . import command
+
+        who = actor(request)
+        actor_kind(who)  # one arm per caller kind (member-api 2.2)
+        data = request.data if isinstance(request.data, dict) else None
+        if data is None:
+            return _no_store(Response({"text": ["Send the command as an object."]}, status=status.HTTP_400_BAD_REQUEST))
+        raw = data.get("text")
+        text = re.sub(r"\s+", " ", raw).strip() if isinstance(raw, str) else ""
+        if not text:
+            return _no_store(Response({"text": ["Say or type a command."]}, status=status.HTTP_400_BAD_REQUEST))
+        if len(text) > COMMAND_TEXT_MAX:
+            return _no_store(Response({"text": [f"A command is up to {COMMAND_TEXT_MAX:,} characters."]},
+                                      status=status.HTTP_400_BAD_REQUEST))
+        lang = data.get("lang")
+        if lang not in (None, "") and (not isinstance(lang, str) or not LANG.match(lang)):
+            return _no_store(Response({"lang": ["Send a language code like en-IN or hi-IN."]},
+                                      status=status.HTTP_400_BAD_REQUEST))
+        context = data.get("context")
+        conversation_id = None
+        if context is not None:
+            if not isinstance(context, dict):
+                return _no_store(Response({"context": ["Send the context as an object."]},
+                                          status=status.HTTP_400_BAD_REQUEST))
+            screen = context.get("screen")
+            if screen is not None and (not isinstance(screen, str) or len(screen) > 32):
+                return _no_store(Response({"context": ["The screen is a short name like tasks or chat."]},
+                                          status=status.HTTP_400_BAD_REQUEST))
+            raw_id = context.get("conversation_id")
+            if raw_id is not None:
+                if not isinstance(raw_id, int) or isinstance(raw_id, bool) or raw_id < 1:
+                    return _no_store(Response({"context": ["The conversation_id is a chat's number."]},
+                                              status=status.HTTP_400_BAD_REQUEST))
+                conversation_id = raw_id
+        return _no_store(Response(command.run(who, text, conversation_id)))
 
 
 class SettingsSerializer(serializers.Serializer):

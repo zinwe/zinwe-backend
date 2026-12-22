@@ -906,3 +906,57 @@ class AboutTaskP3Tests(ServiceCase):
         response = self.client.post(f"{MEMBERS_URL}{self.emily.pk}/message/",
                                     {"title": "About", "body": "x", "about_task": team.pk}, format="json")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)  # not on the task
+
+
+class SourceNoteBD9Tests(ServiceCase):
+    """v1.9 BD9 (specs/v19.md §3.4): `source: {"kind": "note", "id"}` = Make task from a note. The caller must be in
+    the note's audience (z_notes.access), the note live and not a Secret card; else 400 on `source`."""
+
+    def note(self, **kw: Any) -> Any:
+        from z_notes.models import Note
+
+        values = {"owner": self.owner, "kind": "text", "title": "Site plan", "created_by_kind": "owner",
+                  "created_via": "dashboard"}
+        values.update(kw)
+        return Note.objects.create(**values)
+
+    def test_a_note_in_the_audience_is_the_source(self) -> None:
+        mine = self.note()
+        task = self.assigned(source={"kind": "note", "id": mine.pk})
+        self.assertEqual((task.source_kind, task.source_id), ("note", mine.pk))
+        self.assertEqual(task_service.source_json(task), {"kind": "note", "id": mine.pk, "url": ""})
+        team = self.note(share_mode="team")
+        own = self.personal(self.asha_pc, source={"kind": "note", "id": team.pk})
+        self.assertEqual(own.source_kind, "note")
+
+    def test_outside_the_audience_deleted_secret_or_another_company_is_400(self) -> None:
+        from z_apps._testing import make_company
+
+        other = make_company("elsewhere")
+        from z_notes.models import Note
+
+        private_owner = self.note()
+        deleted = self.note(share_mode="team", deleted_at=timezone.now())
+        secret = self.note(kind="secret", share_mode="team")
+        foreign = Note.objects.create(owner=other.owner, kind="text", title="x", created_by_kind="owner",
+                                      created_via="dashboard", share_mode="team")
+        for actor, note_id in ((self.asha, private_owner.pk), (self.asha, deleted.pk), (self.asha, secret.pk),
+                               (self.boss, secret.pk), (self.boss, foreign.pk), (self.asha, foreign.pk),
+                               (self.asha, "7"), (self.asha, True), (self.asha, None)):
+            with self.subTest(actor=actor, note=note_id), self.assertRaises(TaskRefused) as ctx:
+                task_service.create(actor, title="From a note", who={"me": True} if not actor.is_owner else
+                                    {"member_ids": [self.member.pk]}, source={"kind": "note", "id": note_id})
+            self.assertEqual(ctx.exception.field, "source")
+
+    def test_a_named_share_and_a_pc_without_a_member(self) -> None:
+        from z_notes.models import NoteShare
+
+        named = self.note(share_mode="people")
+        NoteShare.objects.create(note=named, member=self.member)
+        self.assertEqual(self.personal(self.asha, source={"kind": "note", "id": named.pk}).source_id, named.pk)
+        with self.assertRaises(TaskRefused):
+            self.personal(self.karan_a, source={"kind": "note", "id": named.pk})
+        bare = Device.objects.filter(owner=self.owner, member__isnull=True).first()
+        if bare is None:
+            bare = Device.objects.create(owner=self.owner, hostname="BARE-PC")
+        self.assertFalse(task_service._can_see_note(Actor.for_device(bare), named.pk))

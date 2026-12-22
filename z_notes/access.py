@@ -128,3 +128,30 @@ def member_ids_of_company(owner_id: int, ids: list[int]) -> list[int]:
     found = set(Member.objects.filter(owner_id=owner_id, is_active=True, pk__in=ids).values_list("pk", flat=True))
     return [i for i in ids if i in found]
 
+
+
+def notes_of_file(file_id: Any) -> list[int]:
+    """The notes a chat file sits in: as a file in the note (`NoteFile`) or as its drawing's PNG (`NoteInk`)."""
+    from .models import NoteFile, NoteInk
+
+    ids = list(NoteFile.objects.filter(file_id=file_id).values_list("note_id", flat=True))
+    ids += list(NoteInk.objects.filter(png_file_id=file_id).values_list("note_id", flat=True))
+    return list(dict.fromkeys(ids))
+
+
+def file_access(f: Any, *, owner: Any = None, member: Any = None) -> bool | None:
+    """BD5a (§6), called by `z_chat.files.owner_may_get` / `member_may_get` before their "own file" fallback: a note's
+    file is reachable by `audience(note)` only (a live, non-deleted note the caller may read). None = the file is in
+    no note, so z_chat's own rules decide. The sender of a file loses it too once they leave the note's audience."""
+    note_ids = notes_of_file(f.pk)
+    if not note_ids:
+        return None
+    if member is not None:
+        viewer = Viewer("member", member.owner, member, "member")
+    elif owner is not None:
+        viewer = Viewer("owner", owner)
+    else:
+        return False
+    if viewer.owner_id != f.owner_id:
+        return False
+    return visible(viewer).filter(pk__in=note_ids).exists()
