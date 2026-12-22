@@ -671,19 +671,22 @@ def _create(
     source: Any = None,
     created_via: Any = None,
     client_id: Any = None,
+    client_updated_at: datetime | None = None,
 ) -> tuple[Task, bool]:
     """
     POST tasks (contract 6.5). Returns (task, created); a repeated `client_id` from the same creator returns the task
     it already made, created = False, nothing new. Owner: an assigned task to `who.member_ids` and/or `who.group_id`.
     Member: `who.me` only -> a personal task (`private`, D3). Legacy (owner, the v1.4 / FR-20 POSTs): `due_at`, the
-    legacy limits checked by their serializers, created_via "legacy", no client_id or source.
+    legacy limits checked by their serializers, created_via "legacy", no client_id or source. `client_updated_at`
+    (tasks C37): read for a PC only (`lww_stamp`), ignored for the owner and member sessions.
     """
     if not actor.is_owner:
         if legacy:
             raise TaskForbidden("Only the owner sends tasks.")
         return _create_personal(actor, title=title, who=who, note=note, due=due, priority=priority,
                                 checklist=checklist, mode=mode, in_order=in_order, repeat=repeat, source=source,
-                                created_via=created_via, client_id=client_id)
+                                created_via=created_via, client_id=client_id,
+                                client_updated_at=lww_stamp(actor, client_updated_at))
     if legacy:
         members, group = _resolve_people(actor, who)
         task = work_tasks.create_team_task(
@@ -727,9 +730,23 @@ def _create(
     return get_task(actor, task.pk) or task, True
 
 
+def lww_stamp(actor: Actor, client_updated_at: datetime | None, now: datetime | None = None) -> datetime | None:
+    """
+    tasks C37 (DECISIONS L74(2)): the PC's own clock for a write of its member's personal task, or None (server time,
+    as before). Only a Device caller's stamp counts: owner and member-session callers are unchanged. A stamp beyond
+    FUTURE_SLACK counts as now (`todo_move.when`, the legacy PUT's rule), so a PC whose clock runs far ahead can't win
+    for ever.
+    """
+    if client_updated_at is None or actor.is_owner or actor.device is None:
+        return None
+    from . import todo_move
+
+    return todo_move.when(client_updated_at, now)
+
+
 def _create_personal(actor: Actor, *, title: Any, who: Any, note: Any, due: Any, priority: str, checklist: Any,
                      mode: Any, in_order: Any, repeat: Any, source: Any, created_via: Any,
-                     client_id: Any) -> tuple[Task, bool]:
+                     client_id: Any, client_updated_at: datetime | None = None) -> tuple[Task, bool]:
     member = actor.member
     if member is None:
         raise TaskForbidden("This PC isn't linked to a member.")
@@ -769,7 +786,7 @@ def _create_personal(actor: Actor, *, title: Any, who: Any, note: Any, due: Any,
                 owner=actor.owner, member=member, title=title, note=note, priority=priority, status=S.TODO,
                 status_changed_at=now, status_changed_by=BY_MEMBER, in_order=bool(in_order),
                 kind=K.PERSONAL, visibility=V.PRIVATE, created_by=BY_MEMBER, created_by_member=member,
-                client_id=client_id, client_updated_at=now, **fields,
+                client_id=client_id, client_updated_at=client_updated_at or now, **fields,
             )
             task_due.set_pair(task, day, at)
             task.save()
@@ -804,14 +821,15 @@ def _check_rev(task_id: int, if_rev: int | None) -> Task:
 
 
 def edit(actor: Actor, task_id: int, data: dict[str, Any], *, if_rev: int | None = None,
-         legacy: bool = False) -> Task:
+         legacy: bool = False, client_updated_at: datetime | None = None) -> Task:
     """PATCH; `_edit` has the rules. D7: `task.upsert` (reason `edited`) in the same transaction when it changed. An
     edit that changes the task's people sends `people_changed` with the added ids instead (DECISIONS L67), so only the
-    added people get "New task"."""
+    added people get "New task". `client_updated_at`: tasks C37, a PC's clock (`lww_stamp`)."""
     with transaction.atomic():
         before = task_events.rev_of(task_id)
         people_before = task_events.people_ids(task_id)
-        task = _edit(actor, task_id, data, if_rev=if_rev, legacy=legacy)
+        task = _edit(actor, task_id, data, if_rev=if_rev, legacy=legacy,
+                     stamp=lww_stamp(actor, client_updated_at))
         people_after = task_events.people_ids(task_id)
         if people_after != people_before:
             added = sorted(people_after - people_before)
@@ -822,7 +840,7 @@ def edit(actor: Actor, task_id: int, data: dict[str, Any], *, if_rev: int | None
 
 
 def _edit(actor: Actor, task_id: int, data: dict[str, Any], *, if_rev: int | None = None,
-          legacy: bool = False) -> Task:
+          legacy: bool = False, stamp: datetime | None = None) -> Task:
     """
     PATCH a task (contract 7). Owner: assigned tasks, not when cancelled (as v1.6). Member: their own personal task.
     v1.7 fields: title, note, due ({date, time} | None), priority, checklist, repeat, in_order, mode (P2), `if_rev`.
@@ -859,8 +877,15 @@ def _edit(actor: Actor, task_id: int, data: dict[str, Any], *, if_rev: int | Non
         if data.get("repeat"):
             raise TaskRefused("Your own task doesn't repeat.", field="repeat")
         with transaction.atomic():
+            if stamp is not None:
+                # tasks C37: last write wins by the PC's clock, checked under the task's lock before `if_rev` (an
+                # older edit lost to a newer one, so its rev is no conflict to show). Older or the same: 200 with the
+                # task as it stands, nothing written, no event (its rev doesn't move).
+                last = Task.objects.select_for_update().values_list("client_updated_at", flat=True).get(pk=task.pk)
+                if last is not None and stamp <= last:
+                    return _require(actor, task_id, legacy)
             _check_rev(task.pk, if_rev)
-            _edit_personal(actor, task.pk, changes)
+            _edit_personal(actor, task.pk, changes, stamp=stamp)
         return _require(actor, task_id, legacy)
     if "repeat" in data:
         if (data["repeat"] or "") not in Task.Repeat.values:
@@ -876,7 +901,7 @@ def _edit(actor: Actor, task_id: int, data: dict[str, Any], *, if_rev: int | Non
     return _require(actor, task_id, legacy)
 
 
-def _edit_personal(actor: Actor, task_id: int, changes: dict[str, Any]) -> None:
+def _edit_personal(actor: Actor, task_id: int, changes: dict[str, Any], stamp: datetime | None = None) -> None:
     task = Task.objects.select_for_update().get(pk=task_id)
     fields: list[str] = []
     for name in ("title", "note", "priority", "in_order"):
@@ -900,8 +925,13 @@ def _edit_personal(actor: Actor, task_id: int, changes: dict[str, Any]) -> None:
                 if task.status != moved:
                     work_tasks._move(task, moved, BY_MEMBER, timezone.now())
     if not fields:
+        if stamp is not None:
+            # tasks C37: a newer PC edit that changes nothing still moves the clock (as the legacy PUT), so an older
+            # edit arriving after it can't win. No rev, no event: the task's JSON is the same.
+            Task.objects.filter(pk=task_id).update(client_updated_at=stamp)
         return
-    task.client_updated_at = timezone.now()  # X-18: an old agent sees the change at its next to-do sync
+    # X-18: an old agent sees the change at its next to-do sync; a PC's own clock when it sent one (tasks C37).
+    task.client_updated_at = stamp or timezone.now()
     task.save()
     work_tasks._log(task, BY_MEMBER, "edited", ", ".join(fields), member=actor.member)
 

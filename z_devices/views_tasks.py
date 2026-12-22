@@ -157,7 +157,8 @@ class TasksView(_TasksView):
     GET /api/tasks/?scope&status&member&group&order&view&changed_since&cursor&limit
       -> {"results": [Task, ... tombstones], "next_cursor": str|null, "server_time": iso}
     POST /api/tasks/ (contract 6.5) -> 201 Task; 200 with the existing task for a repeated `client_id` (L20: a deleted
-    one comes back as its tombstone, `deleted: true`).
+    one comes back as its tombstone, `deleted: true`). A PC's `client_updated_at` (tasks C37) is stored as the new
+    personal task's clock.
     """
 
     soft_plan_methods = ("get",)
@@ -213,7 +214,7 @@ class TasksView(_TasksView):
                 priority=data["priority"], checklist=data["checklist"], mode=data["mode"] or None,
                 in_order=data["in_order"], repeat=data["repeat"] or "", post_in_group=data["post_in_group"],
                 source=data["source"], created_via=data["created_via"], client_id=data["client_id"],
-                attachment_ids=data["attachment_ids"],
+                attachment_ids=data["attachment_ids"], client_updated_at=data["client_updated_at"],
             )
         except TaskRefused as exc:
             if exc.field == "file_id":  # a file of `attachment_ids` (D5): answered on the field the client sent
@@ -229,7 +230,9 @@ class TaskView(_TasksView):
     """
     GET /api/tasks/<id>/ -> Task.
     PATCH /api/tasks/<id>/ -- {title?, note?, due?, priority?, checklist?, repeat?, in_order?, mode?, if_rev?} -> Task
-      (owner: assigned tasks; member: their own personal task; 409 conflict when `if_rev` is stale).
+      (owner: assigned tasks; member: their own personal task; 409 conflict when `if_rev` is stale). A PC (Device) may
+      add `client_updated_at` (tasks C37): an edit older than the task's stored one answers 200 with the task as it is
+      and writes nothing (last write wins, as the legacy to-do PUT).
     DELETE /api/tasks/<id>/ -> 204 (a member's own personal task; assigned -> 403 "Cancel it instead.").
     """
 
@@ -246,8 +249,9 @@ class TaskView(_TasksView):
         serializer.is_valid(raise_exception=True)
         data = dict(serializer.validated_data)
         if_rev = data.pop("if_rev", None)
+        client_updated_at = data.pop("client_updated_at", None)
         try:
-            task = task_service.edit(self.caller, task_id, data, if_rev=if_rev)
+            task = task_service.edit(self.caller, task_id, data, if_rev=if_rev, client_updated_at=client_updated_at)
         except TaskRefused as exc:
             return _refused(exc)
         except TaskForbidden as exc:

@@ -2,7 +2,8 @@
 BE-07 routes (contract `core.md` §6, member-api X5):
 
 - `GET /api/app/version/?app=zinwe&platform=android&version=1.7.0` -- AllowAny, no credential (X5 `Pub`), throttled
-  per IP (`app_version`), cacheable 60 s: `{app, platform, min_version, latest_version, update, store_url, message}`.
+  per IP (`app_version`), cacheable 60 s: `{app, platform, min_version, latest_version, update, store_url, message,
+  tasks_lww}` (`tasks_lww`: tasks C37, always true on this server).
 - `GET /api/admin/app-versions/` and `PUT /api/admin/app-versions/<app>/<platform>/` -- staff only (console lane),
   every change logged with who (`admin.app_version`).
 """
@@ -55,6 +56,9 @@ class AppVersionView(APIView):
             "update": versions.update_state(rule, query.validated_data["version"].strip()),
             "store_url": rule.store_url if rule else "",
             "message": rule.message if rule else "",
+            # tasks C37 (DECISIONS L74(2)): this server applies a PC's `client_updated_at` on PATCH / POST
+            # /api/tasks/ (last write wins), so the Windows app may drop its legacy to-do PUT and go PATCH-only.
+            "tasks_lww": True,
         })
         response["Cache-Control"] = "public, max-age=60"
         return response

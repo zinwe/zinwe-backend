@@ -198,6 +198,9 @@ class TaskCreateV2Serializer(serializers.Serializer):
                                         default=None)
     client_id = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=64,
                                       default=None)
+    # tasks C37 (DECISIONS L74(2)): a PC's own clock for its personal task (last write wins, as the legacy PUT). Read
+    # for a Device caller only; an owner or member session sending it changes nothing.
+    client_updated_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
 
     def validate_checklist(self, value: list[Any] | None) -> list[Any]:
         return _validate_step_items(value or [], allow_done=False)
@@ -215,6 +218,7 @@ class TaskEditV2Serializer(serializers.Serializer):
     in_order = serializers.BooleanField(required=False)
     mode = serializers.ChoiceField(choices=Task.Mode.choices, required=False, allow_blank=True)
     if_rev = serializers.IntegerField(min_value=1, required=False)
+    client_updated_at = serializers.DateTimeField(required=False, allow_null=True)  # tasks C37, Device callers only
 
     def validate_checklist(self, value: list[Any]) -> list[Any]:
         return _validate_step_items(value, allow_done=True)
