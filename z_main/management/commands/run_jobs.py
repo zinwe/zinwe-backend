@@ -35,6 +35,7 @@ from z_versions.services import plan_due as make_version_plan
 from z_apps.services import prune as prune_member_sessions
 from z_live.services import prune as prune_live_events
 from z_apps.push import send_due_reminders as send_task_due_pushes
+from z_notes.jobs import run as run_notes_jobs
 
 # (label, job): each returns a result with .summary(). One failing job doesn't stop the others.
 JOBS = (
@@ -59,6 +60,8 @@ JOBS = (
     ("live events clean-up", prune_live_events),  # v1.7 BE-01: outbox rows past 48 h (core §8)
     # v1.7 BE-04: "due today" / "due soon" phone pushes, once per person (core §5.6); PushSent keys past 7 days.
     ("task due pushes", send_task_due_pushes),
+    # v1.9 BD3b: Secret cards past their auto-delete wiped; note / removal tombstones past 90 days, reveal rows past 1 year.
+    ("notes clean-up", run_notes_jobs),
     ("new version plan", make_version_plan),  # Thursday 03:00 IST: the week's feedback + issues -> plan, PDF to the founder
 )
 

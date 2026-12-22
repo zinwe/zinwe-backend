@@ -100,6 +100,15 @@ ROUTE_KINDS: dict[str, str] = {
     "api/chat/preview/": "T·D·M",
     # v1.8 BE-06 (member-api H1, specs/v18.md §3.13): the member's Home summary, a member session only.
     "api/member/today/": "M",
+    # v1.9 BE-08 (specs/v19.md §3.4, §4.5; member-api N1): notes and Secret cards, owner Token, a PC with a member, a
+    # member session.
+    "api/notes/": "T·D·M",
+    "api/notes/<int:note_id>/": "T·D·M",
+    "api/notes/<int:note_id>/items/<int:item_id>/": "T·D·M",
+    "api/notes/<int:note_id>/state/": "T·D·M",
+    "api/notes/<int:note_id>/secret/": "T·D·M",
+    "api/notes/<int:note_id>/secret/reveal/": "T·D·M",
+    "api/notes/<int:note_id>/secret/log/": "T·D·M",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.
@@ -118,6 +127,22 @@ def _task_of(company: Company) -> dict[str, Any]:
     return {"task_id": task.pk}
 
 
+def _note_of(company: Company) -> dict[str, Any]:
+    """A checklist company A's owner shared with the whole team (company B's member must get 404 on it)."""
+    from z_notes.models import Note, NoteItem
+
+    note = Note.objects.filter(owner=company.owner, title="Sweep note").first()
+    if note is None:
+        note = Note.objects.create(owner=company.owner, kind="checklist", title="Sweep note", share_mode="team",
+                                   created_by_kind="owner", created_via="dashboard")
+        NoteItem.objects.create(note=note, text="Sweep item")
+    return {"note_id": note.pk, "item_id": note.items.first().pk}
+
+
+def _note_id_of(company: Company) -> dict[str, Any]:
+    return {"note_id": _note_of(company)["note_id"]}
+
+
 # Path kwargs for a member route with ids: filled from company A, so company B's member must get 404 (T-AUTH).
 ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
     "api/member/sessions/<uuid:session_id>/": lambda c: {
@@ -130,6 +155,12 @@ ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
     "api/tasks/<int:task_id>/place/": _task_of,
     "api/tasks/<int:task_id>/attachments/": _task_of,
     "api/tasks/<int:task_id>/attachments/<uuid:file_id>/": _task_of,  # file_id: a fresh uuid (404 either way)
+    "api/notes/<int:note_id>/": _note_id_of,
+    "api/notes/<int:note_id>/items/<int:item_id>/": _note_of,
+    "api/notes/<int:note_id>/state/": _note_id_of,
+    "api/notes/<int:note_id>/secret/": _note_id_of,
+    "api/notes/<int:note_id>/secret/reveal/": _note_id_of,
+    "api/notes/<int:note_id>/secret/log/": _note_id_of,
 }
 # core §4.5: the member routes that stay open while a session hasn't accepted the current notice (path -> methods).
 CONSENT_EXEMPT: dict[str, set[str]] = {
@@ -194,7 +225,8 @@ MEMBER_KINDS = {"M", "M0", "T·D·M", "T·M"}
 MEMBER_ONLY_KINDS = {"M", "M0"}
 DEVICE_KINDS = {"T·D·M"}
 # member-api M1: the prefix tells the token kind.
-MEMBER_PREFIXES = ("api/member/", "api/push/", "api/live/", "api/tasks/", "api/app/version/", "api/chat/preview/")
+MEMBER_PREFIXES = ("api/member/", "api/push/", "api/live/", "api/tasks/", "api/app/version/", "api/chat/preview/",
+                   "api/notes/")
 # Exact routes under a NEVER_MEMBER prefix that a contract change row opens to members (core C43: link preview).
 MEMBER_OPENINGS = ("api/chat/preview/",)
 # X5 `GET /api/app/version/` is AllowAny and takes no credential at all (member-api §3).

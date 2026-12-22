@@ -86,6 +86,7 @@ INSTALLED_APPS = [
     "z_chat",
     "z_apps",  # v1.7 BE-03 member sign-in (later BE-04 phone push, BE-07 app versions)
     "z_live",  # v1.7 BE-01 live updates channel (outbox, switches, ticket; z_live.app is the socket process)
+    "z_notes",  # v1.9 BE-08 notes and Secret cards (specs/v19.md §3, §4)
 ]
 
 MIDDLEWARE = [
@@ -301,6 +302,10 @@ REST_FRAMEWORK = {
         "chat_preview": env_str("ZINWE_THROTTLE_CHAT_PREVIEW", "60/min"),
         # v1.8 BE-06 (specs/v18.md §3.14): the Home summaries, per member / per owner account.
         "summary": env_str("ZINWE_THROTTLE_SUMMARY", "60/min"),
+        # v1.9 NOTE-03 (specs/v19.md §4.5): Secret card reveals per person (owner, member: PC and phones together),
+        # both limits at once.
+        "secret_reveal": env_str("ZINWE_THROTTLE_SECRET_REVEAL", "60/hour"),
+        "secret_reveal_burst": env_str("ZINWE_THROTTLE_SECRET_REVEAL_BURST", "10/min"),
     },
     # Adds `retry_after` (seconds) to every 429 body.
     "EXCEPTION_HANDLER": "z_main.exceptions.exception_handler",
@@ -521,6 +526,13 @@ ZINWE_LIVE_SWITCH_CACHE_S = 0 if sys.argv[1:2] == ["test"] else 60
 # The privacy guard and the "inside a transaction" rule raise in the test run (core §3.14); elsewhere they log and the
 # offending row is dropped.
 ZINWE_LIVE_STRICT = sys.argv[1:2] == ["test"]
+
+# --- v1.9 BE-08 Secret cards (z_notes.crypto, specs/v19.md §4.3, S2) ----------------------------------------------------
+# The key-encryption keys file (`{"active": "k1", "keys": {...}}`): on a server shared/keys/secret-keks.json
+# (0640 root:zinwe, never in a release folder or a backup), written by the owner's deploy step. Unset outside DEBUG =
+# Secret cards answer 503 secrets_off (never plain text). Local dev: .secret-keks.json in this folder, made by
+# `manage.py secret_keys init-dev` (gitignored). Never read or print the file's contents.
+ZINWE_SECRET_KEKS_FILE = env_str("ZINWE_SECRET_KEKS_FILE", "") or (str(BASE_DIR / ".secret-keks.json") if DEBUG else "")
 
 # --- v1.7 BE-04 phone push (z_apps.push, contract core.md §5, §9) --------------------------------------------------
 # Firebase Cloud Messaging HTTP v1. Off until both are set (the deploy's `fcm` step uploads the service account file

@@ -27,3 +27,6 @@ defusedxml>=0.7,<1
 anthropic>=2.3,<3
 # Phone push (z_apps/fcm.py, v1.7 BE-04): the OAuth2 bearer for Firebase Cloud Messaging HTTP v1 (core §9)
 google-auth>=2.30,<3
+# Secret cards (z_notes/crypto.py, v1.9 NOTE-03): AES-256-GCM envelope encryption. Listed on its own (it used to come
+# only through pywebpush); the ceiling allows the 50.x the test run uses.
+cryptography>=43,<51

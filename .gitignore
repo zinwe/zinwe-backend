@@ -8,3 +8,4 @@ __pycache__/
 staticfiles/
 media/
 sent-emails/
+.secret-keks.json

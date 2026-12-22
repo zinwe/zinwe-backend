@@ -12,6 +12,9 @@ Rules (core §3.14, §13 F5a):
   id keys, for the types listed in core §3.6 only.
 - Privacy guard (core §3.14 (a)-(c)): a row about a direct chat, a `private` personal task, or an admin chat line about
   one, addressed to an owner subject `o…` -> raises in the test run, logged and dropped elsewhere.
+- v1.9 notes (specs/v19.md §7): guard (d) a row to a subject outside the `audience` the caller passes; guard (e) any
+  row whose rendered data holds a key named `fields` (a Secret card's values never ride an event, X-13). Both raise in
+  the test run, log and drop elsewhere. `force_fetch` writes rows already cut to their ids (`fetch: true`).
 """
 from __future__ import annotations
 
@@ -32,6 +35,7 @@ MAX_DATA_BYTES = 16 * 1024    # R5
 FETCH_TYPES = frozenset({
     "task.upsert", "chat.message.new", "chat.message.edited", "chat.conversation.upsert",
     "admin_chat.message.new", "admin_chat.message.updated", "task.chat.message.new",
+    "note.upsert",  # v1.9 (specs/v19.md §18: core §3.6 cut types += note.upsert -> GET /api/notes/<id>/)
 })
 # core §3.7 "Owner hints and control": never replayed, written whatever the switches say.
 CONTROL_TYPES = frozenset({"session.revoked", "member.closed", "company.closed", "live.off"})
@@ -46,6 +50,8 @@ EVENT_TYPES = frozenset({
     # v1.8 (specs/v18.md §3.10, core C47 A1): G2 owner side. (G2 member side is `chat.conversation.upsert` with
     # `reason: "flags"`; be-data adds G3 and `drive.changed` / `file.drive_job` with its Drive items.)
     "chat.prefs",
+    # v1.9 notes (specs/v19.md §7, §18): no plan module (notes are in every plan).
+    "note.upsert", "note.removed", "note.state",
 }) | CONTROL_TYPES
 # Names reserved for later releases (core §3.7 "Later", R1): no v1.7 code writes them.
 RESERVED_TYPES = frozenset({"todo.upsert", "todo.removed", "work.changed"})
@@ -119,13 +125,27 @@ def _streams(owner_id: int, type: str) -> bool:
     return True
 
 
+def _holds_key(data: Any, key: str, depth: int = 0) -> bool:
+    """Guard (e): does any dict inside `data` have this key?"""
+    if depth > 32:
+        return False
+    if isinstance(data, dict):
+        return key in data or any(_holds_key(v, key, depth + 1) for v in data.values())
+    if isinstance(data, (list, tuple)):
+        return any(_holds_key(v, key, depth + 1) for v in data)
+    return False
+
+
 def emit(owner_id: int, type: str, recipients: Iterable[str], render: Callable[[str], dict | None],
-         ref: str = "", ids: dict | None = None, *, guard: str = "") -> int:
+         ref: str = "", ids: dict | None = None, *, guard: str = "", audience: Iterable[str] | None = None,
+         force_fetch: bool = False) -> int:
     """
     Write one `LiveEvent` per recipient (`render(recipient)` -> data; None = skip that one) and NOTIFY, inside the
     caller's transaction. Returns how many rows were written. `ref` = what the rows are about (for delete scrubs);
     `ids` = the id keys kept when a row is cut to `fetch: true`; `guard` = a privacy guard of core §3.14 that applies to
-    this object (its rows never go to an `o…` subject).
+    this object (its rows never go to an `o…` subject); `audience` = the only subjects this object may reach (guard d,
+    v1.9 notes); `force_fetch` = every row is written cut (`fetch: true`, data = what `render` returns: ids and a
+    label only, X-13).
     """
     if guard and guard not in GUARDS:
         raise ValueError(f"unknown live guard {guard!r}")
@@ -147,6 +167,12 @@ def emit(owner_id: int, type: str, recipients: Iterable[str], render: Callable[[
             if leaked:
                 _broken(f"privacy guard {guard}: {type} ({ref}) addressed to the owner {leaked}")
                 subjects = [s for s in subjects if not s.startswith("o")]
+        if audience is not None:
+            allowed = set(audience)
+            outside = [s for s in subjects if s not in allowed]
+            if outside:
+                _broken(f"audience guard (d): {type} ({ref}) addressed outside its audience {outside}")
+                subjects = [s for s in subjects if s in allowed]
         if not subjects:
             return 0
         cut_all = type in FETCH_TYPES and len(subjects) > MAX_RECIPIENTS and ids is not None
@@ -160,9 +186,12 @@ def emit(owner_id: int, type: str, recipients: Iterable[str], render: Callable[[
                 data = render(subject)
                 if data is None:
                     continue
-                fetch = False
-                if type in FETCH_TYPES and ids is not None and _size(data) > MAX_DATA_BYTES:
+                fetch = bool(force_fetch)
+                if not fetch and type in FETCH_TYPES and ids is not None and _size(data) > MAX_DATA_BYTES:
                     data, fetch = dict(ids), True
+            if _holds_key(data, "fields"):
+                _broken(f"fields guard (e): {type} ({ref}) data holds a 'fields' key; row dropped")
+                continue
             rows.append(LiveEvent(owner_id=owner_id, recipient=subject, type=type, ref=ref[:32], data=data,
                                   fetch=fetch))
         if not rows:
@@ -186,13 +215,16 @@ def _blank_file(file: Any) -> Any:
     return None if file else file
 
 
-def scrub(ref: str, change: Callable[[dict[str, Any]], bool]) -> int:
+def scrub(ref: str, change: Callable[[dict[str, Any]], bool], recipients: Iterable[str] | None = None) -> int:
     """Apply `change(data)` to every outbox row with this `ref` (found by the indexed column, never by a JSON lookup,
-    F-13); saves the rows it changed. Returns how many."""
+    F-13), only those rows addressed to `recipients` when given; saves the rows it changed. Returns how many."""
     from .models import LiveEvent
 
     n = 0
-    for row in LiveEvent.objects.filter(ref=ref).only("id", "data"):
+    rows = LiveEvent.objects.filter(ref=ref)
+    if recipients is not None:
+        rows = rows.filter(recipient__in=list(recipients))
+    for row in rows.only("id", "data"):
         data = row.data if isinstance(row.data, dict) else None
         if data is not None and change(data):
             LiveEvent.objects.filter(pk=row.pk).update(data=data)
