@@ -86,6 +86,9 @@ class MemberSerializer(serializers.Serializer):
     # v1.7 BE-03 (core §4.3): the owner's app access switch (no row = on) and the member's signed-in phones/browsers.
     app_access = serializers.SerializerMethodField()
     app_sessions = serializers.SerializerMethodField()
+    # core C48(c) (DECISIONS L73(2)): the same live sessions split {phone, browser}, so the app-access note can say
+    # "1 phone and 1 browser".
+    sessions_by_kind = serializers.SerializerMethodField()
 
     def _app(self, obj: Member) -> dict[str, Any]:
         """The list view passes every member's `app_summary`; one-member responses work theirs out here."""
@@ -99,6 +102,9 @@ class MemberSerializer(serializers.Serializer):
 
     def get_app_sessions(self, obj: Member) -> int:
         return self._app(obj)["app_sessions"]
+
+    def get_sessions_by_kind(self, obj: Member) -> dict[str, int]:
+        return self._app(obj)["sessions_by_kind"]
 
     def get_picture(self, obj: Member) -> dict[str, Any] | None:
         from .pictures import picture_payload

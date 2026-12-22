@@ -445,15 +445,26 @@ def set_app_access(member: Member, enabled: bool, by: User | None = None) -> Non
         ))
 
 
+# core C48(c): which live sessions count as a phone in `sessions_by_kind`; every other platform (member web, the
+# Chrome extension) is a browser, so `phone + browser == app_sessions` always.
+PHONE_PLATFORMS = ("android", "ios")
+
+
 def app_summary(member_ids: list[int]) -> dict[int, dict[str, Any]]:
-    """`app_access` and `app_sessions` (live sessions) for the owner's member list, in two queries."""
+    """`app_access`, `app_sessions` (live sessions) and `sessions_by_kind` ({phone, browser}, core C48(c), DECISIONS
+    L73(2)) for the owner's member list, in two queries."""
     off = set(MemberAppAccess.objects.filter(member_id__in=member_ids, enabled=False).values_list("member_id", flat=True))
     since = timezone.now() - timedelta(days=IDLE_DAYS)
-    counts = dict(
-        MemberSession.objects.filter(member_id__in=member_ids, revoked_at__isnull=True, last_used_at__gte=since)
-        .values("member_id").annotate(n=Count("pk")).values_list("member_id", "n")
-    )
-    return {mid: {"app_access": mid not in off, "app_sessions": counts.get(mid, 0)} for mid in member_ids}
+    kinds: dict[int, dict[str, int]] = {mid: {"phone": 0, "browser": 0} for mid in member_ids}
+    rows = (MemberSession.objects.filter(member_id__in=member_ids, revoked_at__isnull=True, last_used_at__gte=since)
+            .values("member_id", "platform").annotate(n=Count("pk")).values_list("member_id", "platform", "n"))
+    for mid, platform, n in rows:
+        kinds[mid]["phone" if platform in PHONE_PLATFORMS else "browser"] += n
+    return {
+        mid: {"app_access": mid not in off, "app_sessions": kinds[mid]["phone"] + kinds[mid]["browser"],
+              "sessions_by_kind": kinds[mid]}
+        for mid in member_ids
+    }
 
 
 # --- clean-up (run_jobs) --------------------------------------------------------------------------------------------

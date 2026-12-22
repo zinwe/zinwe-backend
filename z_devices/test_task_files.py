@@ -294,3 +294,56 @@ class FileReviewFixTests(FileCase):
                                format="json")
         self.assertEqual(back.status_code, 200, back.content)
         self.assertEqual(files.state(ChatFile.objects.get(pk=f.pk)), files.STATE_OK)
+
+
+class PcClockOnFilesC37Tests(FileCase):
+    """Wave 9 findings 1/8: a PC's file add / remove on its personal task (and a POST with files) keep the PC's own
+    clock (`client_updated_at`, tasks C37), so its next PATCH compares on one clock. The stored clock never goes
+    back; without a clock, or from a member session, it stays server time as before."""
+
+    T0 = timezone.now() - timedelta(days=2)  # a PC clock two days behind the server
+
+    def at(self, minutes: int) -> str:
+        return (self.T0 + timedelta(minutes=minutes)).isoformat()
+
+    def test_post_with_files_keeps_the_pcs_clock(self) -> None:
+        f = self.pc_file()
+        self.as_device(self.token)
+        made = self.ok(self.call("post", API, {"title": "Scan", "who": {"me": True}, "client_id": "pc-files-0001",
+                                               "attachment_ids": [str(f.pk)], "client_updated_at": self.at(0)}), 201)
+        self.assertEqual(Task.objects.get(pk=made["id"]).client_updated_at, self.T0)
+
+    def test_add_then_remove_then_edit_on_the_pc_clock(self) -> None:
+        from urllib.parse import urlencode
+
+        first, second = self.pc_file(), self.pc_file(name="b.pdf")
+        self.as_device(self.token)
+        made = self.ok(self.call("post", API, {"title": "Scan", "who": {"me": True}, "client_id": "pc-files-0002",
+                                               "client_updated_at": self.at(0)}), 201)
+        self.ok(self.call("post", url(made["id"], "attachments/"), {"file_id": str(first.pk),
+                                                                     "client_updated_at": self.at(1)}))
+        self.assertEqual(Task.objects.get(pk=made["id"]).client_updated_at, self.T0 + timedelta(minutes=1))
+        self.ok(self.call("post", url(made["id"], "attachments/"), {"file_id": str(second.pk),
+                                                                     "client_updated_at": self.at(0)}))
+        self.assertEqual(Task.objects.get(pk=made["id"]).client_updated_at, self.T0 + timedelta(minutes=1))  # no back
+        self.ok(self.call("delete", url(made["id"], f"attachments/{first.pk}/") + "?"
+                          + urlencode({"client_updated_at": self.at(2)})))
+        self.assertEqual(Task.objects.get(pk=made["id"]).client_updated_at, self.T0 + timedelta(minutes=2))
+        body = self.ok(self.call("patch", url(made["id"]), {"title": "Scan both", "client_updated_at": self.at(3)}))
+        self.assertEqual(body["title"], "Scan both")
+
+    def test_a_bad_clock_on_remove_is_400_and_removes_nothing(self) -> None:
+        own = self.personal(self.asha_pc)
+        f = self.pc_file()
+        self.attach(self.asha_pc, own, f)
+        self.as_device(self.token)
+        r = self.call("delete", url(own.pk, f"attachments/{f.pk}/") + "?client_updated_at=soon")
+        self.assertEqual(r.status_code, 400)
+        f.refresh_from_db()
+        self.assertEqual(f.task_id, own.pk)
+
+    def test_without_a_clock_files_stay_on_server_time(self) -> None:
+        own = self.personal(self.asha_pc)
+        before = timezone.now()
+        self.attach(self.asha_pc, own, self.pc_file())
+        self.assertGreaterEqual(Task.objects.get(pk=own.pk).client_updated_at, before)

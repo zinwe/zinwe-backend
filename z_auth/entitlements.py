@@ -66,6 +66,9 @@ FALLBACK_MAX_DEVICES = 3
 FALLBACK_HISTORY_DAYS = 7
 FALLBACK_CHAT_HISTORY_DAYS = 30
 FALLBACK_FILE_MAX_MB = 1024  # v1.5: 1 GB, what Free has
+# v1.9 (specs/v19.md §8.4, S12): what Free has. Used ONLY when the plan row is missing: a plan's 0 means "AI voice
+# off", so `ai_voice_minutes` never goes through the `or FALLBACK` idiom the older columns use.
+FALLBACK_AI_VOICE_MINUTES = 30
 
 # Which module an agent event type / usage-metric category belongs to. Exact names first,
 # then prefixes. Anything unlisted (e.g. policy.updated, usb.policy_applied) is always kept.
@@ -116,6 +119,8 @@ class Entitlements:
     chat_history_days: int = 0
     # v1.5: the largest file anyone in the company may share in chat, in MB.
     file_max_mb: int = FALLBACK_FILE_MAX_MB
+    # v1.9 BE-09: cloud AI voice seconds per calendar month (0 = off on this plan; z_voice adds staff extra minutes).
+    ai_voice_seconds: int = FALLBACK_AI_VOICE_MINUTES * 60
 
     @property
     def file_max_bytes(self) -> int:
@@ -168,12 +173,14 @@ def _from_plan(plan: Plan | None, on_active_plan: bool) -> Entitlements:
     if plan is None:
         return Entitlements(
             None, FALLBACK_MODULES, FALLBACK_MAX_DEVICES, False, FALLBACK_HISTORY_DAYS, FALLBACK_CHAT_HISTORY_DAYS,
-            FALLBACK_FILE_MAX_MB,
+            FALLBACK_FILE_MAX_MB, FALLBACK_AI_VOICE_MINUTES * 60,
         )
     modules = frozenset(m for m in (plan.modules or []) if m in MODULE_LABELS)
     return Entitlements(
         plan, modules, plan.max_devices or 0, on_active_plan, plan.history_days or 0,
         getattr(plan, "chat_history_days", 0) or 0, getattr(plan, "file_max_mb", 0) or FALLBACK_FILE_MAX_MB,
+        # S12: the plan's own number, 0 included (0 = AI voice off); never `or FALLBACK_AI_VOICE_MINUTES`.
+        int(plan.ai_voice_minutes) * 60,
     )
 
 
@@ -185,6 +192,30 @@ def entitlements_for(user: User) -> Entitlements:
     if subscription is not None and subscription.status == Subscription.Status.ACTIVE:
         return _from_plan(subscription.plan, on_active_plan=True)
     return _from_plan(_free_plan(), on_active_plan=False)
+
+
+def entitlements_for_many(users: list[User]) -> dict[int, Entitlements]:
+    """`entitlements_for` for many accounts in two queries (staff lists, wave 9 finding 7): each one's newest
+    subscription (expired first if its time is up, as `current_subscription`), the free plan once."""
+    from .billing import expire_if_due
+
+    newest: dict[int, Subscription] = {}
+    for subscription in (Subscription.objects.select_related("plan").filter(owner_id__in=[u.pk for u in users])
+                         .order_by("owner_id", "-created_at", "-id")):
+        newest.setdefault(subscription.owner_id, subscription)
+    free: list[Plan | None] = []
+    out: dict[int, Entitlements] = {}
+    for user in users:
+        subscription = newest.get(user.pk)
+        if subscription is not None:
+            subscription = expire_if_due(subscription)
+        if subscription is not None and subscription.status == Subscription.Status.ACTIVE:
+            out[user.pk] = _from_plan(subscription.plan, on_active_plan=True)
+            continue
+        if not free:
+            free.append(_free_plan())
+        out[user.pk] = _from_plan(free[0], on_active_plan=False)
+    return out
 
 
 def devices_used(user: User) -> int:
@@ -259,6 +290,7 @@ def as_payload(user: User) -> dict[str, Any]:
         "history_days": ent.history_days,
         "chat_history_days": ent.chat_history_days,
         "file_max_mb": ent.file_max_mb,
+        "ai_voice_minutes": ent.ai_voice_seconds // 60,  # v1.9 BE-09: the plan's monthly AI voice minutes (0 = off)
         "devices_used": devices_used(user),
         "upgrade_for": upgrade_for,
     }

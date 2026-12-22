@@ -200,6 +200,13 @@ class Plan(models.Model):
         "file sharing, max size (MB)", default=1024, db_default=1024,
         help_text="The largest file anyone may share in chat, in MB (1024 = 1 GB).",
     )
+    # v1.9 BE-09 / PLAN-02 (specs/v19.md §8.4): cloud AI voice minutes per calendar month (z_voice). 0 = AI voice off
+    # on this plan (not "unset": z_auth.entitlements never turns 0 into the fallback). Free 30, Startups 300,
+    # Teams 1000, Businesses 3000 (migration 0048).
+    ai_voice_minutes = models.PositiveIntegerField(
+        "AI voice minutes / month", default=0, db_default=0,
+        help_text="Cloud voice-to-text and AI voice command minutes per month (0 = AI voice off on this plan).",
+    )
     features = models.JSONField(default=list, blank=True, help_text="Short feature lines shown on plan cards.")
     modules = models.JSONField(
         default=list, blank=True,

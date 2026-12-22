@@ -198,6 +198,9 @@ class TaskCreateV2Serializer(serializers.Serializer):
                                         default=None)
     client_id = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=64,
                                       default=None)
+    # tasks C37 (DECISIONS L74(2)): a PC's own clock for its personal task (last write wins, as the legacy PUT). Read
+    # for a Device caller only; an owner or member session sending it changes nothing.
+    client_updated_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
 
     def validate_checklist(self, value: list[Any] | None) -> list[Any]:
         return _validate_step_items(value or [], allow_done=False)
@@ -215,6 +218,7 @@ class TaskEditV2Serializer(serializers.Serializer):
     in_order = serializers.BooleanField(required=False)
     mode = serializers.ChoiceField(choices=Task.Mode.choices, required=False, allow_blank=True)
     if_rev = serializers.IntegerField(min_value=1, required=False)
+    client_updated_at = serializers.DateTimeField(required=False, allow_null=True)  # tasks C37, Device callers only
 
     def validate_checklist(self, value: list[Any]) -> list[Any]:
         return _validate_step_items(value, allow_done=True)
@@ -231,6 +235,7 @@ class TaskAttachSerializer(serializers.Serializer):
     """POST /api/tasks/<id>/attachments/ (contract 6.6): a file the caller registered and hasn't attached yet."""
 
     file_id = serializers.CharField(max_length=64)
+    client_updated_at = serializers.DateTimeField(required=False, allow_null=True, default=None)  # C37, PCs only
 
 
 class TaskActionV2Serializer(serializers.Serializer):
@@ -244,3 +249,6 @@ class TaskActionV2Serializer(serializers.Serializer):
     from_member_id = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     due = DueSerializer(required=False, allow_null=True, default=None)
     undo_of = serializers.IntegerField(required=False, allow_null=True, default=None)
+    # tasks C37 (wave 9 findings 1/8): a PC's own clock for an action on its personal task, so the PC's later PATCH is
+    # compared on one clock. It dates the action only (never refuses it). Owner and member sessions: ignored.
+    client_updated_at = serializers.DateTimeField(required=False, allow_null=True, default=None)

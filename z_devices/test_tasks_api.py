@@ -9,6 +9,7 @@ delete, L22 changed_since (10 s overlap, removal tombstones, keyset cursor).
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from datetime import timezone as dt_tz
 from typing import Any
 
 from django.utils import timezone
@@ -752,3 +753,235 @@ class ChatRevFixTests(ApiCase):
         self.assertEqual(self.rev(task), held + 2)
         services.send_message(self.owner, self.member, title="", body="Plain line", severity="info")
         self.assertEqual(self.rev(task), held + 2)
+
+
+# --- tasks C37 (DECISIONS L74(2)): a PC's own clock on PATCH / POST ------------------------------------------------
+
+
+class DeviceLastWriteWinsC37Tests(ApiCase):
+    """A Device caller's optional `client_updated_at` decides last-write-wins against the personal task's stored one
+    (the legacy to-do PUT's rule); owner and member-session callers are unchanged; absent = server time as before."""
+
+    T0 = datetime(2026, 12, 20, 9, 0, tzinfo=dt_tz.utc)
+
+    def stamp(self, minutes: int) -> str:
+        return (self.T0 + timedelta(minutes=minutes)).isoformat()
+
+    def made_on_pc(self, minutes: int = 0, client_id: str = "pc-todo-0001") -> dict[str, Any]:
+        self.as_device(self.token)
+        return self.ok(self.call("post", API, {"title": "Call the bank", "who": {"me": True}, "client_id": client_id,
+                                               "client_updated_at": self.stamp(minutes)}), 201)
+
+    def stored(self, task_id: int) -> Task:
+        return Task.objects.get(pk=task_id)
+
+    def test_post_stores_the_pcs_clock(self) -> None:
+        made = self.made_on_pc(5)
+        self.assertEqual(self.stored(made["id"]).client_updated_at, self.T0 + timedelta(minutes=5))
+
+    def test_a_newer_patch_applies_and_stores_its_clock(self) -> None:
+        made = self.made_on_pc(0)
+        body = self.ok(self.call("patch", url(made["id"]), {"title": "Call the bank at 4",
+                                                             "client_updated_at": self.stamp(10)}))
+        self.assertEqual(body["title"], "Call the bank at 4")
+        task = self.stored(made["id"])
+        self.assertEqual(task.client_updated_at, self.T0 + timedelta(minutes=10))
+        self.assertGreater(task.rev, made["rev"])
+
+    def test_an_older_or_equal_patch_answers_the_stored_task_and_writes_nothing(self) -> None:
+        made = self.made_on_pc(10)
+        for minutes in (5, 10):
+            body = self.ok(self.call("patch", url(made["id"]), {"title": f"Old edit {minutes}",
+                                                                 "client_updated_at": self.stamp(minutes)}))
+            self.assertEqual((body["title"], body["rev"]), ("Call the bank", made["rev"]))
+            task = self.stored(made["id"])
+            self.assertEqual((task.title, task.rev, task.client_updated_at),
+                             ("Call the bank", made["rev"], self.T0 + timedelta(minutes=10)))
+        self.assertFalse(task.activity.filter(action="edited").exists())
+
+    def test_an_older_patch_with_a_stale_if_rev_is_no_conflict(self) -> None:
+        made = self.made_on_pc(0)
+        self.ok(self.call("patch", url(made["id"]), {"title": "Newer", "client_updated_at": self.stamp(20)}))
+        body = self.ok(self.call("patch", url(made["id"]), {"title": "Older", "if_rev": made["rev"],
+                                                             "client_updated_at": self.stamp(10)}))
+        self.assertEqual(body["title"], "Newer")
+        # A newer edit with a stale rev is still the 409 conflict it always was.
+        r = self.call("patch", url(made["id"]), {"title": "Newest", "if_rev": made["rev"],
+                                                 "client_updated_at": self.stamp(30)})
+        self.assertEqual((r.status_code, r.json()["code"]), (409, "conflict"))
+
+    def test_a_newer_patch_that_changes_nothing_still_moves_the_clock(self) -> None:
+        made = self.made_on_pc(0)
+        body = self.ok(self.call("patch", url(made["id"]), {"title": "Call the bank",
+                                                             "client_updated_at": self.stamp(30)}))
+        task = self.stored(made["id"])
+        self.assertEqual((task.rev, task.client_updated_at), (body["rev"], self.T0 + timedelta(minutes=30)))
+        self.assertEqual(body["rev"], made["rev"])  # same JSON: no new rev, no event
+        stale = self.ok(self.call("patch", url(made["id"]), {"title": "Late retry", "client_updated_at": self.stamp(20)}))
+        self.assertEqual(stale["title"], "Call the bank")
+
+    def test_a_patch_clock_far_ahead_is_400_clock_skew_and_writes_nothing(self) -> None:
+        # Wave 9 finding 10: "counts as now" let every replay of the same queued edit win again (each replay got a
+        # later now). A clock more than a day ahead is refused instead, the same way on every replay.
+        made = self.made_on_pc(0)
+        far = (timezone.now() + timedelta(days=30)).isoformat()
+        for _ in range(2):  # the first send and its replay
+            r = self.call("patch", url(made["id"]), {"title": "From the future", "client_updated_at": far})
+            self.assertEqual(r.status_code, 400, r.content)
+            body = r.json()
+            self.assertEqual(body["code"], "clock_skew")
+            self.assertIn("client_updated_at", body)
+            self.assertLess(abs(parse_datetime(body["server_time"]) - timezone.now()), timedelta(minutes=1))
+        task = self.stored(made["id"])
+        self.assertEqual((task.title, task.rev, task.client_updated_at),
+                         ("Call the bank", made["rev"], self.T0))
+        # Up to a day ahead is still a clock: it applies, and an honest edit a moment later loses to it (L16).
+        near = timezone.now() + timedelta(hours=20)
+        self.assertEqual(self.ok(self.call("patch", url(made["id"]), {"title": "Near future",
+                                                                      "client_updated_at": near.isoformat()}))["title"],
+                         "Near future")
+        # Without a clock the same edit applies on server time.
+        self.assertEqual(self.ok(self.call("patch", url(made["id"]), {"title": "No clock"}))["title"], "No clock")
+
+    def test_a_post_clock_far_ahead_counts_as_now(self) -> None:
+        self.as_device(self.token)
+        far = (timezone.now() + timedelta(days=30)).isoformat()
+        made = self.ok(self.call("post", API, {"title": "Ahead", "who": {"me": True}, "client_id": "pc-todo-far1",
+                                               "client_updated_at": far}), 201)
+        self.assertLess(self.stored(made["id"]).client_updated_at, timezone.now() + timedelta(minutes=1))
+
+    def test_without_a_clock_the_server_time_is_used_as_today(self) -> None:
+        self.as_device(self.token)
+        made = self.ok(self.call("post", API, {"title": "No clock", "who": {"me": True}}), 201)
+        before = timezone.now()
+        self.ok(self.call("patch", url(made["id"]), {"title": "Still no clock"}))
+        self.assertGreaterEqual(self.stored(made["id"]).client_updated_at, before)
+
+    def test_the_legacy_put_and_the_patch_share_one_clock(self) -> None:
+        made = self.made_on_pc(0, client_id="pc-todo-0002")
+        todo = "/api/devices/todos/pc-todo-0002/"
+        self.ok(self.call("put", todo, {"title": "Via the old PUT", "updated_at": self.stamp(10)}))
+        # A PATCH older than the PUT loses; a newer one wins, and the old agents see its clock.
+        self.assertEqual(self.ok(self.call("patch", url(made["id"]), {"title": "Old PATCH",
+                                                                      "client_updated_at": self.stamp(5)}))["title"],
+                         "Via the old PUT")
+        self.ok(self.call("patch", url(made["id"]), {"title": "New PATCH", "client_updated_at": self.stamp(15)}))
+        rows = {r["client_id"]: r for r in self.ok(self.call("get", "/api/devices/todos/"))["todos"]}
+        self.assertEqual(rows["pc-todo-0002"]["title"], "New PATCH")
+        self.assertEqual(parse_datetime(rows["pc-todo-0002"]["updated_at"]), self.T0 + timedelta(minutes=15))
+        # And a PUT older than the PATCH changes nothing.
+        self.ok(self.call("put", todo, {"title": "Late old PUT", "updated_at": self.stamp(12)}))
+        self.assertEqual(self.stored(made["id"]).title, "New PATCH")
+
+    def test_a_post_retry_with_a_clock_changes_nothing(self) -> None:
+        made = self.made_on_pc(10)
+        again = self.ok(self.call("post", API, {"title": "Other words", "who": {"me": True},
+                                                "client_id": "pc-todo-0001", "client_updated_at": self.stamp(50)}))
+        self.assertEqual((again["id"], again["title"]), (made["id"], "Call the bank"))
+        self.assertEqual(self.stored(made["id"]).client_updated_at, self.T0 + timedelta(minutes=10))
+
+    def test_a_member_session_clock_is_ignored(self) -> None:
+        self.as_member()
+        made = self.ok(self.call("post", API, {"title": "From the phone", "who": {"me": True},
+                                               "client_updated_at": self.stamp(0)}), 201)
+        self.assertGreater(self.stored(made["id"]).client_updated_at, self.T0 + timedelta(days=1))
+        body = self.ok(self.call("patch", url(made["id"]), {"title": "Phone edit", "client_updated_at": self.stamp(-60)}))
+        self.assertEqual(body["title"], "Phone edit")  # unchanged rules: the phone's edit applies
+
+    def test_an_owner_clock_is_ignored(self) -> None:
+        task = self.assigned()
+        self.as_owner()
+        body = self.ok(self.call("patch", url(task.pk), {"title": "Owner edit", "client_updated_at": self.stamp(-60)}))
+        self.assertEqual(body["title"], "Owner edit")
+
+    def test_a_bad_clock_is_a_400_on_the_field(self) -> None:
+        made = self.made_on_pc(0)
+        r = self.call("patch", url(made["id"]), {"title": "x", "client_updated_at": "yesterday"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("client_updated_at", r.json())
+
+    def test_the_version_route_advertises_it(self) -> None:
+        self.client.credentials()
+        r = self.client.get("/api/app/version/", {"app": "windows", "platform": "windows"})
+        self.assertIs(self.ok(r)["tasks_lww"], True)
+
+
+class DeviceClockOnEveryWriteC37Tests(ApiCase):
+    """
+    Wave 9 findings 1/8: the PC's actions (done, tick, undo), its delete and (test_task_files) its files took server
+    time while its PATCH took its own clock, so a PC whose clock runs behind lost its next edit (200, nothing
+    written). With `client_updated_at` on those writes every PC write is on one clock. It only dates the write: an
+    action is never refused by it, and the stored clock never moves back.
+    """
+
+    T0 = DeviceLastWriteWinsC37Tests.T0
+    stamp = DeviceLastWriteWinsC37Tests.stamp
+    made_on_pc = DeviceLastWriteWinsC37Tests.made_on_pc
+    stored = DeviceLastWriteWinsC37Tests.stored
+
+    def act(self, task_id: int, minutes: int | None, **body: Any) -> Any:
+        if minutes is not None:
+            body["client_updated_at"] = self.stamp(minutes)
+        return self.ok(self.call("post", url(task_id, "action/"), body))
+
+    def test_done_then_an_edit_on_a_slow_pc_clock_applies(self) -> None:
+        # The finding's own case: the PC (clock days behind the server here) marks it done, edits 10 s later.
+        made = self.made_on_pc(0)
+        self.assertEqual(self.act(made["id"], 1, action="done")["status"], "done")
+        self.assertEqual(self.stored(made["id"]).client_updated_at, self.T0 + timedelta(minutes=1))
+        later = (self.T0 + timedelta(minutes=1, seconds=10)).isoformat()
+        body = self.ok(self.call("patch", url(made["id"]), {"title": "Call the bank today", "client_updated_at": later}))
+        self.assertEqual(body["title"], "Call the bank today")
+
+    def test_tick_and_undo_take_the_pc_clock(self) -> None:
+        self.as_device(self.token)
+        made = self.ok(self.call("post", API, {"title": "Pack", "who": {"me": True}, "client_id": "pc-todo-tick",
+                                               "checklist": ["Box", "Tape"], "client_updated_at": self.stamp(0)}), 201)
+        step = made["steps"][0]["id"]
+        self.act(made["id"], 2, action="tick", step_id=step)
+        self.assertEqual(self.stored(made["id"]).client_updated_at, self.T0 + timedelta(minutes=2))
+        done = self.act(made["id"], 3, action="done")
+        self.act(made["id"], 4, action="undo", undo_of=done["my_undo"]["activity_id"])
+        task = self.stored(made["id"])
+        self.assertEqual((task.status, task.client_updated_at), ("progress", self.T0 + timedelta(minutes=4)))
+
+    def test_an_older_action_clock_never_moves_the_stored_one_back_and_still_acts(self) -> None:
+        made = self.made_on_pc(10)
+        self.assertEqual(self.act(made["id"], 5, action="done")["status"], "done")
+        self.assertEqual(self.stored(made["id"]).client_updated_at, self.T0 + timedelta(minutes=10))
+
+    def test_an_action_without_a_clock_is_server_time_as_before(self) -> None:
+        made = self.made_on_pc(0)
+        before = timezone.now()
+        self.act(made["id"], None, action="done")
+        self.assertGreaterEqual(self.stored(made["id"]).client_updated_at, before)
+
+    def test_a_member_session_action_clock_is_ignored(self) -> None:
+        made = self.made_on_pc(0)
+        self.as_member()
+        before = timezone.now()
+        self.act(made["id"], 5, action="done")
+        self.assertGreaterEqual(self.stored(made["id"]).client_updated_at, before)
+
+    def test_delete_takes_the_pc_clock_from_the_query(self) -> None:
+        from urllib.parse import urlencode
+
+        made = self.made_on_pc(0)
+        r = self.call("delete", url(made["id"]) + "?" + urlencode({"client_updated_at": self.stamp(7)}))
+        self.assertEqual(r.status_code, 204, r.content)
+        task = self.stored(made["id"])
+        self.assertIsNotNone(task.deleted_at)
+        self.assertEqual(task.client_updated_at, self.T0 + timedelta(minutes=7))
+
+    def test_delete_with_a_bad_clock_is_400_and_deletes_nothing(self) -> None:
+        made = self.made_on_pc(0)
+        r = self.call("delete", url(made["id"]) + "?client_updated_at=yesterday")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("client_updated_at", r.json())
+        self.assertIsNone(self.stored(made["id"]).deleted_at)
+
+    def test_delete_without_a_clock_is_server_time_as_before(self) -> None:
+        made = self.made_on_pc(0)
+        before = timezone.now()
+        self.assertEqual(self.call("delete", url(made["id"])).status_code, 204)
+        self.assertGreaterEqual(self.stored(made["id"]).client_updated_at, before)
