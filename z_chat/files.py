@@ -388,10 +388,11 @@ def claim(owner_id: int, by_member_id: int | None, file_id: Any) -> ChatFile:
         pk = file_id if isinstance(file_id, uuid.UUID) else uuid.UUID(str(file_id))
     except (TypeError, ValueError):
         raise FileRefused(NOT_FOUND, field="file_id") from None
+    # A holder's lost copy blocks the attach, unless the file is ready in Drive (v18 §3.1: it still opens from there).
     qs = ChatFile.objects.select_for_update().filter(
         attachable(timezone.now()),
+        Q(gone_at__isnull=True) | Q(store=STORE_DRIVE, drive_state=DRIVE_READY),
         pk=pk, owner_id=owner_id, attached_at__isnull=True, deleted_at__isnull=True, stopped_at__isnull=True,
-        gone_at__isnull=True,
     )
     qs = qs.filter(by_member__isnull=True) if by_member_id is None else qs.filter(by_member_id=by_member_id)
     found = qs.first()

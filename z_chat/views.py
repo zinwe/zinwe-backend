@@ -348,14 +348,15 @@ def _register(request: Request, owner: Any, member: Any, device: Any, session: b
 
     if not services.settings_for(owner).allow_files:
         return Response({"detail": files.SHARING_OFF}, status=status.HTTP_403_FORBIDDEN)
+    if session and (not hasattr(request.data, "get") or request.data.get("target") is None):
+        # v1.7 body, before any field check: a phone or member web sends no `local_ref` (v18 §2 rule 7, core C47 A4).
+        return Response(FILES_NEED_PC, status=status.HTTP_403_FORBIDDEN)
     data = FileRegisterSerializer(data=request.data)
     data.is_valid(raise_exception=True)
     v = data.validated_data
     by_member = member.pk if member is not None else None
     max_mb = plan.entitlements_for(owner).file_max_mb
-    if v["target"] is None:  # v1.7, byte for byte
-        if session:
-            return Response(FILES_NEED_PC, status=status.HTTP_403_FORBIDDEN)
+    if v["target"] is None:  # v1.7, byte for byte (a member session was answered above)
         try:
             holder = files.device_holder(device) if device is not None else files.browser_holder(owner.pk,
                                                                                                  v["browser_id"])
@@ -409,7 +410,7 @@ def _register(request: Request, owner: Any, member: Any, device: Any, session: b
             store = "pc"  # Drive broke just now: a PC or browser keeps the file, as with Drive off
     extra: dict[str, Any] = dict(resolved.fields, store=store)
     if store == "drive":
-        extra.update(drive_state=files.DRIVE_UPLOADING, drive_sessions=1)
+        extra.update(drive_state=files.DRIVE_UPLOADING, drive_sessions=1, drive_started_at=timezone.now())
     try:
         row = files.register(owner.pk, by_member, holder, max_mb, v, **extra)
     except files.FileRefused as exc:

@@ -208,6 +208,9 @@ class ChatFile(models.Model):
     drive_md5 = models.CharField(max_length=32, blank=True, default="", db_default="")
     drive_uploaded_at = models.DateTimeField(null=True, blank=True)
     drive_sessions = models.PositiveSmallIntegerField(default=0, db_default=0)  # upload sessions opened (cap 5)
+    # When the newest upload session was opened (register or drive/session): the hourly reconcile judges a stuck
+    # upload by it, never by `created_at` (a retry or a move job of an old file is not stuck).
+    drive_started_at = models.DateTimeField(null=True, blank=True)
     # Last change of the file's state (stop, gone, Drive ready / failed / missing): orders G3 (v18 §3.10).
     state_at = models.DateTimeField(null=True, blank=True)
     stopped_by = models.CharField(max_length=8, blank=True, default="", db_default="")  # "" | sender | owner

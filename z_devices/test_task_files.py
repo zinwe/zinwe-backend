@@ -265,16 +265,26 @@ class FileReviewFixTests(FileCase):
         # (Attaching moved the task's client time to now (X-18): the PC's later writes are newer.)
         gone = self.client.delete(todo_url(), {"updated_at": stamp(1).isoformat()}, format="json")
         self.assertIn(gone.status_code, (200, 204), gone.content)
-        self.assertEqual(files.state(ChatFile.objects.get(pk=kept.pk)), files.STATE_STOPPED)
+        stopped = ChatFile.objects.get(pk=kept.pk)
+        self.assertEqual(files.state(stopped), files.STATE_STOPPED)
+        # v1.8 Z5 (wave 9 findings 4/10): the legacy delete stamps state_at and stopped_by like task_service.delete.
+        self.assertEqual((stopped.stopped_by, stopped.state_at), ("sender", stopped.stopped_at))
         # A second, newer delete moves the stamp along with deleted_at.
         self.client.delete(todo_url(), {"updated_at": stamp(2).isoformat()}, format="json")
+        stopped.refresh_from_db()
+        self.assertEqual((stopped.stopped_by, stopped.state_at), ("sender", stopped.stopped_at))
         # The PC's Undo: the same to-do again, newer.
+        before_undo = timezone.now()
         back = self.client.put(todo_url(), {"title": "Pay the rent", "updated_at": stamp(3).isoformat()},
                                format="json")
         self.assertEqual(back.status_code, 200, back.content)
         task.refresh_from_db()
         self.assertIsNone(task.deleted_at)
-        self.assertEqual(files.state(ChatFile.objects.get(pk=kept.pk)), files.STATE_OK)
+        shared = ChatFile.objects.get(pk=kept.pk)
+        self.assertEqual(files.state(shared), files.STATE_OK)
+        self.assertEqual(shared.stopped_by, "")  # shared again: no "stopped by" left behind
+        self.assertGreaterEqual(shared.state_at, before_undo)
+        self.assertIsNone(files.file_json(shared)["stopped_by"])
         self.assertEqual(files.state(ChatFile.objects.get(pk=sender_stopped.pk)), files.STATE_STOPPED)
         self.assertIsNotNone(task_service.get_task(self.asha_pc, task.pk))
 
@@ -288,9 +298,16 @@ class FileReviewFixTests(FileCase):
         self.attach(self.asha_pc, task, f)
         with self.captureOnCommitCallbacks(execute=True):
             task_service.delete(self.asha_pc, task.pk)
-        self.assertEqual(files.state(ChatFile.objects.get(pk=f.pk)), files.STATE_STOPPED)
+        stopped = ChatFile.objects.get(pk=f.pk)
+        self.assertEqual(files.state(stopped), files.STATE_STOPPED)
+        self.assertEqual(stopped.stopped_by, "sender")
         later = (timezone.now() + timedelta(minutes=1)).replace(microsecond=0)
+        before_undo = timezone.now()
         back = self.client.put(todo_url(), {"title": "Book the venue", "updated_at": later.isoformat()},
                                format="json")
         self.assertEqual(back.status_code, 200, back.content)
-        self.assertEqual(files.state(ChatFile.objects.get(pk=f.pk)), files.STATE_OK)
+        shared = ChatFile.objects.get(pk=f.pk)
+        self.assertEqual(files.state(shared), files.STATE_OK)
+        # v1.8 Z5 (wave 9 findings 4/10): the old agent's Undo clears stopped_by and moves state_at to now.
+        self.assertEqual(shared.stopped_by, "")
+        self.assertGreaterEqual(shared.state_at, before_undo)

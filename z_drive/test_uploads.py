@@ -720,7 +720,8 @@ class ReconcileTests(_Case):
         found, lost = self.phone_file(), self.phone_file()
         self.g.complete_upload(found["upload"]["session_url"])
         ChatFile.objects.filter(pk__in=[found["id"], lost["id"]]).update(
-            created_at=timezone.now() - timedelta(hours=25), attached_at=timezone.now())
+            created_at=timezone.now() - timedelta(hours=25), drive_started_at=timezone.now() - timedelta(hours=25),
+            attached_at=timezone.now())
         result = uploads.reconcile()
         self.assertEqual((result.ready, result.failed, result.errors), (1, 1, []))
         self.assertEqual(self.row(found["id"]).drive_state, "ready")
@@ -741,6 +742,7 @@ class ReconcileTests(_Case):
     def test_google_down_leaves_the_rows(self) -> None:
         stuck, unsent = self.phone_file(), self.phone_file()
         ChatFile.objects.filter(pk=stuck["id"]).update(created_at=timezone.now() - timedelta(hours=25),
+                                                       drive_started_at=timezone.now() - timedelta(hours=25),
                                                        attached_at=timezone.now())
         ChatFile.objects.filter(pk=unsent["id"]).update(created_at=timezone.now() - timedelta(hours=25))
         from . import tokens
@@ -755,3 +757,227 @@ class ReconcileTests(_Case):
         from z_main.management.commands.run_jobs import JOBS
 
         self.assertIn(("drive uploads", uploads.reconcile), JOBS)
+
+
+# --- wave 9 review fixes ---------------------------------------------------------------------------------------------
+
+
+NEED_PC = {"code": "files_need_pc", "detail": "Add files from the Zinwe app on your PC."}
+
+
+class ReviewFixTests(_Case):
+    """be-drive Z3b-Z5 review (wave 9): findings 1, 2, 3/9, 5, 6 and 11."""
+
+    def group_line(self, file_id: str) -> Any:
+        return self.d.post(f"/api/devices/chat/{self.group.pk}/messages/", {"body": "", "file_id": file_id},
+                           format="json")
+
+    def test_a_phone_without_a_target_gets_files_need_pc_finding_1(self) -> None:
+        # Exactly what a phone or member web sends: no local_ref (it keeps no copy), no target.
+        for body in (dict(PDF), {**PDF, "local_ref": ""}, {**PDF, "target": None}, {"name": "x.pdf"}, {}):
+            r = self.m.post(MEMBER, body, format="json")
+            self.assertEqual((r.status_code, r.json()), (403, NEED_PC), body)
+        self.assertEqual(ChatFile.objects.count(), 0)
+        # With a target the member register still validates its fields.
+        r = self.m.post(MEMBER, {"size": 10, "target": self.group_target()}, format="json")
+        self.assertEqual((r.status_code, set(r.json())), (400, {"name"}))
+        # A PC (or the owner's browser) without a target must still say where its copy is (v1.7).
+        self.assertEqual(self.reg(self.d, DEVICE).json(), {"local_ref": ["This field is required."]})
+
+    def test_a_session_opened_late_is_not_stuck_finding_2(self) -> None:
+        body = self.phone_file()
+        old = timezone.now() - timedelta(hours=30)
+        ChatFile.objects.filter(pk=body["id"]).update(created_at=old, drive_started_at=old, drive_state="failed",
+                                                      attached_at=timezone.now())
+        r = self.m.post(f"{MEMBER}{body['id']}/drive/session/")
+        self.assertEqual(r.status_code, 200, r.content)
+        f = self.row(body["id"])
+        self.assertEqual(f.drive_state, "uploading")
+        self.assertGreater(f.drive_started_at, timezone.now() - timedelta(minutes=1))
+        self.clear_events()
+        result = uploads.reconcile()
+        self.assertEqual((result.ready, result.failed), (0, 0))
+        self.assertEqual(self.row(body["id"]).drive_state, "uploading")  # its PUTs may still be going
+        self.assertEqual(self.events(), [])
+        # 24 hours after that session opened, it is stuck.
+        result = uploads.reconcile(now=timezone.now() + timedelta(hours=25))
+        self.assertEqual(result.failed, 1)
+        self.assertEqual(self.row(body["id"]).drive_state, "failed")
+
+    def test_a_row_without_a_start_stamp_falls_back_to_created_at_finding_2(self) -> None:
+        young, old = self.phone_file(), self.phone_file()
+        ChatFile.objects.filter(pk__in=[young["id"], old["id"]]).update(drive_started_at=None,
+                                                                         attached_at=timezone.now())
+        ChatFile.objects.filter(pk=old["id"]).update(created_at=timezone.now() - timedelta(hours=25))
+        self.assertEqual(uploads.reconcile().failed, 1)
+        self.assertEqual((self.row(young["id"]).drive_state, self.row(old["id"]).drive_state),
+                         ("uploading", "failed"))
+
+    def test_register_stamps_the_start(self) -> None:
+        self.assertIsNotNone(self.row(self.phone_file()["id"]).drive_started_at)
+        pc = self.reg(self.d, DEVICE, local_ref="C:\\x.pdf").json()
+        self.assertIsNone(self.row(pc["id"]).drive_started_at)  # never went to Drive
+
+    def test_gone_then_done_stamps_state_at_and_sends_g3_findings_3_9(self) -> None:
+        body = self.reg(self.d, DEVICE, self.group_target(), local_ref="C:\\x.pdf").json()
+        self.assertEqual(self.group_line(body["id"]).status_code, 201)
+        self.assertEqual(self.d.patch(f"{DEVICE}{body['id']}/", {"gone": True}, format="json").json()["state"],
+                         "gone")
+        earlier = timezone.now() - timedelta(minutes=1)
+        ChatFile.objects.filter(pk=body["id"]).update(state_at=earlier)
+        self.clear_events()
+        r = self.finish_upload(self.d, DEVICE, body)
+        self.assertEqual((r.status_code, r.json()["state"], r.json()["opens"]), (200, "ok", "anywhere"))
+        f = self.row(body["id"])
+        self.assertGreater(f.state_at, earlier)
+        rows = self.events()
+        self.assertEqual({r.recipient for r in rows},
+                         {f"o{self.owner.pk}", f"m{self.c.member.pk}", f"m{self.priya.pk}"})
+        self.assertEqual({(r.type, r.data["reason"], r.data["line"]["file"]["state"], r.data["line"]["file"]["opens"])
+                          for r in rows}, {("chat.message.edited", "file_state", "ok", "anywhere")})
+
+    def test_gone_then_ready_by_reconcile_on_a_task_file_findings_3_9(self) -> None:
+        task = Task.objects.create(owner=self.owner, member=self.c.member, kind="assigned", title="Fix")
+        body = self.reg(self.d, DEVICE, {"kind": "task", "id": task.pk}, local_ref="C:\\x.pdf").json()
+        self.assertEqual(self.d.post(f"/api/tasks/{task.pk}/attachments/", {"file_id": body["id"]},
+                                     format="json").status_code, 200)
+        self.d.patch(f"{DEVICE}{body['id']}/", {"gone": True}, format="json")
+        self.assertEqual(self.row(body["id"]).gone_at is not None, True)
+        earlier = timezone.now() - timedelta(minutes=1)
+        ChatFile.objects.filter(pk=body["id"]).update(state_at=earlier,
+                                                      drive_started_at=timezone.now() - timedelta(hours=25))
+        self.g.complete_upload(body["upload"]["session_url"])
+        self.clear_events()
+        rev = Task.objects.get(pk=task.pk).rev
+        self.assertEqual(uploads.reconcile().ready, 1)
+        f = self.row(body["id"])
+        self.assertEqual(files.state(f), files.STATE_OK)
+        self.assertGreater(f.state_at, earlier)
+        self.assertEqual({r.data["reason"] for r in self.events("task.upsert")}, {"file_state"})
+        self.assertEqual(Task.objects.get(pk=task.pk).rev, rev + 1)
+
+    def test_a_stopped_file_turning_ready_stays_quiet(self) -> None:
+        body = self.reg(self.d, DEVICE, self.group_target(), local_ref="C:\\x.pdf").json()
+        self.group_line(body["id"])
+        self.d.post(f"{DEVICE}{body['id']}/stop/")
+        stamped = self.row(body["id"]).state_at
+        self.clear_events()
+        self.assertEqual(self.finish_upload(self.d, DEVICE, body).status_code, 200)
+        self.assertEqual(self.row(body["id"]).state_at, stamped)
+        self.assertEqual(self.events(), [])
+
+    def test_a_ready_drive_file_whose_pc_lost_its_copy_still_attaches_finding_5(self) -> None:
+        body = self.reg(self.d, DEVICE, self.group_target(), local_ref="C:\\x.pdf").json()
+        self.assertEqual(self.finish_upload(self.d, DEVICE, body).status_code, 200)
+        self.assertEqual(self.d.patch(f"{DEVICE}{body['id']}/", {"gone": True}, format="json").json()["state"], "ok")
+        r = self.group_line(body["id"])
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(r.json()["file"]["opens"], "anywhere")
+        # Not in Drive yet: a lost copy still blocks the attach.
+        other = self.reg(self.d, DEVICE, self.group_target(), local_ref="C:\\y.pdf").json()
+        self.d.patch(f"{DEVICE}{other['id']}/", {"gone": True}, format="json")
+        r = self.group_line(other["id"])
+        self.assertEqual((r.status_code, r.json()), (400, {"file_id": [files.NOT_FOUND]}))
+
+    def test_a_second_finished_session_is_trashed_finding_6(self) -> None:
+        body = self.phone_file()
+        second = self.m.post(f"{MEMBER}{body['id']}/drive/session/").json()
+        first_id = self.g.complete_upload(body["upload"]["session_url"])
+        second_id = self.g.complete_upload(second["session_url"])
+        url = f"{MEMBER}{body['id']}/drive/done/"
+        self.assertEqual(self.m.post(url, {"drive_file_id": first_id}, format="json").status_code, 200)
+        r = self.m.post(url, {"drive_file_id": second_id}, format="json")
+        self.assertEqual((r.status_code, r.json()["code"]), (409, "already_on_drive"))
+        self.assertEqual(self.g.trashed, [second_id])
+        self.assertFalse(self.g.files[first_id]["trashed"])
+        self.assertEqual(self.m.post(url, {"drive_file_id": first_id}, format="json").status_code, 200)
+        # Another file's upload is never trashed through this file.
+        other = self.phone_file()
+        other_id = self.g.complete_upload(other["upload"]["session_url"])
+        r = self.m.post(url, {"drive_file_id": other_id}, format="json")
+        self.assertEqual((r.status_code, r.json()["code"]), (409, "already_on_drive"))
+        self.assertEqual(self.g.trashed, [second_id])
+
+    def test_two_dones_racing_trash_the_loser_finding_6(self) -> None:
+        body = self.phone_file()
+        second = self.m.post(f"{MEMBER}{body['id']}/drive/session/").json()
+        first_id = self.g.complete_upload(body["upload"]["session_url"])
+        second_id = self.g.complete_upload(second["session_url"])
+        real_get = self.g.get_file
+
+        def get_file(access: str, file_id: str, fields: str = "") -> dict[str, Any]:
+            meta = real_get(access, file_id, fields)
+            # The other session's done wins while this one is between files.get and the row lock.
+            ChatFile.objects.filter(pk=body["id"]).update(store="drive", drive_state="ready", drive_file_id=first_id)
+            return meta
+
+        with mock.patch.object(self.g, "get_file", side_effect=get_file):
+            r = self.m.post(f"{MEMBER}{body['id']}/drive/done/", {"drive_file_id": second_id}, format="json")
+        self.assertEqual((r.status_code, r.json()["code"]), (409, "already_on_drive"))
+        self.assertEqual(self.g.trashed, [second_id])
+        self.assertEqual(self.row(body["id"]).drive_file_id, first_id)
+
+    def test_reconcile_trashes_a_found_but_invalid_upload_finding_6(self) -> None:
+        body = self.phone_file()
+        drive_id = self.g.complete_upload(body["upload"]["session_url"], size=5)
+        ChatFile.objects.filter(pk=body["id"]).update(drive_started_at=timezone.now() - timedelta(hours=25),
+                                                      attached_at=timezone.now())
+        result = uploads.reconcile()
+        self.assertEqual((result.ready, result.failed, result.errors), (0, 1, []))
+        self.assertEqual(self.g.trashed, [drive_id])
+        self.assertEqual(self.row(body["id"]).drive_state, "failed")
+
+    def test_the_session_url_goes_only_to_the_uploader_finding_11(self) -> None:
+        import logging
+
+        # Every log line, both the zinwe.* loggers (captured at DEBUG on "zinwe" itself, so its configured level
+        # can't hide a line) and every other logger (root).
+        with self.assertLogs(level="DEBUG") as root_logs, self.assertLogs("zinwe", level="DEBUG") as logs:
+            logging.getLogger("zinwe.drive").debug("marker: capture is on")
+            logging.getLogger("wave9.root").debug("marker: root capture is on")
+            body = self.reg(self.d, DEVICE, self.group_target(), local_ref="C:\\x.pdf").json()
+            self.assertIn("upload_id", body["upload"]["session_url"])
+            self.assertEqual(self.group_line(body["id"]).status_code, 201)
+            again = self.d.post(f"{DEVICE}{body['id']}/drive/session/").json()
+            self.assertIn("upload_id", again["session_url"])
+            self.assertEqual(self.finish_upload(self.d, DEVICE, {"id": body["id"], "upload": again}).status_code, 200)
+            task = Task.objects.create(owner=self.owner, member=self.c.member, kind="assigned", title="Fix")
+            on_task = self.reg(self.d, DEVICE, {"kind": "task", "id": task.pk}, local_ref="C:\\t.pdf").json()
+            self.d.post(f"/api/tasks/{task.pk}/attachments/", {"file_id": on_task["id"]}, format="json")
+            self.finish_upload(self.d, DEVICE, on_task)
+            # The failed-open paths: at register (a PC keeps its copy) and on a new session.
+            self.g.session_error = GoogleError("server_error", 503)
+            failed_open = self.reg(self.d, DEVICE, self.group_target(), local_ref="C:\\y.pdf").json()
+            self.assertEqual(failed_open["drive"], {"state": "failed"})
+            self.g.session_error = GoogleError("server_error", 503)
+            r = self.d.post(f"{DEVICE}{failed_open['id']}/drive/session/")
+            self.assertEqual(r.status_code, 503)
+            self.d.post(f"{DEVICE}{failed_open['id']}/drive/failed/", {"reason": "network"}, format="json")
+            self.assertEqual(self.group_line(failed_open["id"]).status_code, 201)  # its PC copy still serves
+            self.d.patch(f"{DEVICE}{body['id']}/", {"gone": True}, format="json")
+        captured = "\n".join(logs.output + root_logs.output)
+        self.assertIn("marker: capture is on", captured)
+        self.assertIn("marker: root capture is on", captured)
+        self.assertIn("not opened", captured)  # the failed-open lines were written, without the URL
+        self.assertNotIn("upload_id", captured)
+        self.assertNotIn("googleapis", captured)
+        for file_id in (body["id"], on_task["id"], failed_open["id"]):
+            for client, prefix in ((self.o, OWNER), (self.d, DEVICE), (self.m, MEMBER)):
+                r = client.get(f"{prefix}{file_id}/")
+                self.assertEqual(r.status_code, 200, (prefix, r.content))
+                self.assertNotIn("upload_id", r.content.decode(), prefix)
+                self.assertNotIn("upload", r.json(), prefix)
+        shared = self.m.get(f"{MEMBER}shared/")
+        self.assertEqual(shared.status_code, 200)
+        self.assertTrue(shared.json())
+        self.assertNotIn("upload_id", shared.content.decode())
+        task_body = self.d.get(f"/api/tasks/{task.pk}/").content.decode()
+        self.assertNotIn("upload_id", task_body)
+        rows = self.events()
+        self.assertTrue({"chat.message.edited", "task.upsert"} <= {r.type for r in rows})
+        for row in rows:
+            self.assertNotIn("upload_id", json.dumps(row.data), row.type)
+        # Nor is it ever stored (also checked at register).
+        for f in ChatFile.objects.all():
+            stored = json.dumps([str(getattr(f, fld.attname)) for fld in ChatFile._meta.concrete_fields])
+            self.assertNotIn("upload_id", stored)

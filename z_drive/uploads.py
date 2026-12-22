@@ -11,10 +11,13 @@ server checks that Drive file with `files.get` before the row turns `ready`.
 - `new_session(f, request)`: `POST {P}<uuid>/drive/session/` (the registrant, or the holder for a move job); at most
   5 per file (`drive_sessions`).
 - `done(f, drive_file_id)`: `POST {P}<uuid>/drive/done/`, idempotent; a mismatch trashes OUR upload (only a file whose
-  `appProperties.zinwe_file` is this file) and answers 400 `drive_file_mismatch`.
+  `appProperties.zinwe_file` is this file) and answers 400 `drive_file_mismatch`. A second upload of a file that is
+  already ready (two sessions both finished) is trashed the same way and answers 409 `already_on_drive`.
 - `failed(f, reason)`: `POST {P}<uuid>/drive/failed/`.
-- `reconcile()`: `run_jobs`, hourly. Uploads still `uploading` after 24 h are looked up in Drive (found and valid ->
-  ready, else failed); holder-less registrations never attached within 24 h are trashed in Drive and deleted.
+- `reconcile()`: `run_jobs`, hourly. Uploads still `uploading` 24 h after their newest session opened
+  (`drive_started_at`) are looked up in Drive (found and valid -> ready; found but not valid -> that upload is trashed
+  and the row failed; not found -> failed); holder-less registrations never attached within 24 h are trashed in
+  Drive and deleted.
 
 `tokens.access_token` refuses to run inside a transaction (it commits a broken connection on its own), so every
 function here reads the token FIRST and only then opens its own atomic block.
@@ -29,7 +32,7 @@ from typing import Any
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils import timezone
 
 from . import folders
@@ -142,7 +145,8 @@ def new_session(f: Any, request: Any) -> dict[str, Any]:
         raise _refused(409, "not_movable", STAYS_ON_PC)
     access = access_token(f.owner_id)  # outside any transaction; 409 drive_not_connected / drive_broken, 503
     taken = type(f).objects.filter(pk=f.pk, drive_sessions__lt=MAX_SESSIONS, drive_state__in=SESSION_STATES).update(
-        drive_sessions=F("drive_sessions") + 1, store=files.STORE_DRIVE, drive_state=files.DRIVE_UPLOADING)
+        drive_sessions=F("drive_sessions") + 1, store=files.STORE_DRIVE, drive_state=files.DRIVE_UPLOADING,
+        drive_started_at=timezone.now())
     if taken != 1:
         f.refresh_from_db()
         if files.is_drive_ready(f):
@@ -184,6 +188,31 @@ def _ours(meta: dict[str, Any], f: Any) -> bool:
     return props.get("zinwe_file") == str(f.pk) and props.get("zinwe_owner") == str(f.owner_id)
 
 
+def _trash_ours(access: str, drive_file_id: str, meta: dict[str, Any], f: Any) -> None:
+    """Trash an upload of THIS file that nothing points to (a mismatch, or a second copy of a ready file). Never
+    another file's (appProperties must name this file and owner). A Google error is logged, never raised."""
+    if not _ours(meta, f) or meta.get("trashed"):
+        return
+    try:
+        client().trash_file(access, drive_file_id)
+    except GoogleError as exc:
+        logger.warning("drive: an unused upload of owner %s was not trashed (%s)", f.owner_id, exc.code)
+
+
+def _trash_duplicate(f: Any, drive_file_id: str) -> None:
+    """`done` with another Drive id for a file that is already ready: that upload is a spare copy; trash it when it
+    is ours. Best effort: Drive unreachable leaves it (the answer is 409 `already_on_drive` either way)."""
+    from .tokens import access_token
+
+    try:
+        access = access_token(f.owner_id)  # outside any transaction
+        meta = client().get_file(access, drive_file_id, FILE_FIELDS)
+    except (DriveRefused, GoogleError) as exc:
+        logger.info("drive: a spare upload of owner %s was not checked (%s)", f.owner_id, getattr(exc, "code", ""))
+        return
+    _trash_ours(access, drive_file_id, meta, f)
+
+
 def _mark(f: Any, drive_state: str, **values: Any) -> bool:
     """Set the Drive state on the locked row and tell the line's audience (Z5). False when nothing changed."""
     from z_chat import files
@@ -192,12 +221,15 @@ def _mark(f: Any, drive_state: str, **values: Any) -> bool:
     row = type(f).objects.select_for_update().get(pk=f.pk)
     if row.drive_state == drive_state and not values:
         return False
-    shown = files.state(row) == files.STATE_OK or drive_state == files.DRIVE_MISSING
+    before = files.state(row, now)
     row.drive_state = drive_state
     for key, value in values.items():
         setattr(row, key, value)
+    after = files.state(row, now)
     changed = ["drive_state", *values]
-    if row.stopped_at is None and shown:  # a stopped file stays stopped: nothing new to show
+    # Clients see it when the shown state changes (gone -> ok when Drive gets a file whose PC lost its copy; ok ->
+    # gone when Drive lost it), or when an `ok` file's `drive` block changes. A stopped file stays stopped.
+    if row.stopped_at is None and (before != after or after == files.STATE_OK):
         row.state_at = now
         changed.append("state_at")
     row.save(update_fields=changed)
@@ -228,6 +260,7 @@ def done(f: Any, drive_file_id: Any) -> Any:
     if files.is_drive_ready(f):
         if f.drive_file_id == drive_file_id:
             return f
+        _trash_duplicate(f, drive_file_id)
         raise already_on_drive()
     if f.drive_state not in (files.DRIVE_UPLOADING, files.DRIVE_FAILED, files.DRIVE_REQUESTED):
         raise _refused(409, "drive_not_ready", NOT_STARTED)
@@ -253,17 +286,16 @@ def done(f: Any, drive_file_id: Any) -> Any:
     if conn.state != DriveConnection.State.CONNECTED:
         raise not_connected()
     if not _valid(meta, f, conn):
-        if _ours(meta, f) and not meta.get("trashed"):
-            try:
-                client().trash_file(access, drive_file_id)
-            except GoogleError as exc:
-                logger.warning("drive: a mismatched upload of owner %s was not trashed (%s)", f.owner_id, exc.code)
+        _trash_ours(access, drive_file_id, meta, f)
         raise mismatch()
-    _ready(f, drive_file_id, conn.google_sub, meta)
+    if not _ready(f, drive_file_id, conn.google_sub, meta):
+        _trash_ours(access, drive_file_id, meta, f)  # another session's upload won meanwhile: this one is spare
+        raise already_on_drive()
     return f
 
 
-def _ready(f: Any, drive_file_id: str, sub: str, meta: dict[str, Any]) -> None:
+def _ready(f: Any, drive_file_id: str, sub: str, meta: dict[str, Any]) -> bool:
+    """`ready` with this Drive file (+ G3). False when the row is already ready with ANOTHER Drive file."""
     from z_chat import files
 
     md5 = str(meta.get("md5Checksum") or "")
@@ -271,13 +303,12 @@ def _ready(f: Any, drive_file_id: str, sub: str, meta: dict[str, Any]) -> None:
     with transaction.atomic():
         row = type(f).objects.select_for_update().get(pk=f.pk)
         if files.is_drive_ready(row):
-            if row.drive_file_id != drive_file_id:
-                raise already_on_drive()
             f.refresh_from_db()
-            return
+            return row.drive_file_id == drive_file_id
         _mark(f, files.DRIVE_READY, store=files.STORE_DRIVE, drive_file_id=drive_file_id, drive_sub=sub,
               drive_md5=md5, drive_uploaded_at=timezone.now(), expires_at=None)
     f.refresh_from_db()
+    return True
 
 
 def failed(f: Any, reason: Any) -> Any:
@@ -322,8 +353,12 @@ def reconcile(now: datetime | None = None) -> ReconcileResult:
 
     now = now or timezone.now()
     result = ReconcileResult()
-    stuck = list(ChatFile.objects.filter(store=files.STORE_DRIVE, drive_state=files.DRIVE_UPLOADING,
-                                         created_at__lt=now - STALE_UPLOAD)[:500])
+    cut = now - STALE_UPLOAD
+    # Judged by when the newest session opened (a retry or a move job of an old file is not stuck); a row from
+    # before `drive_started_at` existed falls back to `created_at`.
+    stuck = list(ChatFile.objects.filter(
+        Q(drive_started_at__lt=cut) | Q(drive_started_at__isnull=True, created_at__lt=cut),
+        store=files.STORE_DRIVE, drive_state=files.DRIVE_UPLOADING)[:500])
     unsent = list(ChatFile.objects.filter(holder="", attached_at__isnull=True,
                                           created_at__lt=now - files.DRIVE_UNATTACHED_LIFETIME)[:500])
     tokens: dict[int, str | None] = {}
@@ -343,10 +378,15 @@ def reconcile(now: datetime | None = None) -> ReconcileResult:
             access = token_for(f.owner_id)
             conn = DriveConnection.objects.filter(owner_id=f.owner_id).first()
             meta = client().find_upload(access, str(f.pk)) if access and conn is not None else None
-            if meta is not None and conn is not None and _valid(meta, f, conn):
-                _ready(f, str(meta.get("id") or ""), conn.google_sub, meta)
-                result.ready += 1
+            found_id = str((meta or {}).get("id") or "")
+            if meta is not None and conn is not None and _valid(meta, f, conn) and DRIVE_ID.match(found_id):
+                if _ready(f, found_id, conn.google_sub, meta):
+                    result.ready += 1
+                elif access:
+                    _trash_ours(access, found_id, meta, f)
             elif access or not drive_enabled() or conn is None or conn.state != DriveConnection.State.CONNECTED:
+                if meta is not None and access and DRIVE_ID.match(found_id):
+                    _trash_ours(access, found_id, meta, f)  # found but not valid: nothing will ever point to it
                 with transaction.atomic():
                     if _mark(f, files.DRIVE_FAILED):
                         result.failed += 1
