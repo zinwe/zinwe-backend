@@ -19,6 +19,15 @@ v1.7 (TASK-07, contract tasks 6.6, be-tasks D5): a file can also sit on a task (
 target; `z_devices.task_service.attach`). Who may get it follows who may see the task: the owner, the files of their
 assigned tasks and of personal tasks they can read (`owner_can_read`), never a `private` one; a member, the files of
 tasks they are on and of their own personal tasks (plus, as for every file, the ones they shared themselves).
+
+v1.8 (Google Drive, spec v18 §3.1, §3.6, §3.7; items Z3b, Z4a, Z5): a file may also live in the company's Google Drive
+(`store = "drive"`). Then the uploader PUTs its bytes straight to Google (our server only opens the session,
+z_drive.uploads) and receivers download through the relay's Drive route with a `drive` ticket (no holder). A file is
+registered for one place (`target_*`, bound at register and checked at attach, `bind`), so a file first shared in a
+direct chat or on a private task never reaches Drive (DR7). State rules for a Drive file that is `ready`: no end date
+(`ends_at` None, never pruned), and the holder losing its own copy (`gone_at`) changes nothing (the Drive copy still
+opens); `drive_state = missing` shows as `gone`. Every other file follows the v1.7 rules unchanged. Each state change
+(stop, gone, Drive ready / failed / missing) stamps `state_at` and tells the line's audience (G3, `_line_changed`).
 """
 from __future__ import annotations
 
@@ -36,14 +45,18 @@ from urllib.parse import quote
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from z_relay import tickets
 
-from .models import ChatFile
+from .models import ChatFile, ChatMessage
 
 FILE_KEEP_DAYS = 30  # it is the sender's disk, not ours
 UNATTACHED_LIFETIME = timedelta(hours=1)
+# v1.8 (v18 §3.6): a holder-less Drive upload (a phone, member web, the owner's phone) waits up to a day for its
+# bytes to reach Google on a slow line before it must be attached.
+DRIVE_UNATTACHED_LIFETIME = timedelta(hours=24)
 MAX_WAITING = 30  # registered, not attached yet, per sender
 NAME_MAX = 200
 CAPTION_MAX = 4000
@@ -93,6 +106,21 @@ BAD_BROWSER = "Not a valid browser id."
 VOICE_BAD_TYPE = "A voice note is WebM, Ogg or MP4 audio."
 VOICE_NO_LENGTH = "Say how long the voice note is."
 VOICE_TOO_LONG = "A voice note can be up to 2 minutes."
+WRONG_TARGET = "Attach it again."
+UPLOAD_NOT_DONE = "This file is still uploading to Google Drive."
+DRIVE_DISCONNECTED = "This file is in the company's Google Drive, which isn't connected now."
+DRIVE_NOT_READY = "This file isn't in Google Drive yet."
+
+# v1.8 store / drive_state words (spec v18 §3.1).
+STORE_PC = "pc"
+STORE_DRIVE = "drive"
+DRIVE_REQUESTED = "requested"
+DRIVE_UPLOADING = "uploading"
+DRIVE_READY = "ready"
+DRIVE_FAILED = "failed"
+DRIVE_MISSING = "missing"
+STOPPED_BY_SENDER = "sender"
+STOPPED_BY_OWNER = "owner"
 
 OWNER_ROUTE = "/api/chat/files/{id}/"
 DEVICE_ROUTE = "/api/devices/chat/files/{id}/"
@@ -107,13 +135,34 @@ STATE_OLD = "old"
 
 
 class FileRefused(Exception):
-    """A 400 on `field` (or a 403 when `forbidden`)."""
+    """A 400 on `field` (or a 403 when `forbidden`). v1.8: with a `code` it is answered `{"code", "detail"}` with
+    `status` (core §3.13 shape), e.g. 400 `wrong_target`, 409 `upload_not_done`."""
 
-    def __init__(self, message: str, field: str = "file", forbidden: bool = False) -> None:
+    def __init__(self, message: str, field: str = "file", forbidden: bool = False, *, code: str = "",
+                 status: int = 400) -> None:
         super().__init__(message)
         self.message = message
         self.field = field
         self.forbidden = forbidden
+        self.code = code
+        self.status = status
+
+    def body(self) -> dict[str, Any]:
+        if self.code:
+            return {"code": self.code, "detail": self.message}
+        if self.forbidden:
+            return {"detail": self.message}
+        return {self.field: [self.message]}
+
+    def http_status(self) -> int:
+        if self.code:
+            return self.status
+        return 403 if self.forbidden else 400
+
+
+class FileBindError(FileRefused):
+    """v1.8 (v18 §3.6 "Attach rules"): the claimed file can't go here. Raised by `bind`; callers let it through to the
+    view untouched so its code reaches the client (400 `wrong_target`, 409 `upload_not_done`)."""
 
 
 # --- Names, kinds, sizes -----------------------------------------------------------------------------------------
@@ -280,15 +329,29 @@ def is_owner_holder(owner_id: int, holder: str) -> bool:
 # --- Register -------------------------------------------------------------------------------------------------------
 
 
+def attachable(now: datetime) -> Q:
+    """Registrations still young enough to attach (v18 §3.6): 1 hour for a file a PC or browser holds, 24 hours for a
+    holder-less Drive upload."""
+    return (Q(holder="", created_at__gt=now - DRIVE_UNATTACHED_LIFETIME)
+            | (~Q(holder="") & Q(created_at__gt=now - UNATTACHED_LIFETIME)))
+
+
+def lifetime_of(f: ChatFile) -> timedelta:
+    return DRIVE_UNATTACHED_LIFETIME if not f.holder else UNATTACHED_LIFETIME
+
+
 def waiting(owner_id: int, by_member_id: int | None, now: datetime | None = None) -> int:
     """Registrations by this sender not attached yet (and still attachable)."""
     now = now or timezone.now()
-    qs = ChatFile.objects.filter(owner_id=owner_id, attached_at__isnull=True, created_at__gt=now - UNATTACHED_LIFETIME)
+    qs = ChatFile.objects.filter(attachable(now), owner_id=owner_id, attached_at__isnull=True)
     return qs.filter(by_member__isnull=True).count() if by_member_id is None else qs.filter(by_member_id=by_member_id).count()
 
 
-def register(owner_id: int, by_member_id: int | None, holder: str, max_mb: int, data: dict[str, Any]) -> ChatFile:
-    """A file the sender holds: only the record (no bytes). `data` is the validated JSON of the POST."""
+def register(owner_id: int, by_member_id: int | None, holder: str, max_mb: int, data: dict[str, Any],
+             **drive: Any) -> ChatFile:
+    """A file the sender holds: only the record (no bytes). `data` is the validated JSON of the POST.
+    v1.8: `drive` = extra fields from the Drive register (`store`, `drive_state`, `target_kind`, `target_id`,
+    `target_personal`); a holder-less Drive upload has `holder = ""` and no `local_ref`."""
     size = int(data["size"])
     if size <= 0:
         raise FileRefused(EMPTY, field="size")
@@ -308,10 +371,11 @@ def register(owner_id: int, by_member_id: int | None, holder: str, max_mb: int, 
     now = timezone.now()
     return ChatFile.objects.create(
         id=uuid.uuid4(), owner_id=owner_id, by_member_id=by_member_id, name=name, mime=mime, size=size, sha256=sha,
-        kind=kind, holder=holder, local_ref=data["local_ref"], thumb=thumb,
+        kind=kind, holder=holder, local_ref=data.get("local_ref") or "", thumb=thumb,
         width=data.get("width"), height=data.get("height"),
         duration_s=seconds,
         batch_id=data.get("batch_id"), created_at=now, expires_at=now + timedelta(days=FILE_KEEP_DAYS),
+        **drive,
     )
 
 
@@ -325,8 +389,9 @@ def claim(owner_id: int, by_member_id: int | None, file_id: Any) -> ChatFile:
     except (TypeError, ValueError):
         raise FileRefused(NOT_FOUND, field="file_id") from None
     qs = ChatFile.objects.select_for_update().filter(
+        attachable(timezone.now()),
         pk=pk, owner_id=owner_id, attached_at__isnull=True, deleted_at__isnull=True, stopped_at__isnull=True,
-        gone_at__isnull=True, created_at__gt=timezone.now() - UNATTACHED_LIFETIME,
+        gone_at__isnull=True,
     )
     qs = qs.filter(by_member__isnull=True) if by_member_id is None else qs.filter(by_member_id=by_member_id)
     found = qs.first()
@@ -335,8 +400,33 @@ def claim(owner_id: int, by_member_id: int | None, file_id: Any) -> ChatFile:
     return found
 
 
+def bind(f: ChatFile, kind: str, target_id: int | None = None, *, personal: bool | None = None) -> ChatFile:
+    """v1.8 attach rules (v18 §3.6), for a claimed file about to go to (`kind`, `target_id`):
+    - a file registered with a `target` must be attached exactly there (else 400 `wrong_target`); for `new_task` the
+      created task's kind must match `target_personal` (`personal` = the new task is a personal one);
+    - a holder-less file (nobody keeps the bytes) must be `ready` in Drive first (else 409 `upload_not_done`).
+    A file registered without a target (an old client, v1.7) is not bound: nothing changes for it."""
+    if f.target_kind:
+        if f.target_kind == "new_task":
+            same = kind == "new_task" and bool(f.target_personal) == bool(personal)
+        else:
+            same = f.target_kind == kind and f.target_id == target_id
+        if not same:
+            raise FileBindError(WRONG_TARGET, field="file_id", code="wrong_target", status=400)
+    if not f.holder and not is_drive_ready(f):
+        raise FileBindError(UPLOAD_NOT_DONE, field="file_id", code="upload_not_done", status=409)
+    return f
+
+
 def clean_caption(text: str | None) -> str:
     return (text or "").strip()[:CAPTION_MAX]
+
+
+def keep_until(f: ChatFile) -> datetime | None:
+    """`expires_at` once attached: none for a file that is ready in Drive (DR10), else today's 30 days."""
+    if is_drive_ready(f):
+        return None
+    return f.expires_at or f.created_at + timedelta(days=FILE_KEEP_DAYS)
 
 
 def attach(f: ChatFile, caption: str, *, line: Any = None, message: Any = None) -> ChatFile:
@@ -344,7 +434,7 @@ def attach(f: ChatFile, caption: str, *, line: Any = None, message: Any = None) 
     at = (line or message).created_at or timezone.now()
     values = {
         "chat_line": line, "member_message": message, "caption": caption, "attached_at": at,
-        "expires_at": f.expires_at or f.created_at + timedelta(days=FILE_KEEP_DAYS),
+        "expires_at": keep_until(f),
     }
     # Conditional: a second attach of the same file (a race the row lock doesn't cover on SQLite) changes nothing.
     if ChatFile.objects.filter(pk=f.pk, attached_at__isnull=True).update(**values) != 1:
@@ -382,17 +472,30 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat().replace("+00:00", "Z") if value is not None else None
 
 
-def ends_at(f: ChatFile) -> datetime:
+def is_drive_ready(f: ChatFile) -> bool:
+    """The bytes are in the company's Google Drive (v18 §3.1): no end date, a lost holder copy doesn't matter."""
+    return getattr(f, "store", STORE_PC) == STORE_DRIVE and getattr(f, "drive_state", "") == DRIVE_READY
+
+
+def ends_at(f: ChatFile) -> datetime | None:
+    """When the file stops opening: None for a Drive file that is ready (DR10); else the 30-day rule."""
+    if is_drive_ready(f):
+        return None
     return f.expires_at or f.created_at + timedelta(days=FILE_KEEP_DAYS)
 
 
 def state(f: ChatFile, now: datetime | None = None) -> str:
-    """ok | stopped | gone | old (in that order of precedence)."""
+    """ok | stopped | gone | old (in that order of precedence). v1.8: a Drive file gone from Drive (`missing`) is
+    gone; a ready Drive file ignores its holder's lost copy and never grows old."""
     if f.stopped_at is not None:
         return STATE_STOPPED
-    if f.gone_at is not None:
+    if getattr(f, "drive_state", "") == DRIVE_MISSING:
         return STATE_GONE
-    if f.deleted_at is not None or ends_at(f) <= (now or timezone.now()):
+    ready = is_drive_ready(f)
+    if f.gone_at is not None and not ready:
+        return STATE_GONE
+    end = ends_at(f)
+    if f.deleted_at is not None or (end is not None and end <= (now or timezone.now())):
         return STATE_OLD
     return STATE_OK
 
@@ -421,11 +524,40 @@ def _abs(request: Any, path: str) -> str:
     return request.build_absolute_uri(path) if request is not None else path
 
 
+def drive_view(f: ChatFile, request: Any = None) -> tuple[dict[str, str] | None, bool]:
+    """(`drive` of FileJSON, opens-anywhere) for this file (v18 §3.7.4). `drive.state` "off" = ready in a Drive that
+    is not reachable now (disconnected, broken, or another Google account than the one connected). Only a `ready`
+    file reads the connection (once per request: `z_drive.status.brief`), so a PC file costs no query."""
+    drive_state = getattr(f, "drive_state", "")
+    if not drive_state:
+        return None, False
+    if drive_state != DRIVE_READY or getattr(f, "store", STORE_PC) != STORE_DRIVE:
+        return {"state": drive_state}, False
+    from z_drive.status import brief
+
+    connected, sub = brief(f.owner_id, request)
+    reachable = connected and bool(f.drive_sub) and f.drive_sub == sub
+    return {"state": DRIVE_READY if reachable else "off"}, reachable
+
+
+def opens(f: ChatFile, st: str, anywhere: bool) -> str:
+    """`anywhere` (a ready Drive file of the connected account), `holder_online` (a holder that still has it), `no`."""
+    if st != STATE_OK:
+        return "no"
+    if anywhere:
+        return "anywhere"
+    if f.holder and f.gone_at is None:
+        return "holder_online"
+    return "no"
+
+
 def file_json(f: ChatFile | None, request: Any = None, device: bool = False,
               viewer_member_id: int | None = None, route: str | None = None) -> dict[str, Any] | None:
     """FileJSON (BRIEF2 section 2). Routes are the device ones for the Zinwe window, the owner ones otherwise.
     `mine` = the viewer shared it (the owner: by_member is null; a member: by_member is them).
-    `route` (member-api §2.4) = "owner" | "device" | "member"; when omitted, `device` picks owner or device."""
+    `route` (member-api §2.4) = "owner" | "device" | "member"; when omitted, `device` picks owner or device.
+    v1.8 (v18 §3.7.4, every route and event): `store`, `drive`, `opens`, `state_at`, `stopped_by` (additive; a ready
+    Drive file has `expires_at` null). Never a Drive id, never a session URL."""
     if f is None:
         return None
     if route is None:
@@ -439,6 +571,7 @@ def file_json(f: ChatFile | None, request: Any = None, device: bool = False,
     name = sender_name(f)
     has_thumb = f.thumb is not None and len(f.thumb) > 0
     mine = (f.by_member_id is not None and f.by_member_id == viewer_member_id) if by_member else f.by_member_id is None
+    drive, anywhere = drive_view(f, request)
     return {
         "id": str(f.pk), "name": f.name, "size": f.size, "mime": f.mime, "kind": f.kind, "caption": f.caption,
         "risky": is_risky(f.name), "batch_id": str(f.batch_id) if f.batch_id else None,
@@ -448,6 +581,9 @@ def file_json(f: ChatFile | None, request: Any = None, device: bool = False,
         "mine": mine, "available": available, "state": st, "created_at": _iso(f.created_at),
         # Round 1 fields, kept for parsing.
         "expires_at": _iso(ends_at(f)), "expired": not available,
+        # v1.8 (Drive).
+        "store": getattr(f, "store", STORE_PC) or STORE_PC, "drive": drive, "opens": opens(f, st, anywhere),
+        "state_at": _iso(getattr(f, "state_at", None)), "stopped_by": getattr(f, "stopped_by", "") or None,
     }
 
 
@@ -512,6 +648,12 @@ def is_sender(f: ChatFile, owner: Any, member: Any) -> bool:
     return f.owner_id == owner.pk and f.by_member_id is None
 
 
+def is_registrant(f: ChatFile, owner: Any, member: Any) -> bool:
+    """v1.8 Drive upload calls (session / done / failed): who registered it (the same person on any of their PCs,
+    phones or browsers)."""
+    return is_sender(f, owner, member)
+
+
 def is_holder(f: ChatFile, owner: Any, device: Any) -> bool:
     """PATCH: only the device / browser that holds it (any browser of the owner for the owner's own files)."""
     if device is not None:
@@ -522,12 +664,21 @@ def is_holder(f: ChatFile, owner: Any, device: Any) -> bool:
 # --- Holder changes -----------------------------------------------------------------------------------------------
 
 
-def _line_changed(f: ChatFile, reason: str = "edited") -> None:
-    """v1.7 (core §3.7, DECISIONS L10): the file's state changed on a shown line. An admin chat line gets
-    `Message.edited_at = now()` and `admin_chat.message.updated`, in this transaction. A team chat line gets neither:
-    its live update is v1.8 (G3), and `ChatMessage.edited_at` drives the "edited" label, so it stays untouched.
-    A file on a task (D5/D7): the task's `attachments[].state` changed, so its `rev` goes up and `task.upsert` goes out
-    (`reason`: `file_removed` when it stopped being shared, `edited` when its holder lost it)."""
+def _line_changed(f: ChatFile, reason: str = "file_state") -> None:
+    """The file's state changed on a shown line (in this transaction). An admin chat line gets `Message.edited_at =
+    now()` and `admin_chat.message.updated` (v1.7, core §3.7, DECISIONS L10). v1.8 G3 (v18 §3.10): a team chat line
+    gets `chat.message.edited` with `reason: "file_state"` to the line's audience (never the owner for a direct chat);
+    `ChatMessage.edited_at` stays untouched (it drives the "edited" label), clients apply only `line.file` by its
+    `state_at`. A file on a task (D5/D7): the task's `attachments[].state` changed, so its `rev` goes up and
+    `task.upsert` goes out (`reason`: `file_removed` when it stopped being shared, `file_state` for every other state
+    change: holder lost it, Drive ready / failed / missing; tasks C36)."""
+    from z_drive.status import memo
+
+    with memo():
+        _announce(f, reason)
+
+
+def _announce(f: ChatFile, reason: str) -> None:
     if isinstance(getattr(f, "task_id", None), int):
         from django.db.models import F
 
@@ -543,6 +694,15 @@ def _line_changed(f: ChatFile, reason: str = "edited") -> None:
 
                 actor = {"kind": "owner", "member_id": None, "name": owner_first_name(f.owner)}
             task_events.upsert(task.pk, reason, actor)
+        return
+    if f.chat_line_id:
+        from z_live import events
+
+        line = (ChatMessage.objects.select_related("conversation", "sender_member", "reply_to__sender_member",
+                                                    "chat_file__by_member", "chat_file__owner")
+                .filter(pk=f.chat_line_id, deleted_at__isnull=True).first())
+        if line is not None:
+            events.chat_line_file_state(line)
         return
     if not f.member_message_id:
         return
@@ -565,25 +725,42 @@ def patch(f: ChatFile, sha256: str | None = None, gone: bool = False) -> ChatFil
         if sha and not f.sha256:
             f.sha256 = sha
             fields.append("sha256")
+    shown_before = state(f)
     if gone and f.gone_at is None:
         f.gone_at = timezone.now()
         fields.append("gone_at")
+    # The shown state went ok -> gone (a stopped file stays stopped; a ready Drive file still opens from Drive).
+    changed = "gone_at" in fields and shown_before == STATE_OK and state(f) == STATE_GONE
+    if changed:
+        f.state_at = f.gone_at
+        fields.append("state_at")
     if fields:
         f.save(update_fields=fields)
-    if "gone_at" in fields and f.stopped_at is None:  # the shown state went ok -> gone (a stopped file stays stopped)
+    if changed:
         _line_changed(f)
     return f
 
 
 @transaction.atomic
-def stop(f: ChatFile) -> ChatFile:
-    """Stop sharing: nobody can download it any more, and its preview goes."""
+def stop(f: ChatFile, by: str = STOPPED_BY_SENDER) -> ChatFile:
+    """Stop sharing: nobody can download it any more, and its preview goes. `by` (v1.8 `stopped_by`): "sender" when
+    who shared it stopped it, "owner" when the owner stopped someone else's file."""
     if f.stopped_at is None:
         f.stopped_at = timezone.now()
         f.thumb = None
-        f.save(update_fields=["stopped_at", "thumb"])
+        f.state_at = f.stopped_at
+        f.stopped_by = by
+        f.save(update_fields=["stopped_at", "thumb", "state_at", "stopped_by"])
         _line_changed(f, reason="file_removed")
     return f
+
+
+def drive_state_changed(f: ChatFile) -> None:
+    """v1.8 Z5: a Drive state change (ready / failed / missing) the caller just saved, `state_at` included: tell the
+    line's audience (G3, admin chat update, or `task.upsert` reason `file_state`). Unattached files tell nobody."""
+    if f.attached_at is None:
+        return
+    _line_changed(f, reason="file_state")
 
 
 # --- Tickets -------------------------------------------------------------------------------------------------------
@@ -607,6 +784,34 @@ def ticket_json(f: ChatFile, request: Any) -> dict[str, Any]:
         "url": url, "inline_url": f"{url}&inline=1", "status_url": f"{base}/relay/status/{f.pk}?t={t}",
         "expires_at": _iso(timezone.now() + timedelta(seconds=tickets.GET_MAX_AGE)),
     }
+
+
+def drive_ticket_json(f: ChatFile, request: Any) -> dict[str, Any]:
+    """v1.8 (v18 §3.7.2): the same answer shape, pointing at the relay's Drive route. The ticket has no holder key and
+    never the Drive id; the relay gets a token from Django per download (and Django re-checks the file then)."""
+    t = quote(tickets.make_drive(str(f.pk), f.size, f.name, first_name(sender_name(f)), inline_type(f)), safe="")
+    base = relay_base(request)
+    url = f"{base}/relay/drive/{f.pk}?t={t}"
+    return {
+        "url": url, "inline_url": f"{url}&inline=1", "status_url": f"{base}/relay/status/{f.pk}?t={t}",
+        "expires_at": _iso(timezone.now() + timedelta(seconds=tickets.DRIVE_MAX_AGE)),
+    }
+
+
+def ticket_for(f: ChatFile, request: Any) -> tuple[int, dict[str, Any]]:
+    """The ticket route after its access check (v18 §3.7.2 order): (2) stopped / old / gone -> 410; (3) a ready Drive
+    file of the connected account -> a Drive ticket; (4) a holder that still has it -> today's holder ticket; (5) else
+    409 `drive_disconnected` (ready in a Drive we can't reach now) or `drive_not_ready` (still uploading / failed)."""
+    if not is_available(f):
+        return 410, {"detail": NOT_SHARED}
+    _, anywhere = drive_view(f, request)
+    if anywhere:
+        return 200, drive_ticket_json(f, request)
+    if f.holder and f.gone_at is None:
+        return 200, ticket_json(f, request)
+    if is_drive_ready(f):
+        return 409, {"code": "drive_disconnected", "detail": DRIVE_DISCONNECTED}
+    return 409, {"code": "drive_not_ready", "detail": DRIVE_NOT_READY}
 
 
 def serve_ticket_json(holder: str, request: Any) -> dict[str, Any]:
@@ -639,20 +844,20 @@ def _chat_json(f: ChatFile, member: Any) -> dict[str, Any] | None:
     return None
 
 
-def shared_by(owner: Any, member: Any, request: Any, device: bool) -> list[dict[str, Any]]:
+def shared_by(owner: Any, member: Any, request: Any, device: bool, route: str | None = None) -> list[dict[str, Any]]:
     """The sender's files still shared (sent, not stopped, not too old), newest first: FileJSON plus holder, local_ref,
     sha256 and the chat it was sent in."""
     now = timezone.now()
     qs = ChatFile.objects.filter(
+        Q(expires_at__gt=now) | Q(store=STORE_DRIVE, drive_state=DRIVE_READY),  # v1.8: ready Drive files never end
         owner_id=owner.pk, attached_at__isnull=False, stopped_at__isnull=True, deleted_at__isnull=True,
-        expires_at__gt=now,
     ).select_related(
         "owner", "by_member", "chat_line__conversation", "member_message__member",
     ).prefetch_related("chat_line__conversation__people__member")
     qs = qs.filter(by_member__isnull=True) if member is None else qs.filter(by_member_id=member.pk)
     out = []
     for f in qs.order_by("-created_at")[:SHARED_LIST_MAX]:
-        row = file_json(f, request, device, member.pk if member is not None else None)
+        row = file_json(f, request, device, member.pk if member is not None else None, route=route)
         row.update(holder=f.holder, local_ref=f.local_ref, sha256=f.sha256, chat=_chat_json(f, member))
         out.append(row)
     return out
@@ -675,6 +880,8 @@ class FilePruneResult:
 def prune_chat_files(now: datetime | None = None, dry_run: bool = False) -> FilePruneResult:
     """Too old (FILE_KEEP_DAYS): marked (deleted_at) and the preview dropped; the row stays so the line says "Not
     shared any more". Registrations never attached within an hour: deleted. No disk work: there is nothing on disk.
+    v1.8: a ready Drive file has no `expires_at`, so it is never marked; a holder-less Drive registration is left to
+    the Drive reconcile job (`z_drive.uploads.reconcile`), which trashes its Drive copy before it deletes the row.
 
     A task whose file went from `ok` to `old` here gets `rev` + 1 and `task.upsert` (reason `edited`),
     in the same transaction, as a stop or a lost file does (`_line_changed`): clients holding the task see the file as
@@ -682,9 +889,11 @@ def prune_chat_files(now: datetime | None = None, dry_run: bool = False) -> File
     over `old`), so they send nothing."""
     now = now or timezone.now()
     result = FilePruneResult()
-    old = ChatFile.objects.filter(deleted_at__isnull=True, expires_at__lte=now)
+    old = ChatFile.objects.filter(deleted_at__isnull=True, expires_at__lte=now).exclude(
+        store=STORE_DRIVE, drive_state=DRIVE_READY)
     result.expired = old.count()
-    stale = ChatFile.objects.filter(attached_at__isnull=True, created_at__lt=now - UNATTACHED_LIFETIME)
+    stale = ChatFile.objects.filter(attached_at__isnull=True, created_at__lt=now - UNATTACHED_LIFETIME).exclude(
+        holder="")
     result.unattached = stale.count()
     if not dry_run:
         try:

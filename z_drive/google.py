@@ -31,6 +31,9 @@ AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 FILES_URL = "https://www.googleapis.com/drive/v3/files"
+UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
+# What `done` reads back from Google (v18 §3.6): only fields of OUR file, never anything else in the Drive.
+FILE_FIELDS = "id,size,md5Checksum,sha256Checksum,parents,appProperties,trashed"
 ABOUT_URL = "https://www.googleapis.com/drive/v3/about"
 
 DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
@@ -53,6 +56,7 @@ class GoogleError(Exception):
 class HttpResult:
     status: int
     body: dict[str, Any] = field(default_factory=dict)
+    headers: dict[str, str] = field(default_factory=dict)  # lower-case names (the upload session's `location`)
 
 
 def _timeout() -> float:
@@ -79,8 +83,10 @@ def _http(method: str, url: str, *, form: dict[str, str] | None = None, json_bod
         with urllib.request.urlopen(request, timeout=_timeout()) as response:  # noqa: S310 -- fixed Google URLs only
             raw = response.read()
             status = response.status
+            answer_headers = {k.lower(): v for k, v in response.headers.items()}
     except urllib.error.HTTPError as exc:
         status = exc.code
+        answer_headers = {}
         try:
             raw = exc.read()
         except Exception:  # noqa: BLE001
@@ -91,7 +97,7 @@ def _http(method: str, url: str, *, form: dict[str, str] | None = None, json_bod
         body = json.loads(raw.decode("utf-8") or "{}") if raw else {}
     except (ValueError, UnicodeDecodeError):
         body = {}
-    return HttpResult(status, body if isinstance(body, dict) else {})
+    return HttpResult(status, body if isinstance(body, dict) else {}, answer_headers)
 
 
 def _error_for(result: HttpResult) -> GoogleError:
@@ -219,6 +225,52 @@ class GoogleClient:
         if result.status != 200:
             raise _error_for(result)
         return result.body
+
+    # --- uploads (v18 §3.6, Z3b) ---------------------------------------------------------------------------------
+
+    def open_upload_session(self, access: str, metadata: dict[str, Any], size: int, mime: str,
+                            origin: str = "") -> str:
+        """Open a resumable upload session -> its URL (Google's `Location`). The uploader PUTs the bytes there; our
+        server never carries them and never stores or logs this URL. `origin` (only from ZINWE_DRIVE_UPLOAD_ORIGINS)
+        lets Google accept that page's cross-origin PUTs."""
+        for parent in metadata.get("parents") or []:
+            if not DRIVE_ID.match(str(parent)):
+                raise GoogleError("google_error")
+        headers = {"X-Upload-Content-Length": str(int(size)),
+                   "X-Upload-Content-Type": mime or "application/octet-stream"}
+        if origin:
+            headers["Origin"] = origin
+        query = urllib.parse.urlencode({"uploadType": "resumable", "fields": FILE_FIELDS})
+        result = _http("POST", f"{UPLOAD_URL}?{query}", json_body=metadata, bearer=access, headers=headers)
+        location = result.headers.get("location", "")
+        if result.status != 200 or not location.startswith(UPLOAD_URL + "?"):
+            raise _error_for(result) if result.status != 200 else GoogleError("google_error", result.status)
+        return location
+
+    def trash_file(self, access: str, file_id: str) -> None:
+        """`files.update {trashed: true}` (Google keeps it in the bin 30 days). Never a delete, never a share."""
+        if not DRIVE_ID.match(file_id or ""):
+            raise GoogleError("not_found", 404)
+        result = _http("PATCH", f"{FILES_URL}/{file_id}?fields=id,trashed", json_body={"trashed": True},
+                       bearer=access)
+        if result.status != 200:
+            raise _error_for(result)
+
+    def find_upload(self, access: str, chat_file_id: str) -> dict[str, Any] | None:
+        """The Drive file our server opened a session for (`appProperties.zinwe_file`), or None. Used by the hourly
+        reconcile job for an upload whose `done` never came. Under drive.file this only ever sees our own files."""
+        safe = str(chat_file_id)
+        if not re.fullmatch(r"[0-9a-f-]{36}", safe):
+            return None
+        query = urllib.parse.urlencode({
+            "q": f"appProperties has {{ key='zinwe_file' and value='{safe}' }} and trashed = false",
+            "fields": f"files({FILE_FIELDS})", "pageSize": "5", "spaces": "drive",
+        })
+        result = _http("GET", f"{FILES_URL}?{query}", bearer=access)
+        if result.status != 200:
+            raise _error_for(result)
+        found = [f for f in result.body.get("files") or [] if isinstance(f, dict)]
+        return found[0] if found else None
 
 
 _client: dict[str, Any] = {"current": None}

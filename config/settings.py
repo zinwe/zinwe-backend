@@ -302,6 +302,8 @@ REST_FRAMEWORK = {
         "chat_preview": env_str("ZINWE_THROTTLE_CHAT_PREVIEW", "60/min"),
         # v1.8 FILE-01 (spec v18 §3.14): starting a Google Drive connect, per owner.
         "drive_connect": "10/hour",
+        # v1.8 FILE-02 (spec v18 §3.14): Google Drive upload sessions, per caller (owner, PC or member session).
+        "drive_session": env_str("ZINWE_THROTTLE_DRIVE_SESSION", "120/hour"),
         # v1.8 BE-06 (specs/v18.md §3.14): the Home summaries, per member / per owner account.
         "summary": env_str("ZINWE_THROTTLE_SUMMARY", "60/min"),
     },

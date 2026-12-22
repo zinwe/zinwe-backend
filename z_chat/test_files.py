@@ -37,6 +37,8 @@ GB = 1024 ** 3
 FILE_KEYS = {
     "id", "name", "size", "mime", "kind", "caption", "risky", "batch_id", "width", "height", "duration_s", "thumb_url",
     "sender", "mine", "available", "state", "created_at", "expires_at", "expired",
+    # v1.8 (spec v18 §3.7.4): additive FileJSON keys.
+    "store", "drive", "opens", "state_at", "stopped_by",
 }
 NOT_SHARED = {"detail": "This file isn't shared any more."}
 

@@ -36,6 +36,7 @@ from z_apps.services import prune as prune_member_sessions
 from z_live.services import prune as prune_live_events
 from z_apps.push import send_due_reminders as send_task_due_pushes
 from z_drive.tokens import run_jobs as drive_jobs
+from z_drive.uploads import reconcile as drive_uploads
 
 # (label, job): each returns a result with .summary(). One failing job doesn't stop the others.
 JOBS = (
@@ -62,6 +63,8 @@ JOBS = (
     ("task due pushes", send_task_due_pushes),
     # v1.8 BE-05 (spec v18 §3.15): unfinished Drive grants revoked + old ones deleted; idle connections probed weekly.
     ("google drive", drive_jobs),
+    # v1.8 FILE-04 (v18 §3.1): Drive uploads stuck past 24 h settled; unsent holder-less files trashed + deleted.
+    ("drive uploads", drive_uploads),
     ("new version plan", make_version_plan),  # Thursday 03:00 IST: the week's feedback + issues -> plan, PDF to the founder
 )
 

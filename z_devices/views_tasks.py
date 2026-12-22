@@ -51,12 +51,29 @@ from .serializers_tasks import (
     removal_json,
     v2_context,
 )
+from z_chat.files import FileBindError
+
 from .task_service import Actor, TaskConflict, TaskForbidden, TaskNotFound
 from .task_undo import UndoRefused
 from .work_tasks import TaskRefused
 
 NOT_FOUND = {"detail": "Not found."}
 FILES_NEED_PC = {"code": "files_need_pc", "detail": "Add files from the Zinwe app on your PC."}
+
+
+def _member_without_drive(request: Request, caller: Actor) -> bool:
+    """R4 as amended for v1.8 (core C47 A4, tasks C36): a member session attaches files only while the company's
+    Google Drive is connected (each file was registered for Drive; `files.bind` checks it at attach)."""
+    if actor(request).kind != "member":
+        return False
+    from z_drive.status import is_connected
+
+    return not is_connected(caller.owner.pk)
+
+
+def _bind_refused(exc: Any) -> Response:
+    """v1.8 attach rules (z_chat.files.bind): 400 wrong_target, 409 upload_not_done, as `{code, detail}`."""
+    return Response(exc.body(), status=exc.http_status())
 
 
 def session_via(session: Any) -> str:
@@ -205,8 +222,8 @@ class TasksView(_TasksView):
         serializer = TaskCreateV2Serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = dict(serializer.validated_data)
-        if data["attachment_ids"] and actor(request).kind == "member":
-            return Response(FILES_NEED_PC, status=status.HTTP_403_FORBIDDEN)  # R4, tasks 6.6
+        if data["attachment_ids"] and _member_without_drive(request, self.caller):
+            return Response(FILES_NEED_PC, status=status.HTTP_403_FORBIDDEN)  # R4, tasks 6.6 (v1.8: with Drive, ok)
         try:
             task, created = task_service.create(
                 self.caller, title=data["title"], who=data["who"], note=data["note"], due=data["due"],
@@ -221,6 +238,8 @@ class TasksView(_TasksView):
             return _refused(exc)
         except TaskForbidden as exc:
             return _forbidden(exc)
+        except FileBindError as exc:
+            return _bind_refused(exc)
         return Response(task_json(request, self.caller, task),
                         status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
@@ -337,12 +356,14 @@ class TaskAttachmentsView(_TasksView):
     def post(self, request: Request, task_id: int) -> Response:
         if self.task(task_id) is None:
             return Response(NOT_FOUND, status=status.HTTP_404_NOT_FOUND)
-        if actor(request).kind == "member":
-            return Response(FILES_NEED_PC, status=status.HTTP_403_FORBIDDEN)  # R4
+        if _member_without_drive(request, self.caller):
+            return Response(FILES_NEED_PC, status=status.HTTP_403_FORBIDDEN)  # R4 (v1.8: with Drive, ok)
         serializer = TaskAttachSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
             task = task_service.attach(self.caller, task_id, serializer.validated_data["file_id"])
+        except FileBindError as exc:
+            return _bind_refused(exc)
         except TaskRefused as exc:
             return _refused(exc)
         except TaskForbidden as exc:

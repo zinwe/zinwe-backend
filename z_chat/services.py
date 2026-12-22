@@ -612,6 +612,9 @@ def post(conv: Conversation, body: str, member: Member | None, row: Conversation
             chat_file = files.claim(conv.owner_id, member.pk if member else None, file_id)
         except files.FileRefused as exc:
             raise ChatRefused(exc.message, field=exc.field) from None
+        # v1.8 attach rules (spec v18 §3.6): registered for this chat, and a holder-less file is ready in Drive.
+        # `FileBindError` reaches the view with its code (400 wrong_target, 409 upload_not_done).
+        files.bind(chat_file, "group" if conv.kind == GROUP else "direct", conv.pk)
         caption = files.clean_caption(body)
         body = files.fallback_body(chat_file, caption)[:BODY_MAX]
     else:

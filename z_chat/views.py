@@ -15,16 +15,20 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from django.utils import timezone
+
 from z_apps.actor import actor
 from z_apps.authentication import IsMemberActor, MemberScopedThrottle, MemberTokenAuthentication
 from z_apps.consent import ConsentGate
+from z_apps.views import MemberView
 from z_auth import entitlements as plan
 from z_devices.authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsDevice, IsOwner
 from z_drive import status as drive_status
+from z_drive.config import DriveRefused
 from z_relay import tickets
 
 from . import files, preview, services
-from .models import ChatMessage
+from .models import ChatFile, ChatMessage
 
 
 def _refused(exc: services.ChatRefused) -> Response:
@@ -171,6 +175,8 @@ class GroupMessagesView(_OwnerView):
                                  file_id=data.validated_data["file_id"], client_ref=data.validated_data["client_ref"])
         except services.ChatRefused as exc:
             return _refused(exc)
+        except files.FileRefused as exc:  # v1.8 attach rules: wrong_target / upload_not_done (files.bind)
+            return _file_refused(exc)
         return Response(with_client_ref(services.line_json(line, group, None, services.readers(group), request),
                                         data.validated_data["client_ref"]), status=status.HTTP_201_CREATED)
 
@@ -268,7 +274,9 @@ class FileRegisterSerializer(serializers.Serializer):
     size = serializers.IntegerField(min_value=0, max_value=2 ** 53)
     mime = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
     sha256 = serializers.CharField(max_length=128, required=False, allow_blank=True, allow_null=True, default="")
-    local_ref = serializers.CharField(max_length=files.LOCAL_REF_MAX, trim_whitespace=False)
+    # Required from a caller that keeps the file (a PC, the owner's browser); a phone or member web sends none (v1.8).
+    local_ref = serializers.CharField(max_length=files.LOCAL_REF_MAX, trim_whitespace=False, required=False,
+                                      allow_blank=True, default="")
     thumb_b64 = serializers.CharField(required=False, allow_blank=True, allow_null=True, default=None)
     width = serializers.IntegerField(min_value=1, max_value=100000, required=False, allow_null=True, default=None)
     height = serializers.IntegerField(min_value=1, max_value=100000, required=False, allow_null=True, default=None)
@@ -277,6 +285,22 @@ class FileRegisterSerializer(serializers.Serializer):
     browser_id = serializers.CharField(max_length=64, required=False, allow_blank=True, allow_null=True, default=None)
     # CHAT-04 (v1.7 D8): sent by the recorder. Needs an allowed audio type and `duration_s` of at most 2 minutes.
     voice_note = serializers.BooleanField(required=False, default=False)
+    # v1.8 (spec v18 §3.6): where the file goes (z_chat.targets) and the ask-sheet answer. No `target` = v1.7.
+    target = serializers.JSONField(required=False, allow_null=True, default=None)
+    store_choice = serializers.ChoiceField(choices=["drive", "pc"], required=False, allow_null=True, default=None)
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if attrs.get("target") is None and not attrs.get("local_ref"):  # v1.7: always required
+            raise serializers.ValidationError({"local_ref": ["This field is required."]})
+        return attrs
+
+
+class DriveDoneSerializer(serializers.Serializer):
+    drive_file_id = serializers.CharField(max_length=200, trim_whitespace=False)
+
+
+class DriveFailedSerializer(serializers.Serializer):
+    reason = serializers.CharField(max_length=20)
 
 
 class FilePatchSerializer(serializers.Serializer):
@@ -285,31 +309,135 @@ class FilePatchSerializer(serializers.Serializer):
 
 
 def _file_refused(exc: files.FileRefused) -> Response:
-    if exc.forbidden:
-        return Response({"detail": exc.message}, status=status.HTTP_403_FORBIDDEN)
-    return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
+    """`{field: [msg]}` (400), `{detail}` (403), or `{code, detail}` with its status (v1.8 codes, e.g. wrong_target)."""
+    return Response(exc.body(), status=exc.http_status())
 
 
-def _json(request: Request, row: Any, member: Any, device: Any) -> dict[str, Any] | None:
-    return files.file_json(row, request, device=device is not None,
-                           viewer_member_id=member.pk if member is not None else None)
+def _drive_refused(exc: DriveRefused) -> Response:
+    return Response(exc.body(), status=exc.status)
 
 
-def _register(request: Request, owner: Any, member: Any, device: Any) -> Response:
-    """POST -> 201 FileJSON, not attached yet. The holder is the device, or the owner's browser (browser_id)."""
+def _route_of(member: Any, device: Any, session: bool) -> str:
+    if session:
+        return "member"
+    return "device" if device is not None else "owner"
+
+
+def _json(request: Request, row: Any, member: Any, device: Any, session: bool = False) -> dict[str, Any] | None:
+    return files.file_json(row, request, viewer_member_id=member.pk if member is not None else None,
+                           route=_route_of(member, device, session))
+
+
+# The v1.7 member answer for a file the phone / member web can't send (tasks R4, member-api Q-M1 B).
+FILES_NEED_PC = {"code": "files_need_pc", "detail": "Add files from the Zinwe app on your PC."}
+
+
+def _register(request: Request, owner: Any, member: Any, device: Any, session: bool = False) -> Response:
+    """POST -> 201 FileJSON, not attached yet.
+
+    v1.7 (no `target`): the holder is the device, or the owner's browser (browser_id); a member session gets 403
+    files_need_pc. v1.8 (spec v18 §3.6, `target` given): the caller must be able to post there (else 404); the
+    company's upload rules decide (`z_drive.rules.decide`): `pc` keeps the bytes on the caller (a PC, or the owner's
+    browser with a valid browser_id), `drive` registers a Drive upload and answers `upload` (the session URL, only to
+    this caller); `ask` needs `store_choice`. A caller that can't keep files (a phone, member web, the owner without a
+    browser_id) gets 403 files_need_pc + `reason` when the answer is `pc`."""
+    from z_devices.task_service import FILE_KINDS, FILE_TYPE_REFUSED, Actor
+    from z_drive import rules as drive_rules
+
+    from . import targets
+
     if not services.settings_for(owner).allow_files:
         return Response({"detail": files.SHARING_OFF}, status=status.HTTP_403_FORBIDDEN)
     data = FileRegisterSerializer(data=request.data)
     data.is_valid(raise_exception=True)
     v = data.validated_data
+    by_member = member.pk if member is not None else None
+    max_mb = plan.entitlements_for(owner).file_max_mb
+    if v["target"] is None:  # v1.7, byte for byte
+        if session:
+            return Response(FILES_NEED_PC, status=status.HTTP_403_FORBIDDEN)
+        try:
+            holder = files.device_holder(device) if device is not None else files.browser_holder(owner.pk,
+                                                                                                 v["browser_id"])
+            row = files.register(owner.pk, by_member, holder, max_mb, v)
+        except files.FileRefused as exc:
+            return _file_refused(exc)
+        row.owner, row.by_member = owner, member
+        return Response(_json(request, row, member, device, session), status=status.HTTP_201_CREATED)
+
+    if session:
+        actor = Actor.for_member(member)
+    elif device is not None:
+        actor = Actor.for_device(device)
+    else:
+        actor = Actor.for_owner(owner)
     try:
-        holder = files.device_holder(device) if device is not None else files.browser_holder(owner.pk, v["browser_id"])
-        row = files.register(owner.pk, member.pk if member is not None else None, holder,
-                             plan.entitlements_for(owner).file_max_mb, v)
+        holder = ""
+        if device is not None:
+            holder = files.device_holder(device)
+        elif not session and v["browser_id"]:
+            holder = files.browser_holder(owner.pk, v["browser_id"])
+        resolved = targets.resolve(v["target"], actor)
+    except files.FileRefused as exc:
+        return _file_refused(exc)
+    except targets.TargetRefused as exc:
+        return Response(exc.body(), status=exc.status)
+    can_hold = bool(holder)
+    name = files.safe_name(v.get("name"))
+    kind = ChatFile.Kind.AUDIO if v["voice_note"] else files.kind_for(name, (v.get("mime") or "")[:100])
+    if resolved.is_task and (files.is_risky(name) or kind not in FILE_KINDS):
+        return Response({"name": [FILE_TYPE_REFUSED]}, status=status.HTTP_400_BAD_REQUEST)
+    decision = drive_rules.decide(owner, kind, v["size"], resolved.target, can_hold, bool(v["voice_note"]))
+    if decision.refused:
+        return Response(decision.refusal(), status=status.HTTP_403_FORBIDDEN)
+    try:
+        store = drive_rules.apply_choice(decision, v["store_choice"])
+    except drive_rules.ChoiceRequired as exc:
+        return Response(exc.body(), status=status.HTTP_400_BAD_REQUEST)
+    if can_hold and not v.get("local_ref"):
+        return Response({"local_ref": ["This field is required."]}, status=status.HTTP_400_BAD_REQUEST)
+
+    access = ""
+    if store == "drive":
+        from z_drive.tokens import access_token
+
+        try:
+            access = access_token(owner.pk)  # before any transaction (it commits a broken connection on its own)
+        except DriveRefused as exc:
+            if not can_hold:
+                return _drive_refused(exc)
+            store = "pc"  # Drive broke just now: a PC or browser keeps the file, as with Drive off
+    extra: dict[str, Any] = dict(resolved.fields, store=store)
+    if store == "drive":
+        extra.update(drive_state=files.DRIVE_UPLOADING, drive_sessions=1)
+    try:
+        row = files.register(owner.pk, by_member, holder, max_mb, v, **extra)
     except files.FileRefused as exc:
         return _file_refused(exc)
     row.owner, row.by_member = owner, member
-    return Response(_json(request, row, member, device), status=status.HTTP_201_CREATED)
+    upload = None
+    if store == "drive":
+        from z_drive import uploads
+        from z_drive.google import GoogleError
+
+        try:
+            upload = uploads.upload_json(uploads.open_session(owner.pk, row, access, uploads.upload_origin(request)))
+        except (GoogleError, DriveRefused) as exc:
+            code = getattr(exc, "code", "google_error")
+            if not can_hold:
+                row.delete()
+                return _drive_refused(uploads.google_down())
+            # The PC / browser keeps serving its copy; it may ask for a new session later.
+            ChatFile.objects.filter(pk=row.pk).update(drive_state=files.DRIVE_FAILED, state_at=timezone.now())
+            row.refresh_from_db()
+            row.owner, row.by_member = owner, member
+            import logging
+
+            logging.getLogger("zinwe.drive").warning("drive: upload session not opened at register (%s)", code)
+    body = _json(request, row, member, device, session)
+    if upload is not None:
+        body["upload"] = upload
+    return Response(body, status=status.HTTP_201_CREATED)
 
 
 def _patch(request: Request, row: Any, owner: Any, member: Any, device: Any) -> Response:
@@ -329,9 +457,32 @@ def _patch(request: Request, row: Any, owner: Any, member: Any, device: Any) -> 
 
 
 def _ticket(request: Request, row: Any) -> Response:
-    if not files.is_available(row):
-        return Response({"detail": files.NOT_SHARED}, status=status.HTTP_410_GONE)
-    return Response(files.ticket_json(row, request))
+    """v1.8 order (spec v18 §3.7.2): 410 not shared; a Drive ticket; a holder ticket; 409 drive_disconnected /
+    drive_not_ready. The access check (404) ran before (the view's `file`)."""
+    code, body = files.ticket_for(row, request)
+    return Response(body, status=code)
+
+
+def _drive_call(request: Request, row: Any, action: str, session: bool = False, member: Any = None,
+                device: Any = None) -> Response:
+    """POST {P}<uuid>/drive/{session,done,failed}/ after the caller check (registrant or holder)."""
+    from z_drive import uploads
+
+    try:
+        if action == "session":
+            return Response(uploads.new_session(row, request))
+        if action == "done":
+            data = DriveDoneSerializer(data=request.data)
+            data.is_valid(raise_exception=True)
+            uploads.done(row, data.validated_data["drive_file_id"])
+        else:
+            data = DriveFailedSerializer(data=request.data)
+            data.is_valid(raise_exception=True)
+            uploads.failed(row, data.validated_data["reason"])
+    except DriveRefused as exc:
+        return _drive_refused(exc)
+    row.refresh_from_db()
+    return Response(_json(request, row, member, device, session))
 
 
 def _thumb(row: Any) -> Any:
@@ -407,6 +558,26 @@ class FileThumbView(_OwnerFileView):
 
     def get(self, request: Request, file_id: Any) -> Any:
         return _thumb(self.file(request, file_id))
+
+
+class FileDriveView(_OwnerFileView):
+    """POST /api/chat/files/<uuid>/drive/{session,done,failed}/ (v1.8, spec v18 §3.6): the owner's own registration,
+    or a file held by one of the owner's browsers (a move job). Anyone else: 404. `session` is throttled
+    `drive_session` (120/hour)."""
+
+    action = "session"
+    throttle_scope = "drive_session"
+
+    def get_throttles(self):  # type: ignore[no-untyped-def]
+        if self.action != "session":
+            return super().get_throttles()
+        return [ScopedRateThrottle()]
+
+    def post(self, request: Request, file_id: Any) -> Response:
+        row = self.file(request, file_id)
+        if not (files.is_registrant(row, request.user, None) or files.is_holder(row, request.user, None)):
+            raise Http404
+        return _drive_call(request, row, self.action)
 
 
 class ServeTicketView(_OwnerView):
@@ -523,6 +694,8 @@ class DeviceMessagesView(_DeviceView):
                                  file_id=data.validated_data["file_id"], client_ref=data.validated_data["client_ref"])
         except services.ChatRefused as exc:
             return _refused(exc)
+        except files.FileRefused as exc:  # v1.8 attach rules: wrong_target / upload_not_done (files.bind)
+            return _file_refused(exc)
         return Response(with_client_ref(services.line_json(line, conv, member, services.readers(conv), request),
                                         data.validated_data["client_ref"]), status=status.HTTP_201_CREATED)
 
@@ -622,6 +795,112 @@ class DeviceFilesView(_DeviceView):
         return _register(request, request.auth.owner, member, request.auth)
 
 
+# --- Member (phone, member web): member-api F1–F8, v1.8 (DECISIONS L76(1), spec v18 §3.5–§3.7) ----------------------
+
+
+class _MemberFilesView(MemberView):
+    """`M` (member-api §2.1): a member session only (consent gate, per-member throttle). Team chat on the plan."""
+
+    throttle_scope = "device_chat"
+
+    def allowed(self) -> bool:
+        return plan.entitlements_for(self.session.owner).has(plan.TEAM_CHAT)
+
+    def require(self) -> None:
+        if not self.allowed():
+            raise plan.FeatureLocked(plan.TEAM_CHAT)
+
+    @property
+    def member(self) -> Any:
+        return self.session.member
+
+    def file(self, file_id: Any) -> Any:
+        """F3–F6: chats the member can see, their admin chat, their tasks and their own files; anything else 404."""
+        self.require()
+        row = files.find(file_id)
+        if row is None or not files.member_may_get(self.member, row):
+            raise Http404
+        return row
+
+
+class MemberFilesView(_MemberFilesView):
+    """F1 `GET /api/member/chat/files/` -> {allowed, max_bytes, keep_days, send, drive}; F2 `POST` registers a file.
+    `send` = "drive" when the company's Drive is connected, else "none" (member-api Q-M1 B); `drive` = the company's
+    upload rules (`can_hold` false: a phone or member web never keeps a file). F2 without `target` = 403
+    files_need_pc (v1.7); with one = the Drive register (spec v18 §3.6)."""
+
+    def get(self, request: Request) -> Response:
+        owner = self.session.owner
+        return Response({"allowed": services.files_allowed(owner),
+                         "max_bytes": plan.entitlements_for(owner).file_max_bytes,
+                         "keep_days": files.FILE_KEEP_DAYS, "send": drive_status.files_send(owner.pk),
+                         "drive": drive_status.drive_block(owner.pk, False)})
+
+    def post(self, request: Request) -> Response:
+        self.require()
+        return _register(request, self.session.owner, self.member, None, session=True)
+
+
+class MemberFileView(_MemberFilesView):
+    """F3 `GET /api/member/chat/files/<uuid>/` -> FileJSON (member routes)."""
+
+    def get(self, request: Request, file_id: Any) -> Response:
+        return Response(_json(request, self.file(file_id), self.member, None, session=True))
+
+
+class MemberFileTicketView(_MemberFilesView):
+    """F4 `POST /api/member/chat/files/<uuid>/ticket/` -> {url, inline_url, status_url, expires_at}."""
+
+    def post(self, request: Request, file_id: Any) -> Response:
+        return _ticket(request, self.file(file_id))
+
+
+class MemberFileThumbView(_MemberFilesView):
+    """F5 `GET /api/member/chat/files/<uuid>/thumb/` -> the preview picture."""
+
+    def get(self, request: Request, file_id: Any) -> Any:
+        return _thumb(self.file(file_id))
+
+
+class MemberFileStopView(_MemberFilesView):
+    """F6 `POST /api/member/chat/files/<uuid>/stop/`: the member who shared it (from any of their devices)."""
+
+    def post(self, request: Request, file_id: Any) -> Response:
+        row = self.file(file_id)
+        if not files.is_sender(row, None, self.member):
+            raise Http404
+        return Response(_json(request, files.stop(row), self.member, None, session=True))
+
+
+class MemberSharedFilesView(_MemberFilesView):
+    """F7 `GET /api/member/chat/files/shared/` -> [FileJSON + chat] WITHOUT holder, local_ref, sha256 (E8)."""
+
+    def get(self, request: Request) -> Response:
+        self.require()
+        rows = files.shared_by(self.session.owner, self.member, request, device=False, route="member")
+        for row in rows:
+            for key in ("holder", "local_ref", "sha256"):
+                row.pop(key, None)
+        return Response(rows)
+
+
+class MemberFileDriveView(_MemberFilesView):
+    """F8 `POST /api/member/chat/files/<uuid>/drive/{session,done,failed}/` (v1.8): the member who registered it.
+    `session`: `drive_session` (120/hour per member)."""
+
+    action = "session"
+
+    @property
+    def throttle_scope(self) -> str:  # type: ignore[override]
+        return "drive_session" if self.action == "session" else "device_chat"
+
+    def post(self, request: Request, file_id: Any) -> Response:
+        row = self.file(file_id)
+        if not files.is_registrant(row, None, self.member):
+            raise Http404
+        return _drive_call(request, row, self.action, session=True, member=self.member)
+
+
 class _DeviceFileView(_DeviceView):
     """A device route on one file: chats the member can see, their admin chat, their own files."""
 
@@ -669,6 +948,23 @@ class DeviceFileThumbView(_DeviceFileView):
 
     def get(self, request: Request, file_id: Any) -> Any:
         return _thumb(self.file(request, file_id)[1])
+
+
+class DeviceFileDriveView(_DeviceFileView):
+    """POST /api/devices/chat/files/<uuid>/drive/{session,done,failed}/ (v1.8): the member who registered it (from any
+    of their PCs), or this PC as its holder (a move job). Anyone else: 404. `session`: `drive_session` per PC."""
+
+    action = "session"
+
+    @property
+    def throttle_scope(self) -> str:  # type: ignore[override]
+        return "drive_session" if self.action == "session" else "device_chat"
+
+    def post(self, request: Request, file_id: Any) -> Response:
+        member, row = self.file(request, file_id)
+        if not (files.is_registrant(row, request.auth.owner, member) or files.is_holder(row, None, request.auth)):
+            raise Http404
+        return _drive_call(request, row, self.action, member=member, device=request.auth)
 
 
 class DeviceServeTicketView(_DeviceView):

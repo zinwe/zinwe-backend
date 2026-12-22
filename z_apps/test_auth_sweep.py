@@ -106,6 +106,16 @@ ROUTE_KINDS: dict[str, str] = {
     "api/chat/preview/": "T·D·M",
     # v1.8 BE-06 (member-api H1, specs/v18.md §3.13): the member's Home summary, a member session only.
     "api/member/today/": "M",
+    # v1.8 (DECISIONS L76(1), member-api F1–F8, spec v18 §3.5–§3.7): the member's own file routes, Drive included.
+    "api/member/chat/files/": "M",
+    "api/member/chat/files/shared/": "M",
+    "api/member/chat/files/<uuid:file_id>/": "M",
+    "api/member/chat/files/<uuid:file_id>/stop/": "M",
+    "api/member/chat/files/<uuid:file_id>/ticket/": "M",
+    "api/member/chat/files/<uuid:file_id>/thumb/": "M",
+    "api/member/chat/files/<uuid:file_id>/drive/session/": "M",
+    "api/member/chat/files/<uuid:file_id>/drive/done/": "M",
+    "api/member/chat/files/<uuid:file_id>/drive/failed/": "M",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.
@@ -124,6 +134,18 @@ def _task_of(company: Company) -> dict[str, Any]:
     return {"task_id": task.pk}
 
 
+def _file_of(company: Company) -> dict[str, Any]:
+    """A file company A's member registered (company B's member must get 404 on it, every method)."""
+    from z_chat import files
+    from z_chat.models import ChatFile
+
+    f = ChatFile.objects.filter(owner=company.owner, by_member=company.member).first()
+    if f is None:
+        data = {"name": "sweep.pdf", "mime": "application/pdf", "size": 10, "local_ref": "sweep"}
+        f = files.register(company.owner.pk, company.member.pk, "d1", 25, data)
+    return {"file_id": f.pk}
+
+
 # Path kwargs for a member route with ids: filled from company A, so company B's member must get 404 (T-AUTH).
 ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
     "api/member/sessions/<uuid:session_id>/": lambda c: {
@@ -136,6 +158,13 @@ ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
     "api/tasks/<int:task_id>/place/": _task_of,
     "api/tasks/<int:task_id>/attachments/": _task_of,
     "api/tasks/<int:task_id>/attachments/<uuid:file_id>/": _task_of,  # file_id: a fresh uuid (404 either way)
+    "api/member/chat/files/<uuid:file_id>/": _file_of,
+    "api/member/chat/files/<uuid:file_id>/stop/": _file_of,
+    "api/member/chat/files/<uuid:file_id>/ticket/": _file_of,
+    "api/member/chat/files/<uuid:file_id>/thumb/": _file_of,
+    "api/member/chat/files/<uuid:file_id>/drive/session/": _file_of,
+    "api/member/chat/files/<uuid:file_id>/drive/done/": _file_of,
+    "api/member/chat/files/<uuid:file_id>/drive/failed/": _file_of,
 }
 # core §4.5: the member routes that stay open while a session hasn't accepted the current notice (path -> methods).
 CONSENT_EXEMPT: dict[str, set[str]] = {
@@ -169,6 +198,9 @@ DEVICE_ONLY: set[str] = {
     "api/devices/chat/files/<uuid:file_id>/stop/",
     "api/devices/chat/files/<uuid:file_id>/ticket/",
     "api/devices/chat/files/<uuid:file_id>/thumb/",
+    "api/devices/chat/files/<uuid:file_id>/drive/session/",
+    "api/devices/chat/files/<uuid:file_id>/drive/done/",
+    "api/devices/chat/files/<uuid:file_id>/drive/failed/",
     "api/devices/messages/",
     "api/devices/messages/read/",
     "api/devices/feedback/",

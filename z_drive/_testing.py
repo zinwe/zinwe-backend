@@ -74,6 +74,13 @@ class FakeGoogle:
         self.swaps = 0
         self.token_sub: dict[str, str] = {}   # refresh token -> the Google account it was issued to
         self.dead: set[str] = set()           # refresh tokens whose grant was revoked
+        # Uploads (Z3b): session URL -> what the server asked for; `session_error` fails the next session open.
+        self.sessions: dict[str, dict[str, Any]] = {}
+        self.session_error: GoogleError | None = None
+        self.session_counter = 0
+        self.upload_counter = 0
+        self.get_error: GoogleError | None = None
+        self.trashed: list[str] = []
 
     def _access(self) -> str:
         self.access_counter += 1
@@ -125,6 +132,9 @@ class FakeGoogle:
 
     def get_file(self, access: str, file_id: str, fields: str = "") -> dict[str, Any]:
         self.calls.append(("get_file", (access, file_id)))
+        if self.get_error is not None:
+            error, self.get_error = self.get_error, None
+            raise error
         found = self.files.get(file_id)
         if found is None or found.get("owner_sub") != self.sub:
             raise GoogleError("not_found", 404)
@@ -136,6 +146,56 @@ class FakeGoogle:
             error, self.about_error = self.about_error, None
             raise error
         return {"storageQuota": {"limit": "16106127360", "usage": "1000"}}
+
+    # --- uploads (v18 §3.6) -------------------------------------------------------------------------------------
+
+    def open_upload_session(self, access: str, metadata: dict[str, Any], size: int, mime: str,
+                            origin: str = "") -> str:
+        self.calls.append(("open_upload_session", (access, dict(metadata), size, mime, origin)))
+        if self.session_error is not None:
+            error, self.session_error = self.session_error, None
+            raise error
+        for parent in metadata.get("parents") or []:
+            found = self.files.get(parent)
+            if found is None or found.get("trashed") or found.get("owner_sub") != self.sub:
+                raise GoogleError("not_found", 404)
+        self.session_counter += 1
+        url = (f"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable"
+               f"&upload_id=ADPycdFAKE{self.session_counter:04d}")
+        self.sessions[url] = {"metadata": dict(metadata), "size": size, "mime": mime, "origin": origin,
+                              "sub": self.sub}
+        return url
+
+    def complete_upload(self, session_url: str, *, size: int | None = None, sha256: str = "",
+                        **override: Any) -> str:
+        """What the uploader's last PUT does at Google: the file now exists in Drive. Returns its Drive id."""
+        meta = self.sessions[session_url]
+        self.upload_counter += 1
+        file_id = f"1DriveFile{self.upload_counter:06d}abc"
+        self.files[file_id] = {
+            "id": file_id, "name": meta["metadata"].get("name", ""), "trashed": False, "mimeType": meta["mime"],
+            "parents": list(meta["metadata"].get("parents") or []),
+            "appProperties": dict(meta["metadata"].get("appProperties") or {}),
+            "size": str(meta["size"] if size is None else size), "md5Checksum": "0" * 32,
+            "owner_sub": meta["sub"], **({"sha256Checksum": sha256} if sha256 else {}), **override,
+        }
+        return file_id
+
+    def trash_file(self, access: str, file_id: str) -> None:
+        self.calls.append(("trash_file", (access, file_id)))
+        found = self.files.get(file_id)
+        if found is None or found.get("owner_sub") != self.sub:
+            raise GoogleError("not_found", 404)
+        found["trashed"] = True
+        self.trashed.append(file_id)
+
+    def find_upload(self, access: str, chat_file_id: str) -> dict[str, Any] | None:
+        self.calls.append(("find_upload", (access, chat_file_id)))
+        for found in self.files.values():
+            if (found.get("owner_sub") == self.sub and not found.get("trashed")
+                    and (found.get("appProperties") or {}).get("zinwe_file") == str(chat_file_id)):
+                return {k: v for k, v in found.items() if k != "owner_sub"}
+        return None
 
     def names(self) -> list[str]:
         return [name for name, _ in self.calls]

@@ -184,6 +184,7 @@ class DeviceMessagesView(APIView):
                 chat_file = caption = None
                 if file_id:  # v1.5: a file line; the typed text is its caption, the body the fallback text
                     chat_file = chat_files.claim(request.auth.owner_id, request.auth.member_id, file_id)
+                    chat_files.bind(chat_file, "admin", None)  # v1.8: registered for the chat with the owner
                     caption = chat_files.clean_caption(body)
                     body = chat_files.fallback_body(chat_file, caption)
                 message = services.reply_from_member(
@@ -197,8 +198,8 @@ class DeviceMessagesView(APIView):
                     chat_files.attach(chat_file, caption or "", message=message)
                 if message is not None:  # v1.7: live after the attach, so the event carries the file
                     services.line_posted(message, serializer.validated_data.get("client_ref"))
-        except chat_files.FileRefused as exc:
-            return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
+        except chat_files.FileRefused as exc:  # v1.8: a code (wrong_target, upload_not_done) keeps its own status
+            return Response(exc.body(), status=exc.http_status())
         if message is None:
             return Response({"detail": "This PC isn't linked to a member."}, status=status.HTTP_400_BAD_REQUEST)
         return Response(_with_client_ref(MessageSerializer(message, context={"request": request}).data,
@@ -617,6 +618,7 @@ class MemberMessageView(APIView):
                 chat_file = caption = None
                 if file_id:  # v1.5: a file line; the typed text is its caption, the body the fallback text
                     chat_file = chat_files.claim(request.user.pk, None, file_id)
+                    chat_files.bind(chat_file, "admin", member.pk)  # v1.8: registered for this member's chat
                     caption = chat_files.clean_caption(body)
                     body = chat_files.fallback_body(chat_file, caption)
                     title = title or f"\U0001F4CE {chat_file.name}"[:120]
@@ -635,8 +637,8 @@ class MemberMessageView(APIView):
                 if chat_file is not None:
                     chat_files.attach(chat_file, caption or "", message=message)
                 services.line_posted(message, serializer.validated_data.get("client_ref"))  # v1.7, after the attach
-        except chat_files.FileRefused as exc:
-            return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
+        except chat_files.FileRefused as exc:  # v1.8: a code (wrong_target, upload_not_done) keeps its own status
+            return Response(exc.body(), status=exc.http_status())
         return Response(_with_client_ref(MessageSerializer(message, context={"request": request}).data,
                                          serializer.validated_data.get("client_ref")), status=status.HTTP_201_CREATED)
 

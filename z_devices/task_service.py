@@ -646,7 +646,7 @@ def create(actor: Actor, *, legacy: bool = False, attachment_ids: Any = None, **
         if not created:
             return task, False
         for file_id in ids:
-            _attach(actor, task, file_id)
+            _attach(actor, task, file_id, new=True)
         task_events.upsert(task.pk, "created", actor)
     if ids:
         task = get_task(actor, task.pk, legacy) or task
@@ -1114,9 +1114,14 @@ FILE_TYPE_REFUSED = "This type of file can't go on a task."
 
 
 def _files_allowed(actor: Actor) -> None:
-    """R4: a member session (a phone, the member web) can't hold a file in v1.7."""
+    """R4: a member session (a phone, the member web) can't hold a file. v1.8 (core C47 A4, tasks C36): with the
+    company's Google Drive connected it may attach files it registered for Drive (z_chat.files.bind checks each one);
+    without Drive it gets 403 files_need_pc as in v1.7."""
     if not actor.is_owner and actor.device is None:
-        raise TaskForbidden(FILES_NEED_PC, code="files_need_pc")
+        from z_drive.status import is_connected
+
+        if not is_connected(actor.owner.pk):
+            raise TaskForbidden(FILES_NEED_PC, code="files_need_pc")
 
 
 def _file_task(actor: Actor, task_id: int) -> Task:
@@ -1133,20 +1138,30 @@ def _usable_files(qs: QuerySet, now: datetime) -> QuerySet:
     towards FILES_PER_TASK (L38): a task whose files ran out after 30 days takes new ones (review finding 4)."""
     from z_chat import files
 
-    return qs.filter(stopped_at__isnull=True, gone_at__isnull=True, deleted_at__isnull=True).filter(
+    ready = Q(store=files.STORE_DRIVE, drive_state=files.DRIVE_READY)  # v1.8: ready in Drive, no end date
+    return qs.filter(stopped_at__isnull=True, deleted_at__isnull=True).exclude(drive_state=files.DRIVE_MISSING).filter(
+        Q(gone_at__isnull=True) | ready).filter(
         Q(expires_at__gt=now)
         | Q(expires_at__isnull=True, created_at__gt=now - timedelta(days=files.FILE_KEEP_DAYS))
+        | ready
     )
 
 
-def _attach(actor: Actor, task: Task, file_id: Any) -> Any:
-    """Claim the caller's own unattached registration and put it on the task (inside the caller's transaction)."""
+def _attach(actor: Actor, task: Task, file_id: Any, *, new: bool = False) -> Any:
+    """Claim the caller's own unattached registration and put it on the task (inside the caller's transaction).
+    v1.8 (tasks C36): the file must have been registered for this task (`task`), or for a new task of this kind
+    (`new_task`, `new` = the create call); a holder-less file must be ready in Drive. `files.FileBindError` goes up
+    untouched (400 wrong_target / 409 upload_not_done)."""
     from z_chat import files
 
     try:
         f = files.claim(actor.owner.pk, actor.member_id, file_id)
     except files.FileRefused as exc:
         raise TaskRefused(exc.message, field="file_id") from None
+    if new:
+        files.bind(f, "new_task", personal=task.kind == K.PERSONAL)
+    else:
+        files.bind(f, "task", task.pk)
     if files.is_risky(f.name) or f.kind not in FILE_KINDS:
         raise TaskRefused(FILE_TYPE_REFUSED, field="file_id")
     locked = Task.objects.select_for_update().get(pk=task.pk)
@@ -1157,7 +1172,7 @@ def _attach(actor: Actor, task: Task, file_id: Any) -> Any:
         raise TaskRefused(f"A task holds at most {FILES_PER_TASK} files.", field="file_id")
     updated = ChatFile.objects.filter(pk=f.pk, attached_at__isnull=True).update(
         task=locked, task_added_by=actor.by, attached_at=now,
-        expires_at=f.expires_at or f.created_at + timedelta(days=files.FILE_KEEP_DAYS),
+        expires_at=files.keep_until(f),  # v1.8: none for a file that is ready in Drive (tasks C36)
     )
     if updated != 1:  # a second attach of the same file (a race the row lock doesn't cover on SQLite)
         raise TaskRefused(files.NOT_FOUND, field="file_id")
@@ -1206,7 +1221,10 @@ def detach(actor: Actor, task_id: int, file_id: Any) -> Task:
         locked = Task.objects.select_for_update().get(pk=task.pk)
         ChatFile.objects.filter(pk=f.pk).update(task=None)
         f.task_id = None
-        files.stop(f)  # nobody downloads it any more (no task left on it: no second event)
+        # Nobody downloads it any more (no task left on it: no second event). v1.8 `stopped_by`: "owner" when the
+        # owner removed someone else's file, else "sender".
+        files.stop(f, by=files.STOPPED_BY_OWNER if actor.is_owner and f.by_member_id is not None
+                   else files.STOPPED_BY_SENDER)
         now = timezone.now()
         work_tasks._log(locked, actor.by, "file_removed", f.name, at=now, member=actor.member)
         if locked.kind == K.PERSONAL:
@@ -1222,7 +1240,8 @@ def _stop_files(task: Task, deleted_at: datetime) -> None:
     (`todo_move.apply_save`, review finding 10)."""
     from z_chat.models import ChatFile
 
-    ChatFile.objects.filter(task=task, stopped_at__isnull=True).update(stopped_at=deleted_at, thumb=None)
+    ChatFile.objects.filter(task=task, stopped_at__isnull=True).update(stopped_at=deleted_at, thumb=None,
+                                                                       state_at=deleted_at, stopped_by="sender")
 
 
 # --- Day board (D6: contract 6.3, TD6, DECISIONS L37) ------------------------------------------------------------
