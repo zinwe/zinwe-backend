@@ -109,6 +109,13 @@ class HeartbeatView(APIView):
         response = services.record_heartbeat(request.auth, serializer.validated_data, get_client_ip(request))
         if request.auth.member_id:  # FR-44: the tray keeps its member's picture in step (null = initials)
             response["picture"] = pictures.picture_payload(request.auth.member, request)
+        # v1.8 (spec v18 §3.9.5): files on this PC the owner asked to move to Google Drive (old agents ignore it).
+        from z_chat import files as chat_files
+        from z_drive.config import drive_enabled
+        from z_drive.storage import jobs_for
+
+        device = request.auth
+        response["drive_jobs"] = jobs_for(device.owner_id, chat_files.device_holder(device)) if drive_enabled() else []
         return Response(response)
 
 
@@ -176,12 +183,18 @@ class DeviceMessagesView(APIView):
         serializer = MemberReplySerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         file_id = serializer.validated_data.get("file_id")
+        file_ref = serializer.validated_data.get("file_ref")
         body = serializer.validated_data["body"]
-        if file_id and request.auth.member_id is None:
+        if (file_id or file_ref) and request.auth.member_id is None:
             return Response({"detail": "This PC isn't linked to a member."}, status=status.HTTP_400_BAD_REQUEST)
         try:
             with transaction.atomic():
                 chat_file = caption = None
+                if file_ref:  # v1.8 (spec v18 §3.8): a copy row of a Drive file this member may already open
+                    member = request.auth.member
+                    file_id = chat_files.copy_ref(
+                        file_ref, owner_id=request.auth.owner_id, by_member=member, target_kind="admin",
+                        may_open=lambda f: chat_files.member_may_get(member, f)).pk
                 if file_id:  # v1.5: a file line; the typed text is its caption, the body the fallback text
                     chat_file = chat_files.claim(request.auth.owner_id, request.auth.member_id, file_id)
                     chat_files.bind(chat_file, "admin", None)  # v1.8: registered for the chat with the owner
@@ -613,9 +626,15 @@ class MemberMessageView(APIView):
         title = serializer.validated_data["title"]
         body = serializer.validated_data["body"]
         file_id = serializer.validated_data.get("file_id")
+        file_ref = serializer.validated_data.get("file_ref")
         try:
             with transaction.atomic():
                 chat_file = caption = None
+                if file_ref:  # v1.8 (spec v18 §3.8): a copy row of a Drive file the owner may already open
+                    owner = request.user
+                    file_id = chat_files.copy_ref(
+                        file_ref, owner_id=owner.pk, by_member=None, target_kind="admin", target_id=member.pk,
+                        may_open=lambda f: chat_files.owner_may_get(owner, f)).pk
                 if file_id:  # v1.5: a file line; the typed text is its caption, the body the fallback text
                     chat_file = chat_files.claim(request.user.pk, None, file_id)
                     chat_files.bind(chat_file, "admin", member.pk)  # v1.8: registered for this member's chat

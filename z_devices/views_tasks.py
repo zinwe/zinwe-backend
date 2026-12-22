@@ -222,7 +222,7 @@ class TasksView(_TasksView):
         serializer = TaskCreateV2Serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = dict(serializer.validated_data)
-        if data["attachment_ids"] and _member_without_drive(request, self.caller):
+        if (data["attachment_ids"] or data["attachment_refs"]) and _member_without_drive(request, self.caller):
             return Response(FILES_NEED_PC, status=status.HTTP_403_FORBIDDEN)  # R4, tasks 6.6 (v1.8: with Drive, ok)
         try:
             task, created = task_service.create(
@@ -230,11 +230,13 @@ class TasksView(_TasksView):
                 priority=data["priority"], checklist=data["checklist"], mode=data["mode"] or None,
                 in_order=data["in_order"], repeat=data["repeat"] or "", post_in_group=data["post_in_group"],
                 source=data["source"], created_via=data["created_via"], client_id=data["client_id"],
-                attachment_ids=data["attachment_ids"],
+                attachment_ids=data["attachment_ids"], attachment_refs=data["attachment_refs"],
             )
         except TaskRefused as exc:
             if exc.field == "file_id":  # a file of `attachment_ids` (D5): answered on the field the client sent
                 return Response({"attachment_ids": [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
+            if exc.field == "file_ref":  # v1.8: a file of `attachment_refs`
+                return Response({"attachment_refs": [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
             return _refused(exc)
         except TaskForbidden as exc:
             return _forbidden(exc)
@@ -361,7 +363,8 @@ class TaskAttachmentsView(_TasksView):
         serializer = TaskAttachSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
-            task = task_service.attach(self.caller, task_id, serializer.validated_data["file_id"])
+            task = task_service.attach(self.caller, task_id, serializer.validated_data.get("file_id"),
+                                       file_ref=serializer.validated_data.get("file_ref"))
         except FileBindError as exc:
             return _bind_refused(exc)
         except TaskRefused as exc:

@@ -29,7 +29,7 @@ EXEMPT: set[tuple[str, str]] = {
     # v1.8 (spec v18 §3.13): Google's OAuth redirect lands here in a browser, never from an app.
     ("GET", "/api/drive/callback/"),
 }
-EXEMPT_PREFIXES = ("/api/admin/",)
+EXEMPT_PREFIXES = ("/api/admin/", "/api/internal/")  # v1.8: the relay's loopback broker (spec v18 §3.7.3)
 
 
 def is_gated(request: HttpRequest) -> bool:

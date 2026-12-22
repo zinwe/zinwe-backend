@@ -55,7 +55,7 @@ class FileOptionalMixin:
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)  # type: ignore[call-arg]
         data = kwargs.get("data")
-        if hasattr(data, "get") and data.get("file_id"):
+        if hasattr(data, "get") and (data.get("file_id") or data.get("file_ref")):  # v1.8: a reused Drive file too
             for name in self.optional_with_file:
                 f = self.fields[name]  # type: ignore[attr-defined]
                 f.required = False
@@ -66,6 +66,18 @@ class FileOptionalMixin:
 def file_id_field() -> serializers.UUIDField:
     return serializers.UUIDField(required=False, allow_null=True, default=None,
                                  error_messages={"invalid": files.NOT_FOUND})
+
+
+def file_ref_field() -> serializers.UUIDField:
+    """v1.8 (spec v18 §3.8): a ready Drive file to share again (a copy row is made for this place)."""
+    return serializers.UUIDField(required=False, allow_null=True, default=None,
+                                 error_messages={"invalid": files.NOT_FOUND})
+
+
+def no_file_and_ref(attrs: dict[str, Any]) -> dict[str, Any]:
+    if attrs.get("file_id") and attrs.get("file_ref"):
+        raise serializers.ValidationError({"file_ref": [files.BOTH_FILE_AND_REF]})
+    return attrs
 
 
 def client_ref_field() -> serializers.RegexField:
@@ -87,7 +99,13 @@ class LineInSerializer(FileOptionalMixin, serializers.Serializer):
     body = serializers.CharField(max_length=services.BODY_MAX, trim_whitespace=True)
     reply_to = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     file_id = file_id_field()
+    # v1.8 (spec v18 §3.8, CHAT-05): a Drive file the sender may already open (`/drive`, "From Drive", Share). The
+    # line gets a COPY row of it (z_chat.files.copy_ref). One of file_id / file_ref, never both.
+    file_ref = file_ref_field()
     client_ref = client_ref_field()
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        return no_file_and_ref(attrs)
 
 
 class LineEditSerializer(serializers.Serializer):
@@ -172,7 +190,8 @@ class GroupMessagesView(_OwnerView):
         data.is_valid(raise_exception=True)
         try:
             line = services.post(group, data.validated_data["body"], None, None, data.validated_data["reply_to"],
-                                 file_id=data.validated_data["file_id"], client_ref=data.validated_data["client_ref"])
+                                 file_id=data.validated_data["file_id"], client_ref=data.validated_data["client_ref"],
+                                 file_ref=data.validated_data["file_ref"])
         except services.ChatRefused as exc:
             return _refused(exc)
         except files.FileRefused as exc:  # v1.8 attach rules: wrong_target / upload_not_done (files.bind)
@@ -592,6 +611,42 @@ class ServeTicketView(_OwnerView):
         return Response(files.serve_ticket_json(holder, request))
 
 
+def _search(owner: Any, member: Any, request: Request, route: str) -> Response:
+    from . import search
+
+    try:
+        return Response(search.search(owner, member, request.query_params, request, route))
+    except search.SearchRefused as exc:
+        return Response(exc.body(), status=status.HTTP_400_BAD_REQUEST)
+
+
+class FilesSearchView(_OwnerView):
+    """GET /api/chat/files/search/?q=&kind=&limit= (v1.8 CHAT-05, spec v18 §3.8): Drive files the owner may open,
+    one row per Drive file, never a direct chat's or a private task's place. `files_search` 120/min."""
+
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "files_search"
+
+    def get(self, request: Request) -> Response:
+        return _search(request.user, None, request, "owner")
+
+
+class DriveJobsView(_OwnerView):
+    """GET /api/chat/files/drive-jobs/?browser_id= (v1.8, spec v18 §3.9.5) -> {"jobs": [uuid]}: files this browser
+    holds that the owner asked to move to Google Drive. The owner's `Token` only (never a cookie)."""
+
+    authentication_classes = [TokenAuthentication]
+
+    def get(self, request: Request) -> Response:
+        from z_drive.storage import jobs_for
+
+        try:
+            holder = files.browser_holder(request.user.pk, request.query_params.get("browser_id"))
+        except files.FileRefused as exc:
+            return _file_refused(exc)
+        return Response({"jobs": jobs_for(request.user.pk, holder)})
+
+
 class SharedFilesView(_OwnerView):
     """GET /api/chat/files/shared/ -> the owner's files still shared ("Shared by me"), newest first."""
 
@@ -692,7 +747,8 @@ class DeviceMessagesView(_DeviceView):
         data.is_valid(raise_exception=True)
         try:
             line = services.post(conv, data.validated_data["body"], member, row, data.validated_data["reply_to"],
-                                 file_id=data.validated_data["file_id"], client_ref=data.validated_data["client_ref"])
+                                 file_id=data.validated_data["file_id"], client_ref=data.validated_data["client_ref"],
+                                 file_ref=data.validated_data["file_ref"])
         except services.ChatRefused as exc:
             return _refused(exc)
         except files.FileRefused as exc:  # v1.8 attach rules: wrong_target / upload_not_done (files.bind)
@@ -885,6 +941,16 @@ class MemberSharedFilesView(_MemberFilesView):
         return Response(rows)
 
 
+class MemberFilesSearchView(_MemberFilesView):
+    """F9 `GET /api/member/chat/files/search/` (v1.8 CHAT-05, member-api A6): Drive files the member may open."""
+
+    throttle_scope = "files_search"
+
+    def get(self, request: Request) -> Response:
+        self.require()
+        return _search(self.session.owner, self.member, request, "member")
+
+
 class MemberFileDriveView(_MemberFilesView):
     """F8 `POST /api/member/chat/files/<uuid>/drive/{session,done,failed}/` (v1.8): the member who registered it.
     `session`: `drive_session` (120/hour per member)."""
@@ -975,6 +1041,17 @@ class DeviceServeTicketView(_DeviceView):
         if not self.allowed(request):
             raise plan.FeatureLocked(plan.TEAM_CHAT)
         return Response(files.serve_ticket_json(files.device_holder(request.auth), request))
+
+
+class DeviceFilesSearchView(_DeviceView):
+    """GET /api/devices/chat/files/search/ (v1.8 CHAT-05, spec v18 §3.8): Drive files this PC's member may open."""
+
+    throttle_scope = "files_search"
+
+    def get(self, request: Request) -> Response:
+        if not self.allowed(request):
+            raise plan.FeatureLocked(plan.TEAM_CHAT)
+        return _search(request.auth.owner, self.member(request), request, "device")
 
 
 class DeviceSharedFilesView(_DeviceView):

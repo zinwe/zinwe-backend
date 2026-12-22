@@ -168,6 +168,20 @@ def _file_id_field() -> serializers.UUIDField:
     return serializers.UUIDField(required=False, allow_null=True, default=None, error_messages={"invalid": NOT_FOUND})
 
 
+def _file_ref_field() -> serializers.UUIDField:
+    """v1.8 (spec v18 §3.8): a ready Drive file the sender may already open; the line gets a copy row of it."""
+    from z_chat.files import NOT_FOUND
+
+    return serializers.UUIDField(required=False, allow_null=True, default=None, error_messages={"invalid": NOT_FOUND})
+
+
+def _no_file_and_ref(attrs: dict) -> None:
+    from z_chat.files import BOTH_FILE_AND_REF
+
+    if attrs.get("file_id") and attrs.get("file_ref"):
+        raise serializers.ValidationError({"file_ref": [BOTH_FILE_AND_REF]})
+
+
 def _client_ref_field() -> serializers.RegexField:
     """v1.7 (core §3.7): the id the sender made for its optimistic bubble; echoed, never stored."""
     return serializers.RegexField(r"^[A-Za-z0-9_.:-]{1,64}$", required=False, allow_null=True, default=None)
@@ -181,7 +195,7 @@ class _FileOptional:
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)  # type: ignore[call-arg]
         data = kwargs.get("data")
-        if hasattr(data, "get") and data.get("file_id"):
+        if hasattr(data, "get") and (data.get("file_id") or data.get("file_ref")):  # v1.8: file_ref too
             for name in self.optional_with_file:
                 f = self.fields[name]  # type: ignore[attr-defined]
                 f.required = False
@@ -212,9 +226,11 @@ class MessageCreateSerializer(_FileOptional, serializers.Serializer):
     about_task = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     about_todo = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     file_id = _file_id_field()
+    file_ref = _file_ref_field()  # v1.8 (spec v18 §3.8)
     client_ref = _client_ref_field()
 
     def validate(self, attrs: dict) -> dict:
+        _no_file_and_ref(attrs)
         if not attrs.get("channel"):
             attrs["channel"] = Message.Channel.CHAT_EMAIL if attrs["also_email"] else Message.Channel.CHAT
         if attrs.get("about_task") and attrs.get("about_todo"):
@@ -316,12 +332,14 @@ class MemberReplySerializer(_FileOptional, serializers.Serializer):
 
     body = serializers.CharField(max_length=2000, trim_whitespace=True)
     file_id = _file_id_field()
+    file_ref = _file_ref_field()  # v1.8 (spec v18 §3.8)
     client_ref = _client_ref_field()
     # v1.3.5 (F-17): a reply in a task's thread (their own task or own to-do); at most one of the two.
     about_task = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     about_todo = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
 
     def validate(self, attrs: dict) -> dict:
+        _no_file_and_ref(attrs)
         if attrs.get("about_task") and attrs.get("about_todo"):
             raise serializers.ValidationError("A line is about one task or one to-do, not both.")
         return attrs

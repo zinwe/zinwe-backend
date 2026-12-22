@@ -11,6 +11,7 @@ from . import views
 urlpatterns = [
     path("", views.MemberFilesView.as_view(), name="member-chat-files"),
     path("shared/", views.MemberSharedFilesView.as_view(), name="member-chat-files-shared"),
+    path("search/", views.MemberFilesSearchView.as_view(), name="member-chat-files-search"),  # v1.8 F9
     path("<uuid:file_id>/", views.MemberFileView.as_view(), name="member-chat-file"),
     path("<uuid:file_id>/stop/", views.MemberFileStopView.as_view(), name="member-chat-file-stop"),
     path("<uuid:file_id>/ticket/", views.MemberFileTicketView.as_view(), name="member-chat-file-ticket"),

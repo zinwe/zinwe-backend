@@ -8,6 +8,7 @@ urlpatterns = [
     path("files/", views.DeviceFilesView.as_view(), name="chat-files"),
     path("files/serve-ticket/", views.DeviceServeTicketView.as_view(), name="chat-files-serve-ticket"),
     path("files/shared/", views.DeviceSharedFilesView.as_view(), name="chat-files-shared"),
+    path("files/search/", views.DeviceFilesSearchView.as_view(), name="chat-files-search"),  # v1.8 CHAT-05
     path("files/<uuid:file_id>/", views.DeviceFileView.as_view(), name="chat-file"),
     path("files/<uuid:file_id>/stop/", views.DeviceFileStopView.as_view(), name="chat-file-stop"),
     path("files/<uuid:file_id>/ticket/", views.DeviceFileTicketView.as_view(), name="chat-file-ticket"),

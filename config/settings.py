@@ -10,6 +10,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -306,6 +307,9 @@ REST_FRAMEWORK = {
         "drive_session": env_str("ZINWE_THROTTLE_DRIVE_SESSION", "120/hour"),
         # v1.8 BE-06 (specs/v18.md §3.14): the Home summaries, per member / per owner account.
         "summary": env_str("ZINWE_THROTTLE_SUMMARY", "60/min"),
+        # v1.8 CHAT-05 / FILE-03 (spec v18 §3.14): Drive file search ({P}search/) and the owner's Storage list.
+        "files_search": env_str("ZINWE_THROTTLE_FILES_SEARCH", "120/min"),
+        "storage_list": env_str("ZINWE_THROTTLE_STORAGE_LIST", "120/min"),
     },
     # Adds `retry_after` (seconds) to every 429 body.
     "EXCEPTION_HANDLER": "z_main.exceptions.exception_handler",
@@ -567,6 +571,17 @@ ZINWE_GOOGLE_PICKER_API_KEY = env_str("ZINWE_GOOGLE_PICKER_API_KEY", "")
 ZINWE_GOOGLE_APP_ID = env_str("ZINWE_GOOGLE_APP_ID", "")
 # Every Google call times out after this many seconds (v18 §5).
 ZINWE_DRIVE_HTTP_TIMEOUT = 10
+# v1.8 FILE-04 (spec v18 §3.7.3): the relay asks this API over loopback for a Drive download
+# (`POST /api/internal/drive/open/`, header `X-Zinwe-Internal`). Empty key = the broker refuses every call (403).
+# Per flavour, set with `zinwe-server set-env` (stdin) for the API and the relay units; never committed or printed.
+ZINWE_INTERNAL_KEY = env_str("ZINWE_INTERNAL_KEY", "")
+# e.g. http://127.0.0.1:8000: its host joins ALLOWED_HOSTS so the relay's loopback call passes the Host check.
+ZINWE_API_INTERNAL_URL = env_str("ZINWE_API_INTERNAL_URL", "").rstrip("/")
+_internal_host = urlparse(ZINWE_API_INTERNAL_URL).hostname if ZINWE_API_INTERNAL_URL else None
+if _internal_host and _internal_host not in ALLOWED_HOSTS and "*" not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(_internal_host)
+# Relay Drive downloads: bytes per company per day are logged; above this a warning line goes to the jobs log.
+ZINWE_DRIVE_RELAY_ALERT_BYTES = 50 * 1024 ** 3
 
 ZINWE_DEVICE_HEARTBEAT_SECONDS = 60
 ZINWE_DEVICE_OFFLINE_AFTER_SECONDS = 3 * ZINWE_DEVICE_HEARTBEAT_SECONDS

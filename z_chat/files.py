@@ -745,15 +745,97 @@ def patch(f: ChatFile, sha256: str | None = None, gone: bool = False) -> ChatFil
 @transaction.atomic
 def stop(f: ChatFile, by: str = STOPPED_BY_SENDER) -> ChatFile:
     """Stop sharing: nobody can download it any more, and its preview goes. `by` (v1.8 `stopped_by`): "sender" when
-    who shared it stopped it, "owner" when the owner stopped someone else's file."""
+    who shared it stopped it, "owner" when the owner stopped someone else's file.
+
+    v1.8 (v18 §3.8 "Stopping copies"): when the sender stops an ORIGINAL (`reuse_of` null), every copy made from it
+    with `file_ref` stops too (each copy's line gets its own G3). The poster of a copy stopping it stops only that copy.
+    The owner's Storage stop is `stop_family` (the original and every copy, `stopped_by = "owner"`)."""
     if f.stopped_at is None:
-        f.stopped_at = timezone.now()
-        f.thumb = None
-        f.state_at = f.stopped_at
-        f.stopped_by = by
-        f.save(update_fields=["stopped_at", "thumb", "state_at", "stopped_by"])
-        _line_changed(f, reason="file_removed")
+        _stop_one(f, by)
+    if by == STOPPED_BY_SENDER and getattr(f, "reuse_of_id", None) is None:
+        for copy in _live_copies(f):
+            _stop_one(copy, STOPPED_BY_SENDER)
     return f
+
+
+def _stop_one(f: ChatFile, by: str) -> None:
+    f.stopped_at = timezone.now()
+    f.thumb = None
+    f.state_at = f.stopped_at
+    f.stopped_by = by
+    f.save(update_fields=["stopped_at", "thumb", "state_at", "stopped_by"])
+    _line_changed(f, reason="file_removed")
+
+
+def _live_copies(root: ChatFile) -> list[ChatFile]:
+    """The copies of `root` still shared, locked (inside the caller's transaction)."""
+    return list(ChatFile.objects.select_for_update().filter(reuse_of_id=root.pk, stopped_at__isnull=True)
+                .select_related("owner", "by_member").order_by("created_at", "id"))
+
+
+@transaction.atomic
+def stop_family(f: ChatFile, by: str = STOPPED_BY_OWNER) -> ChatFile:
+    """The owner's Storage stop (v18 §3.9.4): the original of `f` and every copy of it, `stopped_by = by`."""
+    root_id = getattr(f, "reuse_of_id", None) or f.pk
+    root = ChatFile.objects.select_for_update().select_related("owner", "by_member").get(pk=root_id)
+    if root.stopped_at is None:
+        _stop_one(root, by)
+    for copy in _live_copies(root):
+        _stop_one(copy, by)
+    if root.pk == f.pk:
+        return root
+    f.refresh_from_db()
+    return f
+
+
+# --- Reuse a Drive file (v18 §3.8: `file_ref`, `attachment_refs`) ---------------------------------------------------
+
+REF_NOT_DRIVE = "Only a file in Google Drive can be shared again this way. Send it from your device."
+BOTH_FILE_AND_REF = "Send file_id or file_ref, not both."
+
+
+def root_of(f: ChatFile) -> int | Any:
+    return getattr(f, "reuse_of_id", None) or f.pk
+
+
+def copy_ref(file_ref: Any, *, owner_id: int, by_member: Any, may_open: Any, target_kind: str,
+             target_id: int | None = None, target_personal: bool | None = None) -> ChatFile:
+    """v1.8 (v18 §3.8): a COPY ROW of a Drive file the caller may already open, made for one new place (a line, a task
+    attach or a task create, inside that call's transaction). Same name, size, kind, preview, sha256 and Drive file;
+    `holder = ""`, `store = drive`, `ready`, no end date; `by_member` = the caller; `reuse_of` = the original (root);
+    `target_*` = this place (so `bind` passes). Nothing is read from or written to Google.
+
+    Refused: an id that isn't a file the caller can open -> 400 on `file_ref` (nothing leaks); a file that isn't
+    shared any more -> 400 on `file_ref`; a file kept on a PC (or still uploading) -> 400 `file_ref_not_drive`; a
+    ready Drive file in a Drive that isn't reachable now (disconnected, broken, another Google account) -> 409
+    `drive_disconnected`. A copy into a direct chat or a private task is allowed: its bytes are already in the
+    company's Drive and the owner already saw the original (§2 rule 2: that place is still never listed to the owner)."""
+    try:
+        pk = file_ref if isinstance(file_ref, uuid.UUID) else uuid.UUID(str(file_ref))
+    except (TypeError, ValueError):
+        raise FileRefused(NOT_FOUND, field="file_ref") from None
+    ref = (ChatFile.objects.select_related("chat_line__conversation__owner", "member_message", "owner", "by_member")
+           .filter(pk=pk, owner_id=owner_id).first())
+    if ref is None or not may_open(ref):
+        raise FileRefused(NOT_FOUND, field="file_ref")
+    st = state(ref)
+    if st != STATE_OK:
+        raise FileRefused(NOT_SHARED, field="file_ref")
+    if not is_drive_ready(ref):
+        raise FileRefused(REF_NOT_DRIVE, field="file_ref", code="file_ref_not_drive", status=400)
+    _, reachable = drive_view(ref)
+    if not reachable:
+        raise FileRefused(DRIVE_DISCONNECTED, field="file_ref", code="drive_disconnected", status=409)
+    now = timezone.now()
+    by_member_id = getattr(by_member, "pk", by_member)
+    return ChatFile.objects.create(
+        id=uuid.uuid4(), owner_id=owner_id, by_member_id=by_member_id, name=ref.name, mime=ref.mime, size=ref.size,
+        sha256=ref.sha256, kind=ref.kind, holder="", local_ref="", thumb=ref.thumb, width=ref.width,
+        height=ref.height, duration_s=ref.duration_s, created_at=now, expires_at=None,
+        store=STORE_DRIVE, drive_state=DRIVE_READY, drive_file_id=ref.drive_file_id, drive_sub=ref.drive_sub,
+        drive_md5=ref.drive_md5, drive_uploaded_at=ref.drive_uploaded_at, state_at=now,
+        target_kind=target_kind, target_id=target_id, target_personal=target_personal, reuse_of_id=root_of(ref),
+    )
 
 
 def drive_state_changed(f: ChatFile) -> None:
@@ -884,10 +966,11 @@ def prune_chat_files(now: datetime | None = None, dry_run: bool = False) -> File
     v1.8: a ready Drive file has no `expires_at`, so it is never marked; a holder-less Drive registration is left to
     the Drive reconcile job (`z_drive.uploads.reconcile`), which trashes its Drive copy before it deletes the row.
 
-    A task whose file went from `ok` to `old` here gets `rev` + 1 and `task.upsert` (reason `edited`),
-    in the same transaction, as a stop or a lost file does (`_line_changed`): clients holding the task see the file as
-    no longer available without a reload (review finding 13). Stopped or lost files keep showing that state (it wins
-    over `old`), so they send nothing."""
+    A task whose file went from `ok` to `old` here gets `rev` + 1 and `task.upsert` (reason `file_state`, DECISIONS
+    L79 be-drive (1); was `edited` before v1.8), in the same transaction, as a stop or a lost file does
+    (`_line_changed`): clients holding the task see the file as no longer available without a reload (review finding
+    13). Such a file's `state_at` is set to the prune time (L79), so the G3 "newer state wins" order covers `old` too.
+    Stopped or lost files keep showing that state (it wins over `old`): they send nothing and keep their `state_at`."""
     now = now or timezone.now()
     result = FilePruneResult()
     old = ChatFile.objects.filter(deleted_at__isnull=True, expires_at__lte=now).exclude(
@@ -899,8 +982,11 @@ def prune_chat_files(now: datetime | None = None, dry_run: bool = False) -> File
     if not dry_run:
         try:
             with transaction.atomic():
-                task_ids = sorted(set(old.filter(task__isnull=False, stopped_at__isnull=True, gone_at__isnull=True)
-                                      .values_list("task_id", flat=True)))
+                # The rows whose SHOWN state turns ok -> old (stopped, lost or missing ones keep theirs).
+                turning = old.filter(stopped_at__isnull=True).exclude(drive_state=DRIVE_MISSING).filter(
+                    gone_at__isnull=True)
+                task_ids = sorted(set(turning.filter(task__isnull=False).values_list("task_id", flat=True)))
+                turning.update(state_at=now)
                 old.update(deleted_at=now, thumb=None)
                 stale.delete()
                 _tasks_files_expired(task_ids, now)
@@ -910,7 +996,8 @@ def prune_chat_files(now: datetime | None = None, dry_run: bool = False) -> File
 
 
 def _tasks_files_expired(task_ids: list[int], now: datetime) -> None:
-    """D5/D7: tasks whose files grew too old: `rev` + 1, `task.upsert` (reason `edited`, actor null: nobody did it)."""
+    """D5/D7: tasks whose files grew too old: `rev` + 1, `task.upsert` (reason `file_state`, L79; actor null:
+    nobody did it)."""
     if not task_ids:
         return
     from django.db.models import F
@@ -920,4 +1007,4 @@ def _tasks_files_expired(task_ids: list[int], now: datetime) -> None:
 
     for task_id in task_ids:
         if Task.objects.filter(pk=task_id).update(rev=F("rev") + 1, updated_at=now):
-            task_events.upsert(task_id, "edited", None)
+            task_events.upsert(task_id, "file_state", None)

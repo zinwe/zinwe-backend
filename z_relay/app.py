@@ -14,6 +14,13 @@ Endpoints (all under /relay/):
                                       doesn't start pushing within SENDER_TIMEOUT: 503 (JSON, or a short HTML page for
                                       a browser download). 416 for a range past the end.
 - GET  status/<file_id>?t=<get ticket>  {"online": bool}: the holder had a wait open in the last ONLINE_SECONDS.
+                                      With a drive ticket: {"online": true} without any call (Google is always there).
+- GET  drive/<file_id>?t=<drive ticket>[&inline=1]
+                                      v1.8 (spec v18 §3.7.3): a file in the company's Google Drive. The relay asks Django
+                                      (loopback broker) for a token, then streams Google's bytes in 256 KiB chunks with
+                                      backpressure: 200 / 206 / 416, 410 (gone from Drive, or no longer shared), 403
+                                      (Google blocked it as harmful), 409 (Drive not reachable), 502 (Google failed).
+                                      A drive ticket opens nothing else, and a get ticket doesn't open this route.
 - PUT  push/<job>?t=<serve ticket>    streams the body to the waiting receiver. 200 {"ok": true, "sent": n} when the
                                       receiver has it all; 410 when the receiver went away (stop sending); 404 when
                                       the job is no longer waiting; 409 when another push already took it.
@@ -54,10 +61,14 @@ NOT_WAITING = "That download isn't waiting any more."
 RECEIVER_GONE = "The receiver has gone. Stop sending."
 SHORT_BODY = "The file ended before all its bytes were sent."
 BUSY = "The relay is busy. Try again in a minute."
+GONE_FROM_DRIVE = "This file isn't in Google Drive any more."
+HARMFUL = "Google Drive blocked this file as harmful."
+GOOGLE_DOWN = "We couldn't reach Google Drive. Try again in a minute."
 
 _FILE_ID = re.compile(r"^[0-9a-fA-F-]{32,36}$")
 _JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 _RANGE = re.compile(r"^bytes=(\d+)-(\d*)$")
+_DRIVE_ID = re.compile(r"^[A-Za-z0-9_-]{10,128}$")
 
 CORS = [
     (b"access-control-allow-origin", b"*"),
@@ -105,7 +116,7 @@ class Job:
 class Relay:
     def __init__(self, *, wait_seconds: float | None = None, sender_timeout: float | None = None,
                  online_seconds: float | None = None, buffer_bytes: int | None = None,
-                 total_bytes: int | None = None, max_jobs: int | None = None) -> None:
+                 total_bytes: int | None = None, max_jobs: int | None = None, drive_client: Any = None) -> None:
         self.wait_seconds = wait_seconds if wait_seconds is not None else _env_float("ZINWE_RELAY_WAIT_SECONDS", 25)
         self.sender_timeout = (sender_timeout if sender_timeout is not None
                                else _env_float("ZINWE_RELAY_SENDER_TIMEOUT", 20))
@@ -123,6 +134,16 @@ class Relay:
         self.jobs: dict[str, Job] = {}
         self.open_waits: dict[str, int] = {}
         self.seen: dict[str, float] = {}  # holder -> monotonic time of its last wait
+        self._drive_client = drive_client  # None = the real one (z_relay.drive), made on the first Drive download
+        self.drive_active = 0  # Drive downloads streaming now (they count against max_jobs too)
+
+    @property
+    def drive_client(self) -> Any:
+        if self._drive_client is None:
+            from .drive import HttpDriveClient
+
+            self._drive_client = HttpDriveClient()
+        return self._drive_client
 
     # --- ASGI -----------------------------------------------------------------------------------------------------
 
@@ -154,18 +175,23 @@ class Relay:
             await self.status(parts[1], ticket, send)
         elif route == "push" and len(parts) == 2 and method == "PUT":
             await self.push(parts[1], ticket, receive, send)
-        elif route in ("health", "wait", "file", "status", "push"):
+        elif route == "drive" and len(parts) == 2 and method == "GET":
+            await self.drive(parts[1], ticket, (query.get("inline") or [""])[0] == "1", _headers(scope), receive, send)
+        elif route in ("health", "wait", "file", "status", "push", "drive"):
             await _json(send, 405, {"detail": "Method not allowed."})
         else:
             await _json(send, 404, {"detail": "Not found."})
 
-    @staticmethod
-    async def _lifespan(receive: Receive, send: Send) -> None:
+    async def _lifespan(self, receive: Receive, send: Send) -> None:
         while True:
             message = await receive()
             if message["type"] == "lifespan.startup":
                 await send({"type": "lifespan.startup.complete"})
             elif message["type"] == "lifespan.shutdown":
+                # v1.8: close the Drive client's HTTP session (only if a Drive download made one).
+                close = getattr(self._drive_client, "aclose", None)
+                if close is not None:
+                    await close()
                 await send({"type": "lifespan.shutdown.complete"})
                 return
 
@@ -261,6 +287,10 @@ class Relay:
     # --- Receiver: file + status ------------------------------------------------------------------------------------
 
     async def status(self, file_id: str, ticket: str, send: Send) -> None:
+        drive = tickets.read(ticket, tickets.DRIVE)
+        if drive is not None and drive["f"] == file_id:
+            await _json(send, 200, {"online": True})  # v1.8: a Drive file has no holder to wait for
+            return
         data = tickets.read(ticket, tickets.GET)
         if data is None or data["f"] != file_id:
             await _json(send, 403, {"detail": BAD_TICKET})
@@ -285,21 +315,7 @@ class Relay:
                 return
             partial = True
         length = max(0, end - start + 1)
-        inline_type = data.get("i") or ""
-        show_inline = inline and bool(inline_type)
-        out = [
-            (b"content-type", (inline_type if show_inline else "application/octet-stream").encode("latin-1")),
-            (b"content-disposition",
-             f"{'inline' if show_inline else 'attachment'}; filename*=UTF-8''{quote(data.get('n') or 'file', safe='')}"
-             .encode("latin-1")),
-            (b"content-length", str(length).encode()),
-            (b"accept-ranges", b"bytes"),
-            (b"x-content-type-options", b"nosniff"),
-            (b"cache-control", b"private, no-store"),
-            *CORS,
-        ]
-        if partial:
-            out.append((b"content-range", f"bytes {start}-{end}/{size}".encode()))
+        out = _file_headers(data, inline, length, start, end, size, partial)
         status = 206 if partial else 200
         if length == 0:
             await send({"type": "http.response.start", "status": status, "headers": out})
@@ -409,6 +425,128 @@ class Relay:
             await _json(send, 410, {"detail": RECEIVER_GONE})
             return
         await _json(send, 200, {"ok": True, "sent": job.length})
+
+
+    # --- Receiver: a file in the company's Google Drive (v1.8) ----------------------------------------------------------
+
+    async def drive(self, file_id: str, ticket: str, inline: bool, headers: dict[str, str], receive: Receive,
+                    send: Send) -> None:
+        data = tickets.read(ticket, tickets.DRIVE)
+        if data is None or data["f"] != file_id or not _FILE_ID.match(file_id):
+            await _json(send, 403, {"detail": BAD_TICKET})
+            return
+        size: int = data["s"]
+        start, end, partial = 0, size - 1, False
+        wanted = _RANGE.match(headers.get("range", "").replace(" ", ""))
+        if wanted:
+            start = int(wanted.group(1))
+            if wanted.group(2):
+                end = min(int(wanted.group(2)), size - 1)
+            if start >= size or start > end:
+                await _empty(send, 416, [(b"content-range", f"bytes */{size}".encode())])
+                return
+            partial = True
+        length = max(0, end - start + 1)
+        out = _file_headers(data, inline, length, start, end, size, partial)
+        status = 206 if partial else 200
+        if length == 0:
+            await send({"type": "http.response.start", "status": status, "headers": out})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+        if len(self.jobs) + self.drive_active >= self.max_jobs:
+            await _json(send, 503, {"detail": BUSY})
+            return
+        self.drive_active += 1
+        media = None
+        gone = asyncio.ensure_future(_disconnected(receive))
+        try:
+            media, refusal = await self._drive_media(file_id, ticket, length, f"bytes={start}-{end}" if partial else None,
+                                                     partial)
+            if refusal is not None:
+                code, payload = refusal
+                await _json(send, code, payload)
+                return
+            await send({"type": "http.response.start", "status": status, "headers": out})
+            remaining = length
+            async for chunk in media.chunks():
+                if gone.done():
+                    return  # the receiver went away: stop reading from Google
+                take = chunk[:remaining]
+                remaining -= len(take)
+                if take:
+                    # Backpressure: the next chunk is read from Google only after this one was handed on.
+                    await send({"type": "http.response.body", "body": take, "more_body": True})
+                if remaining <= 0:
+                    break
+            if remaining > 0:
+                return  # Google ended early: no final message, the client sees a cut download
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        finally:
+            gone.cancel()
+            self.drive_active -= 1
+            if media is not None:
+                await media.close()
+
+    async def _drive_media(self, file_id: str, ticket: str, length: int, range_header: str | None,
+                           partial: bool) -> tuple[Any, tuple[int, dict[str, Any]] | None]:
+        """(Google's media answer, None) ready to stream, or (media or None, (status, body)) for the receiver."""
+        client = self.drive_client
+        force = False
+        media = None
+        for attempt in (1, 2):
+            opened = await client.open(file_id, ticket, force_refresh=force, length=length if attempt == 1 else 0)
+            if opened.status != 200:
+                detail = opened.body.get("detail") or GOOGLE_DOWN
+                if opened.status in (403, 409, 410):
+                    payload = {"detail": detail}
+                    if opened.body.get("code"):
+                        payload["code"] = opened.body["code"]
+                    return media, (opened.status, payload)
+                return media, (502 if opened.status != 503 else 503, {"detail": GOOGLE_DOWN})
+            access = opened.body.get("access_token")
+            drive_file_id = opened.body.get("drive_file_id")
+            if not isinstance(access, str) or not access or not isinstance(drive_file_id, str) \
+                    or not _DRIVE_ID.match(drive_file_id):
+                return media, (502, {"detail": GOOGLE_DOWN})
+            media = await client.media(access, drive_file_id, range_header)
+            if media.status == 401 and attempt == 1:
+                await media.close()
+                media = None
+                force = True  # one retry with a fresh token
+                continue
+            break
+        assert media is not None
+        if media.status == (206 if partial else 200):
+            return media, None
+        if media.status == 404:
+            await client.open(file_id, ticket, report="missing")
+            return media, (410, {"detail": GONE_FROM_DRIVE})
+        if media.status == 403 and media.reason == "cannotDownloadAbusiveFile":
+            return media, (403, {"detail": HARMFUL})
+        if media.status == 416:
+            return media, (416, {"detail": "That part of the file doesn't exist."})
+        return media, (502, {"detail": GOOGLE_DOWN})
+
+
+def _file_headers(data: dict[str, Any], inline: bool, length: int, start: int, end: int, size: int,
+                  partial: bool) -> list[tuple[bytes, bytes]]:
+    """The relay's own download headers (never Google's): the type only from the ticket, nosniff, the CORS list."""
+    inline_type = data.get("i") or ""
+    show_inline = inline and bool(inline_type)
+    out = [
+        (b"content-type", (inline_type if show_inline else "application/octet-stream").encode("latin-1")),
+        (b"content-disposition",
+         f"{'inline' if show_inline else 'attachment'}; filename*=UTF-8''{quote(data.get('n') or 'file', safe='')}"
+         .encode("latin-1")),
+        (b"content-length", str(length).encode()),
+        (b"accept-ranges", b"bytes"),
+        (b"x-content-type-options", b"nosniff"),
+        (b"cache-control", b"private, no-store"),
+        *CORS,
+    ]
+    if partial:
+        out.append((b"content-range", f"bytes {start}-{end}/{size}".encode()))
+    return out
 
 
 def _receiver_left(job: Job) -> None:

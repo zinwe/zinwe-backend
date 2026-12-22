@@ -116,6 +116,8 @@ ROUTE_KINDS: dict[str, str] = {
     "api/member/chat/files/<uuid:file_id>/drive/session/": "M",
     "api/member/chat/files/<uuid:file_id>/drive/done/": "M",
     "api/member/chat/files/<uuid:file_id>/drive/failed/": "M",
+    # v1.8 CHAT-05 (member-api A6 F9, spec v18 §3.8): Drive file search.
+    "api/member/chat/files/search/": "M",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.
@@ -194,6 +196,7 @@ DEVICE_ONLY: set[str] = {
     "api/devices/chat/files/",
     "api/devices/chat/files/serve-ticket/",
     "api/devices/chat/files/shared/",
+    "api/devices/chat/files/search/",  # v1.8 CHAT-05 (spec v18 §3.8)
     "api/devices/chat/files/<uuid:file_id>/",
     "api/devices/chat/files/<uuid:file_id>/stop/",
     "api/devices/chat/files/<uuid:file_id>/ticket/",
@@ -226,7 +229,10 @@ STAFF_PREFIXES = ("api/admin/",)
 STAFF_PATHS: set[str] = {"api/analytics/summary/"}
 # v18 §3.13 "T": owner `Token` only (Drive, Storage, owner Today); the public OAuth callback is the one exception.
 TOKEN_ONLY_PREFIXES = ("api/drive/", "api/storage/", "api/owner/")
-PUBLIC_PATHS: set[str] = {"api/drive/callback/"}
+# v1.8 (spec v18 §3.7.3, §3.13 "internal key only"): the relay's loopback broker reads no credential at all (its
+# own key header, constant time; nginx 404s `/api/internal/` publicly). Every `api/internal/` route must be here.
+PUBLIC_PATHS: set[str] = {"api/drive/callback/", "api/internal/drive/open/"}
+INTERNAL_PREFIX = "api/internal/"
 
 MEMBER_KINDS = {"M", "M0", "T·D·M", "T·M"}
 MEMBER_ONLY_KINDS = {"M", "M0"}
@@ -972,6 +978,21 @@ class SweepConsentAndClassTests(_SweepCase):
                                              "get": lambda self, request: R({})}).as_view()
         problems = self.sweep(walk([path("api/drive/", member_view)]), {}, {}).run()
         self.assertIn("api/drive/: takes a Member token outside the member prefixes", problems)
+
+    def test_every_internal_route_is_listed_and_shut_without_the_key(self) -> None:
+        # v1.8 (spec v18 §3.7.3): `/api/internal/` reads no credential (PUBLIC_PATHS) and refuses every caller that
+        # lacks the internal key, whatever token it brings; the key is never configured in tests.
+        internal = [r for r in walk(get_resolver().url_patterns) if r.path.startswith(INTERNAL_PREFIX)]
+        self.assertTrue(internal)
+        c = make_company("internal")
+        for route in internal:
+            self.assertIn(route.path, PUBLIC_PATHS)
+            for auth in (None, f"Token {c.owner_token}", f"Device {c.device_token}", f"Member {c.member_token}"):
+                headers = {"HTTP_AUTHORIZATION": auth} if auth else {}
+                for method in route.methods:
+                    r = getattr(self.client, method)("/" + route.path, {}, content_type="application/json",
+                                                     **headers)
+                    self.assertEqual(r.status_code, 403, (route.path, method, auth))
 
     def test_owner_token_routes(self) -> None:
         # v1.8 (member-api M1 A6): `/api/owner/*` takes the owner's Token only: a cookie, staff, a PC are refused.

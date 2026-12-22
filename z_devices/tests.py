@@ -53,6 +53,7 @@ HEARTBEAT_RESPONSE_KEYS = {
     "web_list_version",  # names the set of blocked sites this PC should hold
     "picture",  # FR-44: the PC's member's picture (null = initials)
     "work_rules",  # v1.4: this PC's work hours and break limit
+    "drive_jobs",  # v1.8 (spec v18 §3.9.5): files the owner asked this PC to move to Drive ([] when none / Drive off)
 }
 
 # The non-usb feature blocks as a freshly created policy emits them (see contract defaults).

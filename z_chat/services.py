@@ -596,10 +596,11 @@ def _clean_body(body: str) -> str:
 @transaction.atomic
 def post(conv: Conversation, body: str, member: Member | None, row: ConversationMember | None = None,
          reply_to_id: int | None = None, task: Any = None, file_id: Any = None,
-         client_ref: str | None = None) -> ChatMessage:
+         client_ref: str | None = None, file_ref: Any = None) -> ChatMessage:
     """A line by a member (row = theirs) or by the owner (member None, groups only). v1.5: with `file_id` (the
     sender's own upload) the line carries that file; `body` is then its caption and may be blank, and the stored body
-    is the fallback text old clients show."""
+    is the fallback text old clients show. v1.8 (spec v18 §3.8): with `file_ref` (a ready Drive file the sender may
+    already open) the line carries a new COPY row of it (`files.copy_ref`), made in this transaction."""
     if member is None and conv.kind != GROUP:
         raise ChatRefused("Not found.", forbidden=True)
     if not can_post(conv, row, member):
@@ -607,6 +608,21 @@ def post(conv: Conversation, body: str, member: Member | None, row: Conversation
             raise ChatRefused("Only the admin can post in this group.", forbidden=True)
         raise ChatRefused("You can't post in this chat.", forbidden=True)
     chat_file = caption = None
+    if file_ref and not file_id:
+        kind = "group" if conv.kind == GROUP else "direct"
+        owner = conv.owner
+
+        def may_open(f: Any) -> bool:
+            return files.owner_may_get(owner, f) if member is None else files.member_may_get(member, f)
+
+        try:
+            made = files.copy_ref(file_ref, owner_id=conv.owner_id, by_member=member, may_open=may_open,
+                                  target_kind=kind, target_id=conv.pk)
+        except files.FileRefused as exc:
+            if exc.code:
+                raise  # 400 file_ref_not_drive / 409 drive_disconnected reach the view with their code
+            raise ChatRefused(exc.message, field=exc.field) from None
+        file_id = made.pk
     if file_id:
         try:
             chat_file = files.claim(conv.owner_id, member.pk if member else None, file_id)

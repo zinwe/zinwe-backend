@@ -30,3 +30,6 @@ google-auth>=2.30,<3
 # Google Drive tokens at rest (z_drive/crypto.py, v1.8 BE-05): AES-256-GCM. Already installed through pywebpush; the pin
 # stops a pywebpush change from dropping it.
 cryptography>=44,<51
+# The relay's Drive downloads (z_relay/drive.py, v1.8 FILE-04): async HTTPS to the loopback broker and to Google, streamed
+# with backpressure. Already installed through pywebpush; the pin stops a pywebpush change from dropping it.
+aiohttp>=3.9,<4
