@@ -40,6 +40,7 @@ WEBM = b"\x1a\x45\xdf\xa3" + b"\x00" * 2000
 OGG = b"OggS" + b"\x00" * 1000
 PLANTED = "Rahul ka OTP 482913 hai"  # must never reach a log, a table or an event
 
+OWNER_CALL = {"actor_kind": "owner", "member_id": None, "kind": "transcribe"}
 VOICE_ON = override_settings(ZINWE_AI_VOICE_ENABLED=True, ZINWE_STT_PROVIDER="fake", ZINWE_STT_FAKE_ALLOWED=True)
 
 
@@ -126,29 +127,28 @@ class LedgerTests(_Case):
         self.assertEqual(ledger.charge_seconds(0.0, 0), 1)
 
     def test_reserve_then_settle_moves_used_by_the_real_charge(self) -> None:
-        held = ledger.reserve(self.c.owner, 9)
+        held = ledger.reserve(self.c.owner, 9, **OWNER_CALL)
         self.assertEqual(self.month_row().used_s, 9)
-        left = ledger.settle(held, 12, actor_kind="owner", member_id=None, kind="transcribe", provider="fake",
-                             status="ok")
+        self.assertEqual(AiUsageEvent.objects.get().status, "pending")  # the hold is a row of its own
+        left = ledger.settle(held, 12, provider="fake", status="ok")
         self.assertEqual((self.month_row().used_s, left), (12, 300 * 60 - 12))
         event = AiUsageEvent.objects.get()
         self.assertEqual((event.seconds, event.status, event.month), (12, "ok", ledger.month_of(self.c.owner)))
 
     def test_a_failed_call_gives_the_reservation_back(self) -> None:
-        held = ledger.reserve(self.c.owner, 30)
-        ledger.settle(held, 0, actor_kind="member", member_id=self.c.member.pk, kind="transcribe", provider="fake",
-                      status="failed", error="deadline")
+        held = ledger.reserve(self.c.owner, 30, actor_kind="member", member_id=self.c.member.pk, kind="transcribe")
+        ledger.settle(held, 0, provider="fake", status="failed", error="deadline")
         self.assertEqual(self.month_row().used_s, 0)
         self.assertEqual(AiUsageEvent.objects.get().error, "deadline")
 
     def test_allowed_while_under_the_limit_so_one_clip_can_overrun_then_refused(self) -> None:
         limit = 300 * 60
         AiUsageMonth.objects.create(owner=self.c.owner, month=ledger.month_of(self.c.owner), used_s=limit - 10)
-        held = ledger.reserve(self.c.owner, 60)
-        ledger.settle(held, 60, actor_kind="owner", member_id=None, kind="transcribe", provider="fake", status="ok")
+        held = ledger.reserve(self.c.owner, 60, **OWNER_CALL)
+        ledger.settle(held, 60, provider="fake", status="ok")
         self.assertEqual(self.month_row().used_s, limit + 50)  # at most one clip over
         with self.assertRaises(ledger.MinutesUsed) as caught:
-            ledger.reserve(self.c.owner, 5)
+            ledger.reserve(self.c.owner, 5, **OWNER_CALL)
         self.assertEqual((caught.exception.budget.used_s, caught.exception.budget.left_s), (limit + 50, 0))
 
     def test_staff_extra_minutes_raise_the_limit(self) -> None:
@@ -156,12 +156,12 @@ class LedgerTests(_Case):
                                     extra_s=600)
         b = ledger.budget(self.c.owner)
         self.assertEqual((b.limit_s, b.left_s), (300 * 60 + 600, 600))
-        ledger.reserve(self.c.owner, 10)  # allowed again
+        ledger.reserve(self.c.owner, 10, **OWNER_CALL)  # allowed again
 
     def test_a_plan_with_zero_minutes_refuses_at_once(self) -> None:
         Plan.objects.filter(code="startups").update(ai_voice_minutes=0)
         with self.assertRaises(ledger.MinutesUsed):
-            ledger.reserve(self.c.owner, 1)
+            ledger.reserve(self.c.owner, 1, **OWNER_CALL)
 
     def test_a_new_month_starts_at_zero(self) -> None:
         AiUsageMonth.objects.create(owner=self.c.owner, month=date(2026, 11, 1), used_s=300 * 60)
@@ -200,7 +200,7 @@ class LedgerRaceTests(CommitTestCase):
         def call() -> None:
             barrier.wait()
             try:
-                ledger.reserve(c.owner, 60)
+                ledger.reserve(c.owner, 60, **OWNER_CALL)
                 results.append("ok")
             except ledger.MinutesUsed:
                 results.append("refused")
@@ -361,7 +361,12 @@ class TranscribeTests(_Case):
                 self.assertNotIn(PLANTED, repr(row), model.__name__)
 
     def test_a_pc_without_a_member_and_a_member_without_the_notice_are_refused(self) -> None:
-        self.assertEqual(self.send(self.as_device(self.c.bare_device_token)).status_code, 403)
+        # §8.2 (wave 9 finding 5): the PC without a member gets the `no_member` code on both routes.
+        r = self.send(self.as_device(self.c.bare_device_token))
+        self.assertEqual((r.status_code, r.json()), (403, {"code": "no_member",
+                                                           "detail": "This PC isn't linked to a member."}))
+        r = self.as_device(self.c.bare_device_token).get(USAGE)
+        self.assertEqual((r.status_code, r.json()["code"]), (403, "no_member"))
         _, token = make_session(self.c.member, consent_version="")
         r = self.send(self.as_member(token))
         self.assertEqual((r.status_code, r.json()["code"]), (403, "consent_required"))
@@ -598,3 +603,194 @@ class GoogleProviderTests(TestCase):
     def test_off_by_default(self) -> None:
         self.assertIsNone(providers.get())
         self.assertEqual(providers.status(), providers.Status("off", False, False))
+
+
+# --- Wave 9 fixes (be-core18-b review) -------------------------------------------------------------------------------
+
+
+class LedgerHoldTests(_Case):
+    """Findings 2/9 (hold the longest clip, charge floor from the bytes) and 13 (holds of calls that never settled)."""
+
+    def test_charge_without_provider_seconds_is_never_below_what_the_bytes_hold(self) -> None:
+        self.assertEqual(ledger.charge_seconds(None, 1, 640_000), 11)    # 640000 / 63750 = 10.04 -> 11
+        self.assertEqual(ledger.charge_seconds(None, 30_000, 64_000), 30)  # an honest header wins
+        self.assertEqual(ledger.charge_seconds(4.2, 1, 640_000), 5)       # the provider's own seconds win
+
+    def test_a_call_that_never_settles_is_released_by_the_next_reserve(self) -> None:
+        old = timezone.now() - ledger.STALE_PENDING - timedelta(seconds=1)
+        ledger.reserve(self.c.owner, 60, **OWNER_CALL, now=old)
+        self.assertEqual(self.month_row().used_s, 60)
+        ledger.reserve(self.c.owner, 60, **OWNER_CALL)
+        self.assertEqual(self.month_row().used_s, 60)  # the dead call's 60 s went back
+        self.assertEqual(sorted(AiUsageEvent.objects.values_list("status", "seconds", "error")),
+                         [("failed", 0, "abandoned"), ("pending", 60, "")])
+
+    def test_a_fresh_hold_is_kept(self) -> None:
+        ledger.reserve(self.c.owner, 60, **OWNER_CALL, now=timezone.now() - timedelta(seconds=30))
+        ledger.reserve(self.c.owner, 60, **OWNER_CALL)
+        self.assertEqual(self.month_row().used_s, 120)
+
+    def test_prune_releases_stale_holds_of_every_company(self) -> None:
+        other = make_company("voice-c", plan="teams")
+        old = timezone.now() - timedelta(minutes=5)
+        ledger.reserve(self.c.owner, 60, **OWNER_CALL, now=old)
+        ledger.reserve(other.owner, 60, **OWNER_CALL, now=old)
+        result = ledger.prune()
+        self.assertEqual(result.released, 2)
+        self.assertIn("2 holds of unfinished calls released", result.summary())
+        self.assertEqual(sorted(AiUsageMonth.objects.values_list("used_s", flat=True)), [0, 0])
+
+    def test_a_settle_after_its_hold_was_released_charges_in_full(self) -> None:
+        held = ledger.reserve(self.c.owner, 60, **OWNER_CALL, now=timezone.now() - timedelta(minutes=5))
+        ledger.prune()
+        left = ledger.settle(held, 9, provider="fake", status="ok")
+        self.assertEqual((self.month_row().used_s, left), (9, 300 * 60 - 9))
+        self.assertEqual(list(AiUsageEvent.objects.values_list("status", "seconds")), [("ok", 9)])
+
+    def test_a_refusal_keeps_the_release(self) -> None:
+        month = ledger.month_of(self.c.owner)
+        AiUsageMonth.objects.create(owner=self.c.owner, month=month, used_s=300 * 60 - 30)
+        ledger.reserve(self.c.owner, 60, **OWNER_CALL, now=timezone.now() - timedelta(minutes=5))  # over the limit now
+        Plan.objects.filter(code="startups").update(ai_voice_minutes=299)  # and the limit drops under used
+        with self.assertRaises(ledger.MinutesUsed):
+            ledger.reserve(self.c.owner, 60, **OWNER_CALL)
+        self.assertEqual(self.month_row().used_s, 300 * 60 - 30)  # the dead call's hold was still given back
+        self.assertEqual(AiUsageEvent.objects.get().error, "abandoned")
+
+
+@VOICE_ON
+class TranscribeWave9Tests(_Case):
+    def test_the_hold_is_the_longest_clip_whatever_the_header_says(self) -> None:
+        seen: list[tuple[int, str]] = []
+
+        def during(audio: bytes, mime: str, langs: list[str]) -> Transcript:
+            seen.append((self.month_row().used_s, AiUsageEvent.objects.get().status))
+            return Transcript("ok", 2.0, "hi-IN")
+
+        with mock.patch.object(FAKE, "transcribe", side_effect=during):
+            r = self.send(self.as_member(), ms=1)
+        self.assertEqual(seen, [(60, "pending")])  # 60 s held while the call ran, not the header's 1 ms
+        self.assertEqual((r.json()["seconds_charged"], self.month_row().used_s), (2, 2))
+        self.assertEqual(list(AiUsageEvent.objects.values_list("status", "seconds")), [("ok", 2)])
+
+    def test_an_understated_header_is_charged_at_least_what_the_bytes_hold(self) -> None:
+        body = b"\x1a\x45\xdf\xa3" + b"\x00" * (200 * 1024 - 4)  # 204800 bytes, provider gives no seconds
+        r = self.send(self.as_owner(), body=body, ms=1)
+        self.assertEqual((r.status_code, r.json()["seconds_charged"]), (200, 4))  # 204800 / 63750 -> 4 s
+
+    def test_calls_in_flight_overrun_by_one_clip_at_most(self) -> None:
+        month = ledger.month_of(self.c.owner)
+        AiUsageMonth.objects.create(owner=self.c.owner, month=month, used_s=300 * 60 - 10)
+        a = ledger.reserve(self.c.owner, ledger.MAX_CLIP_SECONDS, **OWNER_CALL)
+        with self.assertRaises(ledger.MinutesUsed):  # the second call in flight already sees the first one's 60 s
+            ledger.reserve(self.c.owner, ledger.MAX_CLIP_SECONDS, **OWNER_CALL)
+        ledger.settle(a, 60, provider="fake", status="ok")
+        self.assertEqual(self.month_row().used_s, 300 * 60 + 50)
+
+    def test_a_plan_with_zero_minutes_is_ai_voice_off_not_minutes_used(self) -> None:
+        Plan.objects.filter(code="startups").update(ai_voice_minutes=0)
+        owner = self.send(self.as_owner())
+        self.assertEqual((owner.status_code, owner.json()["code"], owner.json()["upgrade_url"]),
+                         (403, "ai_voice_off", "/dashboard/billing"))
+        member = self.send(self.as_member()).json()
+        self.assertEqual(member["code"], "ai_voice_off")
+        self.assertNotIn("upgrade_url", member)
+        self.assertEqual((FAKE.calls, AiUsageEvent.objects.count()), (0, 0))  # no "used" refusal logged
+        self.assertFalse(self.as_owner().get(USAGE).json()["enabled"])
+        self.assertFalse(self.as_device().get(USAGE).json()["enabled"])
+        # Staff's extra minutes switch it on for that month.
+        AiUsageMonth.objects.create(owner=self.c.owner, month=ledger.month_of(self.c.owner), extra_s=600)
+        self.assertTrue(self.as_member().get(USAGE).json()["enabled"])
+        self.assertEqual(self.send(self.as_member()).status_code, 200)
+
+    def test_too_long_at_the_provider_is_413_and_charges_nothing(self) -> None:
+        FAKE.fail_next.append(providers.TOO_LONG)
+        r = self.send(self.as_member(), ms=30000)
+        self.assertEqual((r.status_code, r.json()["code"]), (413, "too_long"))
+        self.assertEqual(self.month_row().used_s, 0)
+        self.assertEqual(list(AiUsageEvent.objects.values_list("status", "seconds", "error")),
+                         [("failed", 0, "too_long")])
+
+    def test_the_voice_throttle_is_per_person_across_pc_and_phone(self) -> None:
+        from django.core.cache import cache
+
+        from .views import VoiceThrottle
+
+        cache.clear()
+        with mock.patch.object(VoiceThrottle, "THROTTLE_RATES", {"voice": "2/hour", "voice_usage": "100/min"}):
+            self.assertEqual(self.send(self.as_device()).status_code, 200)
+            self.assertEqual(self.send(self.as_member()).status_code, 200)
+            self.assertEqual(self.send(self.as_device()).status_code, 429)  # the PC and the phone share one bucket
+            self.assertEqual(self.send(self.as_member()).status_code, 429)
+            self.assertEqual(self.send(self.as_owner()).status_code, 200)   # the owner has their own
+        cache.clear()
+
+
+class GoogleTooLongTests(TestCase):
+    def setUp(self) -> None:
+        self.provider = google.GoogleTranscriber("proj-1", "global", "chirp_2", "/no/such/file.json")
+        patcher = mock.patch.object(google.GoogleTranscriber, "_token", return_value="tok")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def code(self, status_code: int, error: Any) -> str:
+        with mock.patch("requests.post", return_value=_Response(status_code, {"error": error})):
+            with self.assertRaises(ProviderError) as caught:
+                self.provider.transcribe(WEBM, "audio/webm", ["hi-IN"])
+        return caught.exception.code
+
+    def test_invalid_argument_for_long_audio_is_too_long(self) -> None:
+        for message in ("Audio can be of a maximum of 60 seconds.", "Sync input too long.",
+                        "Audio duration exceeds the limit", "Audio exceeds the maximum duration"):
+            self.assertEqual(self.code(400, {"status": "INVALID_ARGUMENT", "message": message}), "too_long", message)
+
+    def test_other_errors_keep_their_word(self) -> None:
+        self.assertEqual(self.code(400, {"status": "INVALID_ARGUMENT", "message": "Bad language code."}),
+                         "invalid_argument")
+        self.assertEqual(self.code(429, {"status": "RESOURCE_EXHAUSTED", "message": "too long a queue"}),
+                         "resource_exhausted")
+
+
+@VOICE_ON
+class StaffListQueryTests(_Case):
+    def setUp(self) -> None:
+        super().setUp()
+        staff = User.objects.create_user("staff2@zinwe.io", "pw-12345678", is_staff=True)
+        self.staff_api = APIClient()
+        self.staff_api.credentials(HTTP_AUTHORIZATION=f"Token {Token.objects.create(user=staff).key}")
+
+    def used(self, owner: User, seconds: int) -> None:
+        AiUsageMonth.objects.create(owner=owner, month=ledger.month_of(owner), used_s=seconds)
+
+    def queries(self) -> int:
+        from django.db import connection as conn
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(conn) as ctx:
+            self.assertEqual(self.staff_api.get(STAFF).status_code, 200)
+        return len(ctx.captured_queries)
+
+    def test_the_query_count_does_not_grow_with_companies(self) -> None:
+        self.used(self.c.owner, 10)
+        few = self.queries()
+        for i in range(4):
+            self.used(make_company(f"voice-q{i}", plan="teams").owner, 20 + i)
+        self.assertEqual(self.queries(), few)
+
+    def test_the_cut_keeps_the_most_used_and_their_plans(self) -> None:
+        other = make_company("voice-top", plan="teams")
+        self.used(self.c.owner, 10)
+        self.used(other.owner, 99)
+        with mock.patch("z_voice.staff_views.MAX_ROWS", 1):
+            body = self.staff_api.get(STAFF).json()
+        self.assertEqual([(r["owner_id"], r["plan"], r["limit_s"], r["used_s"]) for r in body["results"]],
+                         [(other.owner.pk, "teams", 60000, 99)])
+
+    def test_batch_entitlements_match_one_by_one(self) -> None:
+        from z_auth.entitlements import entitlements_for_many
+
+        other = make_company("voice-free", plan="free")
+        Subscription.objects.filter(owner=other.owner).delete()  # no subscription: the free plan
+        got = entitlements_for_many([self.c.owner, other.owner])
+        for owner in (self.c.owner, other.owner):
+            self.assertEqual(got[owner.pk], entitlements_for(owner))

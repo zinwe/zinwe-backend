@@ -5,10 +5,15 @@ The AI minutes ledger (specs/v19.md §8.4, V13, Q26).
   work log use), stored as its 1st.
 - Limit (seconds) = `Plan.ai_voice_minutes` x 60 (`entitlements.ai_voice_seconds`; 0 = AI voice off on the plan, never
   the fallback, S12) + staff's `extra_s` for that month.
-- `reserve` before the provider call, under the month row's lock: allowed while `used_s < limit`, and it adds the
-  clip's own length at once, so two calls at the same moment both count and the month can overrun by at most one
-  clip (<= 60 s). `settle` after the call, again under the lock: moves `used_s` by (charged - reserved) and writes the
-  `AiUsageEvent`. A failed call charges 0 (the reservation is given back).
+- `reserve` before the provider call, under the month row's lock: allowed while `used_s < limit`. A transcription
+  holds the longest clip (MAX_CLIP_SECONDS), never the client's own duration header (wave 9 findings 2/9: a header of
+  1 ms let N calls in flight each hold 1 s), so calls at the same moment all count in full and the month can overrun
+  by at most one clip (<= 60 s). The hold is a `pending` `AiUsageEvent`, written in the same transaction.
+- `settle` after the call, again under the lock: moves `used_s` by (charged - held) and turns the pending event into
+  the real one. A failed call charges 0 (the hold is given back).
+- A hold whose call never settled (the worker was killed or timed out between the two) is released after
+  STALE_PENDING: by the company's next `reserve` (same lock) and by the hourly `prune` (wave 9 finding 13), so
+  `used_s` never keeps seconds for a call that never finished. It is logged as `failed` / `abandoned`, 0 s.
 """
 from __future__ import annotations
 
@@ -27,6 +32,12 @@ from z_auth.models import User
 from .models import AiUsageEvent, AiUsageMonth, AiVoiceSettings
 
 MAX_CLIP_SECONDS = 60
+# Opus tops out at 510 kbit/s: a clip can't hold more audio seconds than bytes / this (container overhead aside). Used
+# only as a floor when the provider gives no seconds, so it never charges an honest clip more than its length.
+OPUS_MAX_BYTES_PER_SECOND = 510_000 // 8
+# Longer than any call can live: the provider times out at 15 s (providers/google.py) and a request at 60 s.
+STALE_PENDING = timedelta(minutes=2)
+ABANDONED = "abandoned"
 EVENT_KEEP_DAYS = 396  # 13 months (§12 run_jobs)
 UPGRADE_URL = "/dashboard/billing"
 
@@ -49,11 +60,14 @@ def resets_at(owner: User, month: date) -> datetime:
     return timezone.make_aware(datetime(nxt.year, nxt.month, nxt.day), _zone(owner))
 
 
-def charge_seconds(provider_seconds: float | None, duration_ms: int) -> int:
-    """Transcription: ceil(provider seconds), else ceil(the client's duration); at least 1 s."""
+def charge_seconds(provider_seconds: float | None, duration_ms: int, size_bytes: int = 0) -> int:
+    """Transcription: ceil(provider seconds); else the larger of ceil(the client's duration) and the least the bytes
+    can hold (`OPUS_MAX_BYTES_PER_SECOND`, so an understated header doesn't make a long clip cheap); at least 1 s."""
     if provider_seconds is not None and provider_seconds > 0:
         return max(1, math.ceil(provider_seconds))
-    return max(1, math.ceil(max(0, duration_ms) / 1000))
+    claimed = math.ceil(max(0, duration_ms) / 1000)
+    from_bytes = math.ceil(max(0, size_bytes) / OPUS_MAX_BYTES_PER_SECOND)
+    return max(1, claimed, from_bytes)
 
 
 @dataclass(frozen=True)
@@ -118,37 +132,63 @@ class Reservation:
     month: date
     seconds: int
     plan_s: int
+    event_id: int  # the `pending` AiUsageEvent that holds `seconds`
 
 
-def reserve(owner: User, seconds: int, now: datetime | None = None) -> Reservation:
-    """Hold `seconds` of this month for a call about to start; MinutesUsed when nothing is left."""
+def _release_stale(row: AiUsageMonth, now: datetime) -> int:
+    """Give back the holds of calls that never settled (older than STALE_PENDING) on this locked month row."""
+    stale = list(AiUsageEvent.objects.select_for_update()
+                 .filter(owner_id=row.owner_id, month=row.month, status=AiUsageEvent.Status.PENDING,
+                         created_at__lt=now - STALE_PENDING).values_list("pk", "seconds"))
+    if not stale:
+        return 0
+    row.used_s = max(0, row.used_s - sum(seconds for _, seconds in stale))
+    row.updated_at = now
+    row.save(update_fields=["used_s", "updated_at"])
+    AiUsageEvent.objects.filter(pk__in=[pk for pk, _ in stale]).update(
+        status=AiUsageEvent.Status.FAILED, seconds=0, error=ABANDONED)
+    return len(stale)
+
+
+def reserve(owner: User, seconds: int, *, actor_kind: str, member_id: int | None, kind: str,
+            now: datetime | None = None) -> Reservation:
+    """Hold `seconds` of this month for a call about to start (a `pending` event); MinutesUsed when nothing is left.
+    This company's stale holds are released first, under the same lock."""
     seconds = max(0, int(seconds))
+    now = now or timezone.now()
     month = month_of(owner, now)
     plan_s = entitlements_for(owner).ai_voice_seconds
     with transaction.atomic():
         row = _locked_row(owner, month)
+        _release_stale(row, now)
         b = Budget(month, plan_s, row.extra_s, row.used_s)
-        if b.used_s >= b.limit_s:
-            raise MinutesUsed(b)
-        row.used_s += seconds
-        row.updated_at = timezone.now()
-        row.save(update_fields=["used_s", "updated_at"])
-    return Reservation(owner.pk, month, seconds, plan_s)
+        refused = b.used_s >= b.limit_s
+        if not refused:
+            row.used_s += seconds
+            row.updated_at = now
+            row.save(update_fields=["used_s", "updated_at"])
+            event = AiUsageEvent.objects.create(owner=owner, month=month, actor_kind=actor_kind, member_id=member_id,
+                                                kind=kind, seconds=seconds, status=AiUsageEvent.Status.PENDING,
+                                                created_at=now)
+    if refused:  # outside the transaction, so a release above is kept
+        raise MinutesUsed(b)
+    return Reservation(owner.pk, month, seconds, plan_s, event.pk)
 
 
-def settle(r: Reservation, charged: int, *, actor_kind: str, member_id: int | None, kind: str, provider: str,
-           status: str, error: str = "") -> int:
-    """Turn a reservation into the real charge (0 for a failed call) and log the call. Returns `left_s` after it."""
+def settle(r: Reservation, charged: int, *, provider: str, status: str, error: str = "") -> int:
+    """Turn a hold into the real charge (0 for a failed call) and its event into the real one. A hold already released
+    as abandoned (the call outlived STALE_PENDING) is charged in full now. Returns `left_s` after it."""
     charged = max(0, int(charged))
     with transaction.atomic():
         row = AiUsageMonth.objects.select_for_update().get(owner_id=r.owner_id, month=r.month)
-        row.used_s = max(0, row.used_s + charged - r.seconds)
+        event = AiUsageEvent.objects.select_for_update().filter(pk=r.event_id).first()
+        held = r.seconds if event is not None and event.status == AiUsageEvent.Status.PENDING else 0
+        row.used_s = max(0, row.used_s + charged - held)
         row.updated_at = timezone.now()
         row.save(update_fields=["used_s", "updated_at"])
-        AiUsageEvent.objects.create(
-            owner_id=r.owner_id, month=r.month, actor_kind=actor_kind, member_id=member_id, kind=kind,
-            seconds=charged, provider=provider[:16], status=status, error=error[:24],
-        )
+        if event is not None:
+            event.seconds, event.provider, event.status, event.error = charged, provider[:16], status, error[:24]
+            event.save(update_fields=["seconds", "provider", "status", "error"])
         used, extra = row.used_s, row.extra_s
     return Budget(r.month, r.plan_s, extra, used).left_s
 
@@ -210,13 +250,31 @@ def month_counts(month: date) -> dict[int, dict[str, int]]:
 @dataclass
 class CleanupResult:
     events: int = 0
+    released: int = 0
 
     def summary(self) -> str:
-        return f"{self.events} AI voice usage rows past 13 months deleted"
+        return (f"{self.events} AI voice usage rows past 13 months deleted, "
+                f"{self.released} holds of unfinished calls released")
+
+
+def release_stale(now: datetime | None = None) -> int:
+    """Every company's holds of calls that never settled (wave 9 finding 13), each month row under its own lock."""
+    now = now or timezone.now()
+    keys = set(AiUsageEvent.objects.filter(status=AiUsageEvent.Status.PENDING, created_at__lt=now - STALE_PENDING)
+               .values_list("owner_id", "month"))
+    released = 0
+    for owner_id, month in sorted(keys):
+        with transaction.atomic():
+            row = AiUsageMonth.objects.select_for_update().filter(owner_id=owner_id, month=month).first()
+            if row is not None:
+                released += _release_stale(row, now)
+    return released
 
 
 def prune(now: datetime | None = None) -> CleanupResult:
-    """Hourly: `AiUsageEvent` rows older than 13 months (§12). Month totals stay (a few numbers per company)."""
-    cutoff = (now or timezone.now()) - timedelta(days=EVENT_KEEP_DAYS)
-    deleted, _ = AiUsageEvent.objects.filter(created_at__lt=cutoff).delete()
-    return CleanupResult(deleted)
+    """Hourly: release stale holds, then delete `AiUsageEvent` rows older than 13 months (§12). Month totals stay (a
+    few numbers per company)."""
+    now = now or timezone.now()
+    released = release_stale(now)
+    deleted, _ = AiUsageEvent.objects.filter(created_at__lt=now - timedelta(days=EVENT_KEEP_DAYS)).delete()
+    return CleanupResult(deleted, released)

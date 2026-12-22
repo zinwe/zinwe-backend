@@ -26,7 +26,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from z_auth.entitlements import entitlements_for
+from z_auth.entitlements import Entitlements, entitlements_for, entitlements_for_many
 from z_auth.models import User
 
 from . import ledger, providers
@@ -41,10 +41,11 @@ def parse_month(value: str) -> date | None:
     return date(int(match.group(1)), int(match.group(2)), 1) if match else None
 
 
-def row_json(owner: User, month: date, row: AiUsageMonth | None, counts: dict[str, int] | None) -> dict[str, Any]:
+def row_json(owner: User, month: date, row: AiUsageMonth | None, counts: dict[str, int] | None,
+             ent: Entitlements | None = None) -> dict[str, Any]:
     from z_apps.services import company_name
 
-    ent = entitlements_for(owner)
+    ent = ent or entitlements_for(owner)
     extra = row.extra_s if row is not None else 0
     return {
         "owner_id": owner.pk,
@@ -69,11 +70,18 @@ class StaffAiVoiceView(APIView):
             return Response({"month": ["Use a month like 2026-12."]}, status=status.HTTP_400_BAD_REQUEST)
         counts = ledger.month_counts(month)
         rows = {r.owner_id: r for r in AiUsageMonth.objects.filter(month=month)}
-        owner_ids = set(rows) | set(counts)
-        owners = User.objects.filter(pk__in=owner_ids).select_related("owned_company")
-        results = [row_json(o, month, rows.get(o.pk), counts.get(o.pk)) for o in owners]
-        results.sort(key=lambda x: (-x["used_s"], -x["calls"], x["owner_id"]))
-        return Response({"month": f"{month:%Y-%m}", "results": results[:MAX_ROWS]})
+
+        def order(owner_id: int) -> tuple[int, int, int]:
+            row = rows.get(owner_id)
+            return (-(row.used_s if row is not None else 0), -counts.get(owner_id, {}).get("calls", 0), owner_id)
+
+        # Cut to MAX_ROWS before building any row, then plans in one go (wave 9 finding 7): a fixed number of queries
+        # however many companies used AI voice, not ~3 per company.
+        owner_ids = sorted(set(rows) | set(counts), key=order)[:MAX_ROWS]
+        owners = {o.pk: o for o in User.objects.filter(pk__in=owner_ids).select_related("owned_company")}
+        plans = entitlements_for_many([owners[i] for i in owner_ids if i in owners])
+        results = [row_json(owners[i], month, rows.get(i), counts.get(i), plans[i]) for i in owner_ids if i in owners]
+        return Response({"month": f"{month:%Y-%m}", "results": results})
 
 
 class ExtraSerializer(serializers.Serializer):

@@ -194,6 +194,30 @@ def entitlements_for(user: User) -> Entitlements:
     return _from_plan(_free_plan(), on_active_plan=False)
 
 
+def entitlements_for_many(users: list[User]) -> dict[int, Entitlements]:
+    """`entitlements_for` for many accounts in two queries (staff lists, wave 9 finding 7): each one's newest
+    subscription (expired first if its time is up, as `current_subscription`), the free plan once."""
+    from .billing import expire_if_due
+
+    newest: dict[int, Subscription] = {}
+    for subscription in (Subscription.objects.select_related("plan").filter(owner_id__in=[u.pk for u in users])
+                         .order_by("owner_id", "-created_at", "-id")):
+        newest.setdefault(subscription.owner_id, subscription)
+    free: list[Plan | None] = []
+    out: dict[int, Entitlements] = {}
+    for user in users:
+        subscription = newest.get(user.pk)
+        if subscription is not None:
+            subscription = expire_if_due(subscription)
+        if subscription is not None and subscription.status == Subscription.Status.ACTIVE:
+            out[user.pk] = _from_plan(subscription.plan, on_active_plan=True)
+            continue
+        if not free:
+            free.append(_free_plan())
+        out[user.pk] = _from_plan(free[0], on_active_plan=False)
+    return out
+
+
 def devices_used(user: User) -> int:
     """PCs counted against the plan's limit: the owner's enrolled, not-removed devices."""
     Device = apps.get_model("z_devices", "Device")

@@ -1,10 +1,18 @@
 """
 v1.9 voice routes (specs/v19.md §8.2, §8.5; BE-09, VOICE-02).
 
-- `POST /api/voice/transcribe/` (T·D·M, throttle `voice` 60/hour per person): raw Opus audio (`audio/webm` or
-  `audio/ogg`), `X-Zinwe-Duration-Ms`, `?lang=hi-IN,en-IN` -> `{text, lang, seconds_charged, left_s}`. At most 2 MB and
-  60 s. `Content-Length` is checked before the body is read; the body is read once from the stream, never through
-  `request.FILES` / `request.data`; the bytes go to the provider and are dropped (S9).
+- `POST /api/voice/transcribe/` (T·D·M, throttle `voice` 60/hour per person: a member's PC and phone share one
+  bucket, `VoiceThrottle`): raw Opus audio (`audio/webm` or `audio/ogg`), `X-Zinwe-Duration-Ms`, `?lang=hi-IN,en-IN`
+  -> `{text, lang, seconds_charged, left_s}`. At most 2 MB and 60 s. The view refuses on the declared
+  `Content-Length` before it reads the stream, reads it once, never through `request.FILES` / `request.data`; the
+  bytes go to the provider and are dropped (S9).
+  Under ASGI, Django's handler has already read the whole body into a `SpooledTemporaryFile` before any view runs
+  (in memory up to `FILE_UPLOAD_MAX_MEMORY_SIZE`, 2.5 MB; above that, a temp file on disk). So "audio stays in
+  memory" for a body over 2.5 MB holds only with nginx's `location = /api/voice/transcribe/ { client_max_body_size
+  2m; client_body_buffer_size 2m; }` (specs/v19.md §13) in front: that location must be live before
+  `ZINWE_AI_VOICE_ENABLED` is switched on in any flavour (wave 9 finding 11).
+- A PC without a member gets 403 `no_member` (§8.2) on every route here; a plan with 0 AI voice minutes and no extra
+  minutes is "AI voice off" (403 `ai_voice_off`, usage `enabled: false`), not "minutes used" (wave 9 findings 3/12).
 - `GET /api/voice/usage/` (T·D·M): the owner's month (`used_s`, `limit_s`, `extra_s`, `left_s`, `resets_at`,
   `by_person`), a member's / PC's `{left_s, resets_at, enabled}`.
 - `GET` / `PATCH /api/voice/settings/` (the owner's Token only): `{"members_enabled": bool}`.
@@ -25,13 +33,12 @@ from rest_framework.authentication import TokenAuthentication
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.request import Request
 from rest_framework.response import Response
-from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from z_apps.actor import Actor, actor
 from z_apps.authentication import IsMemberActor, MemberScopedThrottle, MemberTokenAuthentication
 from z_apps.consent import ConsentGate
-from z_devices.authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsOwner
+from z_devices.authentication import DeviceTokenAuthentication, IsOwner
 
 from . import ledger, providers
 from .models import AiUsageEvent
@@ -72,16 +79,58 @@ def actor_kind(who: Actor) -> str:
     raise PermissionDenied("Unknown caller.")
 
 
-def voice_on(who: Actor) -> bool:
-    """Cloud voice can run for this caller now: the master switch (`ZINWE_AI_VOICE_ENABLED`), a provider, and, for a
-    member or PC, the owner's "AI voice for members" switch. Minutes are the ledger's question, not this one."""
+NO_MEMBER = "This PC isn't linked to a member."
+
+
+def off_reason(who: Actor, b: ledger.Budget | None = None) -> str | None:
+    """Why cloud voice can't run for this caller now, or None when it can: `switch` (the master switch
+    `ZINWE_AI_VOICE_ENABLED` or no provider), `members` (a member or PC while the owner's "AI voice for members" is
+    off), `plan` (the plan has 0 AI voice minutes and staff gave no extra this month: "off on the plan", §8.4, not
+    "used"). Minutes left are the ledger's question, not this one."""
     if not getattr(settings, "ZINWE_AI_VOICE_ENABLED", False) or providers.get() is None:
-        return False
-    if who.kind == "owner":
-        return True
+        return "switch"
     if who.kind in ("member", "device"):
-        return ledger.members_enabled(who.owner)
-    raise PermissionDenied("Unknown caller.")
+        if not ledger.members_enabled(who.owner):
+            return "members"
+    elif who.kind != "owner":
+        raise PermissionDenied("Unknown caller.")
+    if (b or ledger.budget(who.owner)).limit_s <= 0:
+        return "plan"
+    return None
+
+
+def voice_on(who: Actor, b: ledger.Budget | None = None) -> bool:
+    return off_reason(who, b) is None
+
+
+def _off(who: Actor, reason: str) -> Response:
+    body: dict[str, Any] = {"code": "ai_voice_off", "detail": OFF}
+    if reason == "plan" and who.kind == "owner":
+        body["upgrade_url"] = ledger.UPGRADE_URL  # the owner can change the plan; members can't
+    return _no_store(Response(body, status=status.HTTP_403_FORBIDDEN))
+
+
+class VoiceThrottle(MemberScopedThrottle):
+    """
+    The `voice` / `voice_usage` scopes per PERSON (§8.2), not per credential (wave 9 finding 14): a member's PC
+    (`Device`) and their phone / member web (`MemberSession`) share `member-<id>`, so a member with a PC and a phone
+    gets 60 an hour, not 120; the owner is `owner-<id>`. Anything else (never reached past the permissions) falls back
+    to the client IP. A `MemberScopedThrottle` (same `member-<id>` key for a member session), so the auth sweep's
+    member-throttle rule holds.
+    """
+
+    def get_cache_key(self, request: Request, view: Any) -> str | None:
+        try:
+            who = actor(request)
+        except PermissionDenied:
+            who = None
+        if who is not None and who.kind == "owner":
+            ident = f"owner-{who.owner.pk}"
+        elif who is not None and who.member_id is not None:
+            ident = f"member-{who.member_id}"
+        else:
+            ident = self.get_ident(request)
+        return self.cache_format % {"scope": self.scope, "ident": ident}
 
 
 class _VoiceView(APIView):
@@ -89,16 +138,18 @@ class _VoiceView(APIView):
 
     authentication_classes = [TokenAuthentication, DeviceTokenAuthentication, MemberTokenAuthentication]
     permission_classes = [IsOwner | IsMemberActor, ConsentGate]
+    throttle_classes = [VoiceThrottle]
 
-    def get_throttles(self):  # type: ignore[no-untyped-def]
-        kind = actor(self.request).kind
-        if kind == "member":
-            return [MemberScopedThrottle()]
-        if kind == "device":
-            return [DeviceScopedThrottle()]
-        if kind == "owner":
-            return [ScopedRateThrottle()]
-        raise PermissionDenied("Unknown caller.")
+    def check_permissions(self, request: Request) -> None:
+        """§8.2: a PC without a member is 403 `no_member` (wave 9 finding 5), not the shared permission's generic 403.
+        Here and not in `IsMemberActor`, so the other T·D·M routes keep their answers."""
+        try:
+            who = actor(request)
+        except PermissionDenied:
+            who = None  # anonymous or unknown: the permissions below answer it
+        if who is not None and who.kind == "device" and who.member is None:
+            raise PermissionDenied({"code": "no_member", "detail": NO_MEMBER})
+        super().check_permissions(request)
 
 
 def _langs(raw: str) -> list[str] | None:
@@ -140,8 +191,9 @@ class TranscribeView(_VoiceView):
         who = actor(request)
         kind = actor_kind(who)
         member_id = who.member_id if who.kind != "owner" else None
-        if not voice_on(who):
-            return _error("ai_voice_off", OFF, status.HTTP_403_FORBIDDEN)
+        reason = off_reason(who)
+        if reason is not None:
+            return _off(who, reason)
         mime = (request.META.get("CONTENT_TYPE") or "").split(";")[0].strip().lower()
         if mime not in AUDIO_MAGIC:
             return _error("bad_audio", BAD_AUDIO, status.HTTP_400_BAD_REQUEST)
@@ -167,7 +219,9 @@ class TranscribeView(_VoiceView):
         if provider is None:  # switched off between the check above and here
             return _error("ai_voice_off", OFF, status.HTTP_403_FORBIDDEN)
         try:
-            held = ledger.reserve(who.owner, ledger.charge_seconds(None, duration_ms))
+            # Hold the longest clip, never the client's own header (wave 9 findings 2/9); settle charges the real time.
+            held = ledger.reserve(who.owner, ledger.MAX_CLIP_SECONDS, actor_kind=kind, member_id=member_id,
+                                  kind=AiUsageEvent.Kind.TRANSCRIBE)
         except ledger.MinutesUsed as used:
             ledger.log_refused(who.owner, actor_kind=kind, member_id=member_id, kind=AiUsageEvent.Kind.TRANSCRIBE)
             return _no_store(Response(ledger.minutes_used_body(who.owner, used.budget, who.kind == "owner"),
@@ -175,15 +229,17 @@ class TranscribeView(_VoiceView):
         try:
             answer = _transcribe(provider, audio, mime, langs)
         except providers.ProviderError as exc:
-            ledger.settle(held, 0, actor_kind=kind, member_id=member_id, kind=AiUsageEvent.Kind.TRANSCRIBE,
-                          provider=provider.name, status=AiUsageEvent.Status.FAILED, error=exc.code)
+            ledger.settle(held, 0, provider=provider.name, status=AiUsageEvent.Status.FAILED, error=exc.code)
+            if exc.code == providers.TOO_LONG:
+                # The clip was longer than the provider's sync limit although the header said less (wave 9 finding
+                # 6): the user's answer is too_long, not "busy". Nothing charged.
+                return _error("too_long", TOO_LONG, status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
             logger.warning("voice transcribe failed: provider=%s code=%s", provider.name, exc.code)
             response = _error("ai_busy", BUSY, status.HTTP_503_SERVICE_UNAVAILABLE)
             response._has_been_logged = True  # type: ignore[attr-defined]  # the provider failed, not us
             return response
-        charged = ledger.charge_seconds(answer.seconds, duration_ms)
-        left = ledger.settle(held, charged, actor_kind=kind, member_id=member_id, kind=AiUsageEvent.Kind.TRANSCRIBE,
-                             provider=provider.name, status=AiUsageEvent.Status.OK)
+        charged = ledger.charge_seconds(answer.seconds, duration_ms, len(audio))
+        left = ledger.settle(held, charged, provider=provider.name, status=AiUsageEvent.Status.OK)
         return _no_store(Response({"text": answer.text, "lang": answer.lang or langs[0], "seconds_charged": charged,
                                    "left_s": left}))
 
@@ -198,12 +254,12 @@ class UsageView(_VoiceView):
         if who.kind == "owner":
             return _no_store(Response({
                 "month": f"{b.month:%Y-%m}", "used_s": b.used_s, "limit_s": b.limit_s, "extra_s": b.extra_s,
-                "left_s": b.left_s, "resets_at": resets, "enabled": voice_on(who),
+                "left_s": b.left_s, "resets_at": resets, "enabled": voice_on(who, b),
                 "members_enabled": ledger.members_enabled(who.owner),
                 "by_person": ledger.by_person(who.owner, b.month),
             }))
         if who.kind in ("member", "device"):
-            return _no_store(Response({"left_s": b.left_s, "resets_at": resets, "enabled": voice_on(who)}))
+            return _no_store(Response({"left_s": b.left_s, "resets_at": resets, "enabled": voice_on(who, b)}))
         raise PermissionDenied("Unknown caller.")
 
 

@@ -19,11 +19,15 @@ import re
 import threading
 from typing import Any
 
-from .base import ProviderError, Transcript
+from .base import TOO_LONG, ProviderError, Transcript
 
 SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 TIMEOUT_SECONDS = 15
 _DURATION = re.compile(r"^(\d+(?:\.\d+)?)s$")
+# Google's INVALID_ARGUMENT words for audio over the sync recognize limit ("Audio can be of a maximum of 60 seconds.",
+# "Sync input too long", "... exceeds ... duration"). Matched in memory only; the message itself is never kept.
+_TOO_LONG_WORDS = re.compile(r"too long|maximum of \d+ seconds|longer than|exceed\w*\b.*\b(duration|length|seconds)"
+                             r"|(duration|length)\b.*\bexceed", re.IGNORECASE)
 
 
 def endpoint(project: str, location: str) -> str:
@@ -126,10 +130,14 @@ class GoogleTranscriber:
 
 
 def _error_code(response: Any) -> str:
-    """`http_<status>`, or Google's status word ("resource_exhausted") when the error body has one."""
+    """`http_<status>`, or Google's status word ("resource_exhausted") when the error body has one; `too_long` when an
+    INVALID_ARGUMENT says the audio is over the sync limit (wave 9 finding 6)."""
     try:
         error = response.json().get("error")
         word = str(error.get("status") or "") if isinstance(error, dict) else ""
+        message = str(error.get("message") or "") if isinstance(error, dict) else ""
     except Exception:  # noqa: BLE001
-        word = ""
+        word, message = "", ""
+    if word.upper() == "INVALID_ARGUMENT" and _TOO_LONG_WORDS.search(message):
+        return TOO_LONG
     return word.lower()[:24] if word else f"http_{response.status_code}"

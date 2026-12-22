@@ -21,6 +21,11 @@ class Transcript:
     lang: str = ""
 
 
+# The one provider error that is the caller's, not the provider's: the clip is longer than the provider takes in one
+# call although the client's header said less (wave 9 finding 6). The view answers 413 `too_long`, nothing charged.
+TOO_LONG = "too_long"
+
+
 class ProviderError(Exception):
     """The provider failed (network, timeout, quota, a 5xx, a bad answer). 503 `ai_busy`; nothing is charged."""
 

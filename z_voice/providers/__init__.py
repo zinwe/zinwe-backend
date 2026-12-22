@@ -14,11 +14,11 @@ from dataclasses import dataclass
 
 from django.conf import settings
 
-from .base import ProviderError, Transcriber, Transcript
+from .base import TOO_LONG, ProviderError, Transcriber, Transcript
 
 logger = logging.getLogger("zinwe.voice")
 
-__all__ = ["ProviderError", "Transcriber", "Transcript", "Status", "get", "status"]
+__all__ = ["TOO_LONG", "ProviderError", "Transcriber", "Transcript", "Status", "get", "status"]
 
 _google: dict[tuple[str, str, str, str], Transcriber] = {}
 _fake_warned: list[bool] = []

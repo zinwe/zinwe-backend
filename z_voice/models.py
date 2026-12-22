@@ -45,6 +45,9 @@ class AiUsageEvent(models.Model):
         OK = "ok", "OK"
         FAILED = "failed", "Failed"
         REFUSED = "refused", "Refused"
+        # Wave 9 finding 13: the hold `ledger.reserve` writes before the provider call; `settle` turns it into ok /
+        # failed, or `ledger.release_stale` into failed / "abandoned" when the call never finished.
+        PENDING = "pending", "In progress"
 
     class ActorKind(models.TextChoices):
         OWNER = "owner", "Owner"
