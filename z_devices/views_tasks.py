@@ -103,6 +103,27 @@ def _refused(exc: TaskRefused) -> Response:
     return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
 
 
+def _clock_skew(exc: TaskRefused) -> Response:
+    """tasks C37 (wave 9 finding 10): a PC clock more than a day ahead; `server_time` lets the client see how far."""
+    from django.utils import timezone
+
+    return Response({exc.field: [exc.message], "code": "clock_skew", "server_time": timezone.now().isoformat()},
+                    status=status.HTTP_400_BAD_REQUEST)
+
+
+def _query_clock(request: Request) -> tuple[Any, Response | None]:
+    """`?client_updated_at=` on a DELETE (tasks C37: a PC's clock; a DELETE carries no body). Absent = None."""
+    from rest_framework import serializers
+
+    raw = request.query_params.get("client_updated_at")
+    if raw in (None, ""):
+        return None, None
+    try:
+        return serializers.DateTimeField().to_internal_value(raw), None
+    except serializers.ValidationError as exc:
+        return None, Response({"client_updated_at": exc.detail}, status=status.HTTP_400_BAD_REQUEST)
+
+
 def _forbidden(exc: TaskForbidden) -> Response:
     body = {"detail": exc.detail}
     if exc.code:
@@ -232,8 +253,9 @@ class TaskView(_TasksView):
     PATCH /api/tasks/<id>/ -- {title?, note?, due?, priority?, checklist?, repeat?, in_order?, mode?, if_rev?} -> Task
       (owner: assigned tasks; member: their own personal task; 409 conflict when `if_rev` is stale). A PC (Device) may
       add `client_updated_at` (tasks C37): an edit older than the task's stored one answers 200 with the task as it is
-      and writes nothing (last write wins, as the legacy to-do PUT).
-    DELETE /api/tasks/<id>/ -> 204 (a member's own personal task; assigned -> 403 "Cancel it instead.").
+      and writes nothing (last write wins, as the legacy to-do PUT); one more than a day ahead -> 400 `clock_skew`.
+    DELETE /api/tasks/<id>/[?client_updated_at=] -> 204 (a member's own personal task; assigned -> 403 "Cancel it
+      instead."). A PC's `client_updated_at` dates the delete on its own clock (C37).
     """
 
     def get(self, request: Request, task_id: int) -> Response:
@@ -252,6 +274,8 @@ class TaskView(_TasksView):
         client_updated_at = data.pop("client_updated_at", None)
         try:
             task = task_service.edit(self.caller, task_id, data, if_rev=if_rev, client_updated_at=client_updated_at)
+        except task_service.ClockSkew as exc:
+            return _clock_skew(exc)
         except TaskRefused as exc:
             return _refused(exc)
         except TaskForbidden as exc:
@@ -263,8 +287,11 @@ class TaskView(_TasksView):
         return Response(task_json(request, self.caller, task))
 
     def delete(self, request: Request, task_id: int) -> Response:
+        clock, bad = _query_clock(request)
+        if bad is not None:
+            return bad
         try:
-            task_service.delete(self.caller, task_id)
+            task_service.delete(self.caller, task_id, client_updated_at=clock)
         except TaskForbidden as exc:
             return _forbidden(exc)
         except TaskNotFound:
@@ -291,7 +318,7 @@ class TaskActionV2View(_TasksView):
             task = task_service.act(
                 self.caller, task_id, data["action"], note=data["note"], step_id=data["step_id"],
                 step_done=data["step_done"], member_id=data["member_id"], from_member_id=data["from_member_id"],
-                due_at=due_at, undo_of=data["undo_of"],
+                due_at=due_at, undo_of=data["undo_of"], client_updated_at=data["client_updated_at"],
             )
         except TaskRefused as exc:
             return _refused(exc)
@@ -346,7 +373,8 @@ class TaskAttachmentsView(_TasksView):
         serializer = TaskAttachSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
-            task = task_service.attach(self.caller, task_id, serializer.validated_data["file_id"])
+            task = task_service.attach(self.caller, task_id, serializer.validated_data["file_id"],
+                                       client_updated_at=serializer.validated_data["client_updated_at"])
         except TaskRefused as exc:
             return _refused(exc)
         except TaskForbidden as exc:
@@ -360,8 +388,11 @@ class TaskAttachmentView(_TasksView):
     """DELETE /api/tasks/<id>/attachments/<file_id>/ -> Task: the file leaves the task and stops being shared (D5)."""
 
     def delete(self, request: Request, task_id: int, file_id: Any) -> Response:
+        clock, bad = _query_clock(request)
+        if bad is not None:
+            return bad
         try:
-            task = task_service.detach(self.caller, task_id, file_id)
+            task = task_service.detach(self.caller, task_id, file_id, client_updated_at=clock)
         except TaskForbidden as exc:
             return _forbidden(exc)
         except TaskNotFound:

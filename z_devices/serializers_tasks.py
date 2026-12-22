@@ -235,6 +235,7 @@ class TaskAttachSerializer(serializers.Serializer):
     """POST /api/tasks/<id>/attachments/ (contract 6.6): a file the caller registered and hasn't attached yet."""
 
     file_id = serializers.CharField(max_length=64)
+    client_updated_at = serializers.DateTimeField(required=False, allow_null=True, default=None)  # C37, PCs only
 
 
 class TaskActionV2Serializer(serializers.Serializer):
@@ -248,3 +249,6 @@ class TaskActionV2Serializer(serializers.Serializer):
     from_member_id = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
     due = DueSerializer(required=False, allow_null=True, default=None)
     undo_of = serializers.IntegerField(required=False, allow_null=True, default=None)
+    # tasks C37 (wave 9 findings 1/8): a PC's own clock for an action on its personal task, so the PC's later PATCH is
+    # compared on one clock. It dates the action only (never refuses it). Owner and member sessions: ignored.
+    client_updated_at = serializers.DateTimeField(required=False, allow_null=True, default=None)

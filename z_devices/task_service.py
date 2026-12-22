@@ -645,8 +645,9 @@ def create(actor: Actor, *, legacy: bool = False, attachment_ids: Any = None, **
         task, created = _create(actor, legacy=legacy, **fields)
         if not created:
             return task, False
+        stamp = lww_stamp(actor, fields.get("client_updated_at"))  # tasks C37: the files keep the PC's clock too
         for file_id in ids:
-            _attach(actor, task, file_id)
+            _attach(actor, task, file_id, stamp=stamp)
         task_events.upsert(task.pk, "created", actor)
     if ids:
         task = get_task(actor, task.pk, legacy) or task
@@ -744,6 +745,36 @@ def lww_stamp(actor: Actor, client_updated_at: datetime | None, now: datetime | 
     return todo_move.when(client_updated_at, now)
 
 
+def pc_clock(stored: datetime | None, stamp: datetime | None, now: datetime) -> datetime:
+    """
+    The `client_updated_at` a write leaves on a personal task (tasks C37, wave 9 findings 1/8). Without a PC stamp:
+    server time, as before. With one (a Device's action, file or delete): the PC's own clock, never moved back, so the
+    PC's later PATCH (its clock again) is compared on one clock with its own tick, done, file or delete. A server-time
+    write from another device can still sit ahead of a slow PC clock (L16, accepted).
+    """
+    if stamp is None:
+        return now
+    return stamp if stored is None or stamp > stored else stored
+
+
+def far_ahead(actor: Actor, client_updated_at: datetime | None, now: datetime | None = None) -> bool:
+    """A Device PATCH whose clock is beyond FUTURE_SLACK (wave 9 finding 10): refused with 400 `clock_skew`, because
+    counting it as "now" would let every replay of the same queued edit win again (each replay gets a later now)."""
+    from . import todo_move
+
+    if client_updated_at is None or actor.is_owner or actor.device is None:
+        return False
+    return client_updated_at > (now or timezone.now()) + todo_move.FUTURE_SLACK
+
+
+class ClockSkew(TaskRefused):
+    """400 `clock_skew` on `client_updated_at` (+ `server_time`): the PC's clock runs more than a day ahead."""
+
+    def __init__(self) -> None:
+        super().__init__("This PC's clock is more than a day ahead. Fix the clock, or send the edit without "
+                         "client_updated_at.", field="client_updated_at")
+
+
 def _create_personal(actor: Actor, *, title: Any, who: Any, note: Any, due: Any, priority: str, checklist: Any,
                      mode: Any, in_order: Any, repeat: Any, source: Any, created_via: Any,
                      client_id: Any, client_updated_at: datetime | None = None) -> tuple[Task, bool]:
@@ -825,6 +856,8 @@ def edit(actor: Actor, task_id: int, data: dict[str, Any], *, if_rev: int | None
     """PATCH; `_edit` has the rules. D7: `task.upsert` (reason `edited`) in the same transaction when it changed. An
     edit that changes the task's people sends `people_changed` with the added ids instead (DECISIONS L67), so only the
     added people get "New task". `client_updated_at`: tasks C37, a PC's clock (`lww_stamp`)."""
+    if far_ahead(actor, client_updated_at):
+        raise ClockSkew()
     with transaction.atomic():
         before = task_events.rev_of(task_id)
         people_before = task_events.people_ids(task_id)
@@ -939,19 +972,21 @@ def _edit_personal(actor: Actor, task_id: int, changes: dict[str, Any], stamp: d
 # --- Actions ----------------------------------------------------------------------------------------------------
 
 
-def act(actor: Actor, task_id: int, action: str, *, legacy: bool = False, **options: Any) -> Task:
+def act(actor: Actor, task_id: int, action: str, *, legacy: bool = False,
+        client_updated_at: datetime | None = None, **options: Any) -> Task:
     """
     POST tasks/<id>/action/; `_act` has the rules. D7, in the same transaction: `task.upsert` when the Task JSON changed
     (reason `action:<word>`, `undone`, `due_moved`, `reassigned`, contract 8), `task.upsert` (reason `created`) for a
     repeat copy an approve made; `task.removed` for people an any-mode take or a reassign took off, and for the repeat
     copy an undone approve deleted, comes from `task_gone.record`. (An approve makes a copy only when the task has none
-    yet, `work_tasks.owner_action`, so no older copy changes with it.)
+    yet, `work_tasks.owner_action`, so no older copy changes with it.) `client_updated_at`: a PC's clock for its
+    personal task (tasks C37, `pc_clock`); it never refuses the action, it only dates it.
     """
     with transaction.atomic():
         before = task_events.rev_of(task_id)
         since = TaskActivity.objects.filter(task_id=task_id).order_by("-id").values_list("id", flat=True).first() or 0
         copies = set(Task.objects.filter(repeat_of_id=task_id).values_list("pk", flat=True))
-        task = _act(actor, task_id, action, legacy=legacy, **options)
+        task = _act(actor, task_id, action, legacy=legacy, stamp=lww_stamp(actor, client_updated_at), **options)
         words = TaskActivity.objects.filter(task_id=task_id, pk__gt=since).order_by("id").values_list("action",
                                                                                                          flat=True)
         task_events.upsert(task_id, task_events.reason_for(action, list(words)), actor, rev_before=before)
@@ -973,6 +1008,7 @@ def _act(
     from_member_id: int | None = None,
     due_at: datetime | None = None,
     undo_of: int | None = None,
+    stamp: datetime | None = None,
 ) -> Task:
     """
     POST tasks/<id>/action/. Owner: approve, reopen, cancel, restore, nudge, reply, reassign, move_due, undo (assigned
@@ -991,7 +1027,7 @@ def _act(
     elif actor.member is None:
         raise TaskNotFound()
     elif task.kind == K.PERSONAL:
-        _personal_action(actor.member, task, action, note, step_id, step_done, undo_of)
+        _personal_action(actor.member, task, action, note, step_id, step_done, undo_of, stamp)
     else:
         if action not in work_tasks.MEMBER_ACTIONS:
             raise TaskRefused("That isn't something you can do to a task.")
@@ -1001,7 +1037,7 @@ def _act(
 
 @transaction.atomic
 def _personal_action(member: Member, task: Task, action: str, note: str, step_id: int | None,
-                     step_done: bool | None, undo_of: int | None) -> None:
+                     step_done: bool | None, undo_of: int | None, stamp: datetime | None = None) -> None:
     """
     A personal task (contract 6.4): todo -> (progress when a step is ticked) -> done. Done (and the tick of the last
     step) is undoable for 5 minutes by the member; after that it is locked for good (D1, "own to-dos included").
@@ -1012,7 +1048,8 @@ def _personal_action(member: Member, task: Task, action: str, note: str, step_id
     now = timezone.now()
     note = (note or "").strip()
     email = member.email
-    task.client_updated_at = now  # X-18 (saved with the task by every write below)
+    # X-18 (saved with the task by every write below); a PC's own clock when it sent one (tasks C37).
+    task.client_updated_at = pc_clock(task.client_updated_at, stamp, now)
     if action == "undo":
         undone = task_undo.undo(task, BY_MEMBER, member, undo_of, now)
         transaction.on_commit(lambda: track("task.undone", {"by": "member", "action": undone.action, "kind": "personal"},
@@ -1106,7 +1143,7 @@ def _personal_tick(task: Task, people: list[TaskPerson], steps: list[TaskStep], 
 
 
 @transaction.atomic
-def delete(actor: Actor, task_id: int) -> None:
+def delete(actor: Actor, task_id: int, client_updated_at: datetime | None = None) -> None:
     """
     DELETE a task (contract 7): a member's own personal task only (soft delete, the tombstone stays for syncs). Its words
     go, as a to-do's do (member_todos.py): title, note, due and steps are erased. Assigned tasks: cancel instead (403).
@@ -1119,7 +1156,7 @@ def delete(actor: Actor, task_id: int) -> None:
     task = Task.objects.select_for_update().get(pk=task.pk)
     now = timezone.now()
     task.deleted_at = now
-    task.client_updated_at = now
+    task.client_updated_at = pc_clock(task.client_updated_at, lww_stamp(actor, client_updated_at), now)
     task.title, task.note = "", ""
     task_due.set_pair(task, None, None)
     task.save()
@@ -1169,7 +1206,7 @@ def _usable_files(qs: QuerySet, now: datetime) -> QuerySet:
     )
 
 
-def _attach(actor: Actor, task: Task, file_id: Any) -> Any:
+def _attach(actor: Actor, task: Task, file_id: Any, stamp: datetime | None = None) -> Any:
     """Claim the caller's own unattached registration and put it on the task (inside the caller's transaction)."""
     from z_chat import files
 
@@ -1193,22 +1230,23 @@ def _attach(actor: Actor, task: Task, file_id: Any) -> Any:
         raise TaskRefused(files.NOT_FOUND, field="file_id")
     work_tasks._log(locked, actor.by, "file_added", f.name, at=now, member=actor.member)
     if locked.kind == K.PERSONAL:
-        locked.client_updated_at = now  # X-18: an old agent sees the change at its next to-do sync
+        # X-18: an old agent sees the change at its next to-do sync; a PC's own clock when it sent one (C37).
+        locked.client_updated_at = pc_clock(locked.client_updated_at, stamp, now)
     locked.save()  # rev + 1: `attachments` is in the Task JSON
     return f
 
 
-def attach(actor: Actor, task_id: int, file_id: Any) -> Task:
+def attach(actor: Actor, task_id: int, file_id: Any, client_updated_at: datetime | None = None) -> Task:
     """POST tasks/<id>/attachments/ {file_id} -> the task (D7: `task.upsert` reason `file_added`)."""
     _files_allowed(actor)
     with transaction.atomic():
         task = _file_task(actor, task_id)
-        _attach(actor, task, file_id)
+        _attach(actor, task, file_id, stamp=lww_stamp(actor, client_updated_at))
         task_events.upsert(task.pk, "file_added", actor)
     return _require(actor, task_id, legacy=False)
 
 
-def detach(actor: Actor, task_id: int, file_id: Any) -> Task:
+def detach(actor: Actor, task_id: int, file_id: Any, client_updated_at: datetime | None = None) -> Task:
     """
     DELETE tasks/<id>/attachments/<file_id>/: the owner any file on their tasks, a member the files they added (a
     member session too, R4). The file leaves the task and stops being shared (`files.stop`); `file_removed` is logged.
@@ -1240,7 +1278,7 @@ def detach(actor: Actor, task_id: int, file_id: Any) -> Task:
         now = timezone.now()
         work_tasks._log(locked, actor.by, "file_removed", f.name, at=now, member=actor.member)
         if locked.kind == K.PERSONAL:
-            locked.client_updated_at = now
+            locked.client_updated_at = pc_clock(locked.client_updated_at, lww_stamp(actor, client_updated_at), now)
         locked.save()
         task_events.upsert(task.pk, "file_removed", actor)
     return _require(actor, task_id, legacy=False)

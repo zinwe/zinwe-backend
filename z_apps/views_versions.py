@@ -57,7 +57,9 @@ class AppVersionView(APIView):
             "store_url": rule.store_url if rule else "",
             "message": rule.message if rule else "",
             # tasks C37 (DECISIONS L74(2)): this server applies a PC's `client_updated_at` on PATCH / POST
-            # /api/tasks/ (last write wins), so the Windows app may drop its legacy to-do PUT and go PATCH-only.
+            # /api/tasks/ (last write wins; > 1 day ahead on PATCH = 400 clock_skew) and dates the PC's actions, file
+            # add / remove and DELETE (`?client_updated_at=`) on the same clock (wave 9 findings 1/8/10), so the
+            # Windows app may drop its legacy to-do PUT and go PATCH-only.
             "tasks_lww": True,
         })
         response["Cache-Control"] = "public, max-age=60"
