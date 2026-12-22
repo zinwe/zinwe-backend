@@ -113,21 +113,49 @@ PREF_LISTS = ("pins", "muted", "marked")
 
 def owner_prefs(owner: User) -> dict[str, list[str]]:
     """The owner's Chat list settings (pins in pin order, muted, marked as unread), kept on the server so every
-    browser shows the same list. A group pinned or muted through PATCH groups/<id>/ shows here too."""
+    browser shows the same list. For a group, its own `owner_pinned` / `owner_muted` flag decides (PATCH groups/<id>/
+    changes them): a stored `g<id>` whose flag is off drops out, a flag that is on adds the key (pins up to 3)."""
     stored = settings_for(owner).owner_prefs or {}
     out = {k: [x for x in stored.get(k, []) if isinstance(x, str) and PREF_KEY.match(x)] for k in PREF_LISTS}
     groups = Conversation.objects.filter(owner=owner, kind=GROUP).values_list("pk", "owner_pinned", "owner_muted")
-    live = set()
+    live, pinned_keys, muted_keys = set(), set(), set()
     for pk, pinned, muted in groups:
         key = f"g{pk}"
         live.add(key)
+        if pinned:
+            pinned_keys.add(key)
+        if muted:
+            muted_keys.add(key)
+    # A deleted group drops out; so does a group key whose own flag says otherwise (an older stale stored list).
+    out["pins"] = [x for x in out["pins"] if x.startswith("p") or x in pinned_keys]
+    out["muted"] = [x for x in out["muted"] if x.startswith("p") or x in muted_keys]
+    out["marked"] = [x for x in out["marked"] if x.startswith("p") or x in live]
+    for pk, pinned, muted in groups:
+        key = f"g{pk}"
         if pinned and key not in out["pins"] and len(out["pins"]) < MAX_PINS:
             out["pins"].append(key)
         if muted and key not in out["muted"]:
             out["muted"].append(key)
-    for k in PREF_LISTS:  # a deleted group drops out
-        out[k] = [x for x in out[k] if x.startswith("p") or x in live]
     return out
+
+
+def _sync_group_prefs(owner: User, group: Conversation) -> None:
+    """PATCH groups/<id>/ changed the group's `owner_pinned` / `owner_muted`: write the same into the stored list
+    (`ChatSettings.owner_prefs`), keeping the pin order and the 3-pin cap, so `GET /api/chat/prefs/` and `chat.prefs`
+    agree with the PATCH answer."""
+    row, _ = ChatSettings.objects.select_for_update().get_or_create(owner=owner)
+    stored = row.owner_prefs if isinstance(row.owner_prefs, dict) else {}
+    prefs = {k: [x for x in stored.get(k, []) if isinstance(x, str)] for k in PREF_LISTS}
+    key = f"g{group.pk}"
+    prefs["pins"] = [x for x in prefs["pins"] if x != key]
+    if group.owner_pinned and len(prefs["pins"]) < MAX_PINS:
+        prefs["pins"].append(key)
+    prefs["muted"] = [x for x in prefs["muted"] if x != key]
+    if group.owner_muted:
+        prefs["muted"].append(key)
+    if prefs != stored:
+        row.owner_prefs = prefs
+        row.save(update_fields=["owner_prefs", "updated_at"])
 
 
 @transaction.atomic
@@ -140,6 +168,7 @@ def save_owner_prefs(owner: User, data: dict[str, Any]) -> dict[str, list[str]]:
         clean[k] = list(dict.fromkeys(raw))
     if len(clean["pins"]) > MAX_PINS:
         raise ChatRefused(f"You can pin up to {MAX_PINS} chats.", field="pins")
+    before = owner_prefs(owner)
     row, _ = ChatSettings.objects.get_or_create(owner=owner)
     row.owner_prefs = clean
     row.save(update_fields=["owner_prefs", "updated_at"])
@@ -150,7 +179,10 @@ def save_owner_prefs(owner: User, data: dict[str, Any]) -> dict[str, list[str]]:
     groups.filter(pk__in=pinned).update(owner_pinned=True)
     groups.exclude(pk__in=muted).filter(owner_muted=True).update(owner_muted=False)
     groups.filter(pk__in=muted).update(owner_muted=True)
-    return owner_prefs(owner)
+    after = owner_prefs(owner)
+    if after != before:  # v1.8 G2: the owner's other browsers and the Business app follow (core C47 A1)
+        _live().chat_prefs(owner, after)
+    return after
 
 
 def chat_floor(owner: User, now: datetime | None = None) -> datetime | None:
@@ -260,6 +292,7 @@ def delete_group(owner: User, group: Conversation) -> None:
 def update_group(owner: User, group: Conversation, data: dict[str, Any]) -> Conversation:
     """PATCH groups/<id>/: name, icon, member_ids, announce (each change is a line in the chat), pinned, muted."""
     group = Conversation.objects.select_for_update().get(pk=group.pk, kind=GROUP)
+    prefs_before = owner_prefs(owner) if {"pinned", "muted"} & set(data) else None
     now = timezone.now()
     lines: list[str] = []
     fields: list[str] = []
@@ -314,9 +347,15 @@ def update_group(owner: User, group: Conversation, data: dict[str, Any]) -> Conv
     live = _live()
     if removed:
         live.chat_conversation_removed(group, removed, "removed")
-    # Pin / mute are the owner's own list flags (no event; core §3.7 "Later" G2); the rest changes the group's JSON.
+    # Pin / mute are the owner's own list flags: v1.8 G2 sends them as `chat.prefs` to the owner only (core C47 A1);
+    # the rest changes the group's JSON for everyone in it.
     if lines or set(fields) - {"owner_pinned", "owner_muted"}:
         live.chat_conversation_upsert(group_for_owner(owner, group.pk))
+    if {"owner_pinned", "owner_muted"} & set(fields):
+        _sync_group_prefs(owner, group)
+        prefs_after = owner_prefs(owner)
+        if prefs_after != prefs_before:
+            live.chat_prefs(owner, prefs_after)
     for i, text in enumerate(lines):
         system_line(group, text, now + timedelta(microseconds=i))
     return group_for_owner(owner, group.pk)  # type: ignore[return-value]
@@ -471,9 +510,12 @@ def member_left(member: Member) -> int:
     return n
 
 
+@transaction.atomic
 def set_member_flags(row: ConversationMember, data: dict[str, Any]) -> ConversationMember:
-    """PATCH <id>/ (device): pinned (at most 3), muted, unread (mark as unread)."""
+    """PATCH <id>/ (device): pinned (at most 3), muted, unread (mark as unread). v1.8 G2: when a flag really changed,
+    the member's other devices hear it live (`chat.conversation.upsert`, reason `flags`, their own subject only)."""
     fields = []
+    before = (row.pinned, row.muted, row.last_read_at)
     if "pinned" in data and bool(data["pinned"]) != row.pinned:
         if data["pinned"] and ConversationMember.objects.filter(member_id=row.member_id, pinned=True).count() >= MAX_PINS:
             raise ChatRefused("You can pin up to 3 chats.", field="pinned")
@@ -492,6 +534,8 @@ def set_member_flags(row: ConversationMember, data: dict[str, Any]) -> Conversat
             fields.append("last_read_at")
     if fields:
         row.save(update_fields=list(dict.fromkeys(fields)))
+    if (row.pinned, row.muted, row.last_read_at) != before:
+        _live().chat_member_flags(row.conversation, row)
     return row
 
 

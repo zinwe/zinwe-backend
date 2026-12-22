@@ -43,6 +43,9 @@ EVENT_TYPES = frozenset({
     "admin_chat.message.new", "admin_chat.message.updated", "admin_chat.message.deleted", "admin_chat.read",
     "task.upsert", "task.removed", "task.placed", "task.chat.message.new", "task.chat.read",
     "feed.changed",
+    # v1.8 (specs/v18.md §3.10, core C47 A1): G2 owner side. (G2 member side is `chat.conversation.upsert` with
+    # `reason: "flags"`; be-data adds G3 and `drive.changed` / `file.drive_job` with its Drive items.)
+    "chat.prefs",
 }) | CONTROL_TYPES
 # Names reserved for later releases (core §3.7 "Later", R1): no v1.7 code writes them.
 RESERVED_TYPES = frozenset({"todo.upsert", "todo.removed", "work.changed"})
