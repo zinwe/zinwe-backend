@@ -1,7 +1,7 @@
 """`/api/member/` (contract `member-api.md` §3): member sign-in and sessions (S1–S9). Later lanes add their rows."""
 from django.urls import path
 
-from . import views
+from . import views, views_today
 
 urlpatterns = [
     path("auth/code/", views.CodeRequestView.as_view(), name="member-auth-code"),
@@ -13,4 +13,6 @@ urlpatterns = [
     path("sessions/sign-out-all/", views.SignOutAllView.as_view(), name="member-sessions-sign-out-all"),
     path("sessions/<uuid:session_id>/", views.SessionView.as_view(), name="member-session"),
     path("consent/", views.ConsentView.as_view(), name="member-consent"),
+    # v1.8 BE-06 (member-api H1, specs/v18.md §3.11.1): the member's Home in one call.
+    path("today/", views_today.MemberTodayView.as_view(), name="member-today"),
 ]

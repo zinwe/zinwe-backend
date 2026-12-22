@@ -98,6 +98,8 @@ ROUTE_KINDS: dict[str, str] = {
     "api/tasks/<int:task_id>/attachments/<uuid:file_id>/": "T·D·M",
     # D9 (core C43): the chat link preview: owner Token, a PC with a member, a member session.
     "api/chat/preview/": "T·D·M",
+    # v1.8 BE-06 (member-api H1, specs/v18.md §3.13): the member's Home summary, a member session only.
+    "api/member/today/": "M",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.
@@ -184,6 +186,9 @@ DEVICE_OR_OWNER: set[str] = {
 # L25: the staff routes (`IsAdminUser`): the admin console and the analytics summary.
 STAFF_PREFIXES = ("api/admin/",)
 STAFF_PATHS: set[str] = {"api/analytics/summary/"}
+# v1.8 (member-api M1 A6, specs/v18.md §3.13): owner-only prefixes the Business app calls: the owner's `Token` gets in;
+# a session cookie, a staff account, a PC and a member never do (and the view has no SessionAuthentication at all).
+OWNER_TOKEN_PREFIXES = ("api/owner/",)
 
 MEMBER_KINDS = {"M", "M0", "T·D·M", "T·M"}
 MEMBER_ONLY_KINDS = {"M", "M0"}
@@ -195,7 +200,7 @@ MEMBER_OPENINGS = ("api/chat/preview/",)
 # X5 `GET /api/app/version/` is AllowAny and takes no credential at all (member-api §3).
 NO_CREDENTIAL = ("api/app/version/",)
 NEVER_MEMBER = ("api/devices/", "api/chat/", "api/admin/", "api/auth/", "api/support/", "api/payments/",
-                "api/analytics/", "api/marketing/", "admin/")
+                "api/analytics/", "api/marketing/", "admin/", *OWNER_TOKEN_PREFIXES)
 METHODS = ("get", "post", "put", "patch", "delete")
 
 
@@ -251,12 +256,16 @@ class Classes:
     device_or_owner: set[str]
     staff_prefixes: tuple[str, ...]
     staff_paths: set[str]
+    owner_token_prefixes: tuple[str, ...] = ()
 
     def is_staff(self, path: str) -> bool:
         return path.startswith(self.staff_prefixes) or path in self.staff_paths
 
+    def is_owner_token(self, path: str) -> bool:
+        return bool(self.owner_token_prefixes) and path.startswith(self.owner_token_prefixes)
 
-REAL_CLASSES = Classes(DEVICE_ONLY, DEVICE_OR_OWNER, STAFF_PREFIXES, STAFF_PATHS)
+
+REAL_CLASSES = Classes(DEVICE_ONLY, DEVICE_OR_OWNER, STAFF_PREFIXES, STAFF_PATHS, OWNER_TOKEN_PREFIXES)
 
 
 @dataclass
@@ -477,6 +486,9 @@ class Sweep:
                 self.problems.append(f"{route.path}: a staff view (IsAdminUser) outside the staff path lists")
             if c.is_staff(route.path) and not staff_view:
                 self.problems.append(f"{route.path}: on the staff path list but not an IsAdminUser view")
+            if c.is_owner_token(route.path) and any(isinstance(a, SessionAuthentication)
+                                                    for a in view.get_authenticators()):
+                self.problems.append(f"{route.path}: an owner-token route with SessionAuthentication (a cookie)")
         for path in sorted(device_listed | c.staff_paths):
             if path not in seen:
                 self.problems.append(f"{path}: listed as a PC or staff route, but it is not a route")
@@ -563,6 +575,10 @@ class Sweep:
         if c.is_staff(path):
             self.admitted("staff_token", method, route, outcomes["staff_token"])
             for k in ("owner_token", "owner_session", "device", "bare_device"):
+                self.refused(k, method, route, *creds[k], kwargs)
+        if c.is_owner_token(path):
+            self.admitted("owner_token", method, route, outcomes["owner_token"])
+            for k in ("owner_session", "staff_token", "device", "bare_device"):
                 self.refused(k, method, route, *creds[k], kwargs)
 
     def run(self) -> list[str]:
@@ -842,6 +858,33 @@ class SweepConsentAndClassTests(_SweepCase):
         problems = self.run_classes([path("api/admin/loose/", v["loose_staff"])], classes)
         self.assertIn("api/admin/loose/: on the staff path list but not an IsAdminUser view", problems)
         self.assertTrue(any(p.startswith("owner_token: GET api/admin/loose/ admitted") for p in problems), problems)
+
+    def test_owner_token_routes(self) -> None:
+        # v1.8 (member-api M1 A6): `/api/owner/*` takes the owner's Token only: a cookie, staff, a PC are refused.
+        from django.urls import path
+        from rest_framework.authentication import TokenAuthentication
+
+        from z_devices.authentication import DeviceTokenAuthentication, IsDevice, IsOwner
+
+        from .views_today import IsCompanyOwner
+
+        def view(auth: list, perms: list) -> Any:
+            from rest_framework.response import Response as R
+
+            return type("V", (APIView,), {"authentication_classes": auth, "permission_classes": perms,
+                                          "get": lambda self, request: R({})}).as_view()
+
+        classes = Classes(set(), set(), (), set(), ("api/owner/",))
+        problems = self.run_classes([path("api/owner/ok/", view([TokenAuthentication], [IsCompanyOwner]))], classes)
+        self.assertEqual(problems, [], problems)
+        problems = self.run_classes([path("api/owner/cookie/", view([TokenAuthentication, SessionAuthentication],
+                                                                    [IsOwner]))], classes)
+        self.assertIn("api/owner/cookie/: an owner-token route with SessionAuthentication (a cookie)", problems)
+        self.assertTrue(any(p.startswith("owner_session: GET api/owner/cookie/ admitted") for p in problems), problems)
+        self.assertTrue(any(p.startswith("staff_token: GET api/owner/cookie/ admitted") for p in problems), problems)
+        problems = self.run_classes([path("api/owner/pc/", view([TokenAuthentication, DeviceTokenAuthentication],
+                                                                [IsOwner | IsDevice]))], classes)
+        self.assertTrue(any(p.startswith("device: GET api/owner/pc/ admitted") for p in problems), problems)
 
 
 class MemberThrottleHazardTests(TestCase):

@@ -31,6 +31,7 @@ urlpatterns = [
     path("api/live/", include("z_live.urls")),  # v1.7 BE-01: live ticket + config (core §3.1, member-api X3)
     path("api/push/", include("z_apps.push_urls")),  # v1.7 BE-04: phone push (core §5.1, member-api X1-X2)
     path("api/app/version/", AppVersionView.as_view(), name="app-version"),  # v1.7 BE-07 (core §6, member-api X5)
+    path("api/owner/", include("z_apps.owner_urls")),  # v1.8 BE-06: owner-only Business app routes (v18 §3.11.2)
 ]
 
 admin.site.site_header = "Zinwe admin"
