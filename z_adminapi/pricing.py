@@ -86,6 +86,7 @@ def plan_pricing(plan: Plan, subscribers: int = 0) -> dict[str, Any]:
         "history_days": plan.history_days,
         "chat_history_days": plan.chat_history_days,
         "file_max_mb": plan.file_max_mb,
+        "ai_voice_minutes": plan.ai_voice_minutes,  # v1.9 BE-09 / BD10 (specs/v19.md §11): 0 = AI voice off
         "is_recommended": plan.is_recommended,
         "is_free": not plan.requires_payment,
         "subscribers": subscribers,
@@ -133,6 +134,8 @@ class PricingUpdateSerializer(serializers.Serializer):
     chat_history_days = serializers.IntegerField(min_value=0, max_value=3650, required=False)
     # v1.5: the largest file anyone may share in chat, in MB (the admin app edits it in GB).
     file_max_mb = serializers.IntegerField(min_value=1, max_value=102400, required=False)
+    # v1.9 BE-09 (specs/v19.md §11 "Plans editor"): cloud AI voice minutes per month; 0 switches AI voice off.
+    ai_voice_minutes = serializers.IntegerField(min_value=0, max_value=100000, required=False)
     band_min_inr = serializers.DecimalField(
         max_digits=10, decimal_places=2, min_value=Decimal("0"), required=False, allow_null=True,
     )
@@ -195,7 +198,7 @@ class PricingUpdateSerializer(serializers.Serializer):
             plan.price_usd_monthly = Plan.discounted(region["list_monthly"], region["discount_percent"])
             plan.price_usd_yearly = region.get("yearly_price") if region["list_monthly"] > 0 else None
             fields += ["list_price_usd_monthly", "price_usd_monthly", "price_usd_yearly"]
-        for field in ("band_min_inr", "band_max_inr", "chat_history_days", "file_max_mb"):
+        for field in ("band_min_inr", "band_max_inr", "chat_history_days", "file_max_mb", "ai_voice_minutes"):
             if field in data:
                 setattr(plan, field, data[field])
                 fields.append(field)

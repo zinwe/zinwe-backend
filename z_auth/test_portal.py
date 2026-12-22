@@ -226,7 +226,7 @@ class PlanListTests(PortalTestCase):
                     },
                 },
                 "trial_days": 0, "max_devices": 50, "history_days": 365, "chat_history_days": 365,
-                "file_max_mb": 5120,
+                "file_max_mb": 5120, "ai_voice_minutes": 3000,  # v1.9 BE-09
                 "features": plans["businesses"]["features"], "modules": plans["businesses"]["modules"],
                 "is_recommended": True,
                 "requires_payment": True, "sort_order": 30, "trial_available": False,

@@ -26,12 +26,14 @@ urlpatterns = [
     path("api/admin/live/", include("z_live.staff_urls")),  # v1.7 BE-01: per-company live switch (core §7.1)
     # v1.7 BE-07: minimum app version rules (core §6), before the catch-all admin API.
     path("api/admin/app-versions/", include("z_apps.staff_urls")),
+    path("api/admin/ai-voice/", include("z_voice.staff_urls")),  # v1.9 BD10: staff AI minutes (specs/v19.md §11)
     path("api/admin/", include("z_adminapi.urls")),
     path("api/member/", include("z_apps.urls")),  # v1.7 BE-03: member apps (member-api.md §3)
     path("api/live/", include("z_live.urls")),  # v1.7 BE-01: live ticket + config (core §3.1, member-api X3)
     path("api/push/", include("z_apps.push_urls")),  # v1.7 BE-04: phone push (core §5.1, member-api X1-X2)
     path("api/app/version/", AppVersionView.as_view(), name="app-version"),  # v1.7 BE-07 (core §6, member-api X5)
     path("api/owner/", include("z_apps.owner_urls")),  # v1.8 BE-06: owner-only Business app routes (v18 §3.11.2)
+    path("api/voice/", include("z_voice.urls")),  # v1.9 BE-09: cloud voice to text, usage, settings (v19 §8)
 ]
 
 admin.site.site_header = "Zinwe admin"

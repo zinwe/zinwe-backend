@@ -100,6 +100,10 @@ ROUTE_KINDS: dict[str, str] = {
     "api/chat/preview/": "T·D·M",
     # v1.8 BE-06 (member-api H1, specs/v18.md §3.13): the member's Home summary, a member session only.
     "api/member/today/": "M",
+    # v1.9 BE-09 (specs/v19.md §8.2, §8.5, §18 member-api rows): cloud voice to text and the minutes card. The owner's
+    # `api/voice/settings/` takes the owner's Token only (no Member, no Device): it is no ROUTE_KINDS row.
+    "api/voice/transcribe/": "T·D·M",
+    "api/voice/usage/": "T·D·M",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.
@@ -194,7 +198,8 @@ MEMBER_KINDS = {"M", "M0", "T·D·M", "T·M"}
 MEMBER_ONLY_KINDS = {"M", "M0"}
 DEVICE_KINDS = {"T·D·M"}
 # member-api M1: the prefix tells the token kind.
-MEMBER_PREFIXES = ("api/member/", "api/push/", "api/live/", "api/tasks/", "api/app/version/", "api/chat/preview/")
+MEMBER_PREFIXES = ("api/member/", "api/push/", "api/live/", "api/tasks/", "api/app/version/", "api/chat/preview/",
+                   "api/voice/")
 # Exact routes under a NEVER_MEMBER prefix that a contract change row opens to members (core C43: link preview).
 MEMBER_OPENINGS = ("api/chat/preview/",)
 # X5 `GET /api/app/version/` is AllowAny and takes no credential at all (member-api §3).

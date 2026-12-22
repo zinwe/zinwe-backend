@@ -86,6 +86,7 @@ INSTALLED_APPS = [
     "z_chat",
     "z_apps",  # v1.7 BE-03 member sign-in (later BE-04 phone push, BE-07 app versions)
     "z_live",  # v1.7 BE-01 live updates channel (outbox, switches, ticket; z_live.app is the socket process)
+    "z_voice",  # v1.9 BE-09 cloud voice to text + the AI minutes ledger (specs/v19.md §8)
 ]
 
 MIDDLEWARE = [
@@ -301,6 +302,9 @@ REST_FRAMEWORK = {
         "chat_preview": env_str("ZINWE_THROTTLE_CHAT_PREVIEW", "60/min"),
         # v1.8 BE-06 (specs/v18.md §3.14): the Home summaries, per member / per owner account.
         "summary": env_str("ZINWE_THROTTLE_SUMMARY", "60/min"),
+        # v1.9 BE-09 (specs/v19.md §8.2, §13): cloud voice to text per person (member / PC / owner), and the usage card.
+        "voice": env_str("ZINWE_THROTTLE_VOICE", "60/hour"),
+        "voice_usage": env_str("ZINWE_THROTTLE_VOICE_USAGE", "120/min"),
     },
     # Adds `retry_after` (seconds) to every 429 body.
     "EXCEPTION_HANDLER": "z_main.exceptions.exception_handler",
@@ -535,6 +539,19 @@ ZINWE_FCM_STUB_ALLOWED = DEBUG or sys.argv[1:2] == ["test"]
 # Phone pushes go out after commit on a bounded queue (8 sender threads, like web push's 8 at once); the test run
 # sends them in the request.
 ZINWE_PHONE_PUSH_INLINE = sys.argv[1:2] == ["test"]
+
+# --- v1.9 BE-09 AI voice (z_voice, specs/v19.md §8, §13) -------------------------------------------------------------
+# Master switch: off -> cloud voice to text answers 403 `ai_voice_off` (voice on the device always works).
+ZINWE_AI_VOICE_ENABLED = env_bool("ZINWE_AI_VOICE_ENABLED", False)
+# The speech provider: "google" | "fake" | "off". Google Speech-to-Text v2 needs all four names below (the deploy's
+# `stt` step uploads the service account file into shared/; never in a repo, never read by an agent).
+ZINWE_STT_PROVIDER = env_str("ZINWE_STT_PROVIDER", "off")
+ZINWE_STT_GOOGLE_PROJECT = env_str("ZINWE_STT_GOOGLE_PROJECT", "")
+ZINWE_STT_GOOGLE_LOCATION = env_str("ZINWE_STT_GOOGLE_LOCATION", "global")
+ZINWE_STT_GOOGLE_MODEL = env_str("ZINWE_STT_GOOGLE_MODEL", "")
+ZINWE_STT_GOOGLE_CREDENTIALS_FILE = env_str("ZINWE_STT_GOOGLE_CREDENTIALS_FILE", "")
+# The fake provider is honoured only with DEBUG or in the test run (like the FCM stub).
+ZINWE_STT_FAKE_ALLOWED = DEBUG or sys.argv[1:2] == ["test"]
 
 # --- v1.7 BE-07 minimum app version (z_apps.versions, core §6) -------------------------------------------------------
 # The rules' per-process cache (core §6: 60 s); 0 in the test run so a saved rule counts at once.
