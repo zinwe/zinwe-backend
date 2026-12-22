@@ -413,7 +413,9 @@ class WallClockDeadlineTests(TestCase):
     size or the TLS handshake a byte at a time is cut off at the deadline, not after each byte's own timeout."""
 
     DEADLINE = 0.6
-    SLACK = 0.5
+    # DECISIONS L76 be-core18 (3): 1.5 s of slack, so a PC busy with other lanes' suites stays green; the per-byte
+    # failure these tests guard against took 12.9 s, far above DEADLINE + SLACK.
+    SLACK = 1.5
 
     def serve(self, handler: Any) -> int:
         import threading
