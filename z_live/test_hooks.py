@@ -675,14 +675,14 @@ class FlagsAndPrefsTests(_Case):
         self.assertEqual(chat.owner_prefs(self.c.owner), {"pins": [], "muted": [], "marked": [g]})
 
     def test_a_fourth_group_pin_is_refused_and_writes_nothing(self) -> None:
-        # core C48(d) (DECISIONS L76): 400 on `pinned` with the member side's words; nothing written, nothing sent.
+        # core C48(d) (DECISIONS L76): 400 on `pinned` + code pin_limit, the member side's answer; nothing written or sent.
         self.as_owner()
         pins = [f"p{self.c.member.pk}", f"p{self.priya.pk}", "p999"]
         self.api.put("/api/chat/prefs/", {"pins": pins, "muted": [], "marked": []}, format="json")
         self.clear()
         r = self.api.patch(f"/api/chat/groups/{self.group.pk}/", {"pinned": True, "name": "Renamed"}, format="json")
         self.assertEqual(r.status_code, 400, r.content)
-        self.assertEqual(r.json(), {"pinned": ["You can pin up to 3 chats."]})
+        self.assertEqual(r.json(), {"pinned": ["You can pin up to 3 chats."], "code": "pin_limit"})
         self.group.refresh_from_db()
         self.assertFalse(self.group.owner_pinned)
         self.assertNotEqual(self.group.name, "Renamed")  # the rest of the PATCH is not written either

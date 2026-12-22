@@ -26,9 +26,10 @@ from .models import ChatMessage
 
 
 def _refused(exc: services.ChatRefused) -> Response:
-    if exc.forbidden:
-        return Response({"detail": exc.message}, status=status.HTTP_403_FORBIDDEN)
-    return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
+    body: dict[str, Any] = {"detail": exc.message} if exc.forbidden else {exc.field: [exc.message]}
+    if exc.code:
+        body["code"] = exc.code  # e.g. pin_limit (core C48(d)): clients branch on the code, not on the words
+    return Response(body, status=status.HTTP_403_FORBIDDEN if exc.forbidden else status.HTTP_400_BAD_REQUEST)
 
 
 class GroupInSerializer(serializers.Serializer):

@@ -44,13 +44,17 @@ DIRECT = Conversation.Kind.DIRECT
 
 
 class ChatRefused(Exception):
-    """Not allowed (a 400 on `field`, or 403 when `forbidden`)."""
+    """Not allowed (a 400 on `field`, or 403 when `forbidden`); `code` adds a machine-readable `code` to the body."""
 
-    def __init__(self, message: str, field: str = "detail", forbidden: bool = False) -> None:
+    def __init__(self, message: str, field: str = "detail", forbidden: bool = False, code: str = "") -> None:
         super().__init__(message)
         self.message = message
         self.field = field
         self.forbidden = forbidden
+        self.code = code
+
+
+PIN_LIMIT = "pin_limit"  # core C48(d): the 4th pin, on the owner's and the member's side alike
 
 
 def first_name(name: str) -> str:
@@ -167,7 +171,7 @@ def save_owner_prefs(owner: User, data: dict[str, Any]) -> dict[str, list[str]]:
             raise ChatRefused("A list of chat keys like p7 or g3.", field=k)
         clean[k] = list(dict.fromkeys(raw))
     if len(clean["pins"]) > MAX_PINS:
-        raise ChatRefused(f"You can pin up to {MAX_PINS} chats.", field="pins")
+        raise ChatRefused(f"You can pin up to {MAX_PINS} chats.", field="pins", code=PIN_LIMIT)
     before = owner_prefs(owner)
     row, _ = ChatSettings.objects.get_or_create(owner=owner)
     row.owner_prefs = clean
@@ -295,7 +299,7 @@ def update_group(owner: User, group: Conversation, data: dict[str, Any]) -> Conv
     prefs_before = owner_prefs(owner) if {"pinned", "muted"} & set(data) else None
     if data.get("pinned") and not group.owner_pinned and len(prefs_before["pins"]) >= MAX_PINS:
         # core C48(d): a 4th pin is refused before anything is written, with the member side's answer.
-        raise ChatRefused(f"You can pin up to {MAX_PINS} chats.", field="pinned")
+        raise ChatRefused(f"You can pin up to {MAX_PINS} chats.", field="pinned", code=PIN_LIMIT)
     now = timezone.now()
     lines: list[str] = []
     fields: list[str] = []
@@ -521,7 +525,7 @@ def set_member_flags(row: ConversationMember, data: dict[str, Any]) -> Conversat
     before = (row.pinned, row.muted, row.last_read_at)
     if "pinned" in data and bool(data["pinned"]) != row.pinned:
         if data["pinned"] and ConversationMember.objects.filter(member_id=row.member_id, pinned=True).count() >= MAX_PINS:
-            raise ChatRefused("You can pin up to 3 chats.", field="pinned")
+            raise ChatRefused(f"You can pin up to {MAX_PINS} chats.", field="pinned", code=PIN_LIMIT)
         row.pinned = bool(data["pinned"])
         fields.append("pinned")
     if "muted" in data:

@@ -266,7 +266,7 @@ class DevicePrivacyTests(ChatCase):
         for gid in groups[:3]:
             self.assertTrue(self.client.patch(f"{DEVICE_CHAT}{gid}/", {"pinned": True}, format="json").json()["pinned"])
         r = self.client.patch(f"{DEVICE_CHAT}{groups[3]}/", {"pinned": True}, format="json")
-        self.assertEqual(r.json(), {"pinned": ["You can pin up to 3 chats."]})
+        self.assertEqual(r.json(), {"pinned": ["You can pin up to 3 chats."], "code": "pin_limit"})
         self.client.post(f"{DEVICE_CHAT}{groups[0]}/read/")
         r = self.client.patch(f"{DEVICE_CHAT}{groups[0]}/", {"unread": True, "muted": True}, format="json").json()
         self.assertEqual((r["muted"], r["unread"]), (True, 1))
@@ -368,7 +368,7 @@ class DeleteGroupAndPrefsTests(ChatCase):
         self.client.patch(f"{GROUPS}{g['id']}/", {"muted": False}, format="json")
         self.assertEqual(self.client.get("/api/chat/prefs/").json()["pins"], body["pins"])
         r = self.client.put("/api/chat/prefs/", {"pins": ["p1", "p2", "p3", "p4"], "muted": [], "marked": []}, format="json")
-        self.assertEqual(r.json(), {"pins": ["You can pin up to 3 chats."]})
+        self.assertEqual(r.json(), {"pins": ["You can pin up to 3 chats."], "code": "pin_limit"})
         r = self.client.put("/api/chat/prefs/", {"pins": ["x1"], "muted": [], "marked": []}, format="json")
         self.assertEqual(r.status_code, 400)
 
