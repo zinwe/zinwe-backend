@@ -3,10 +3,11 @@ v1.9 VOICE-03 (BD8, specs/v19.md §8.3, §14 S9 / S10, §15 "be z_voice"): `POST
 
 - the rules reader on a table of English / Hindi / Hinglish commands (tasks, notes, messages, dates, times, names, two
   people with the same name, a member giving a task to someone else);
-- the AI reader through a FAKE client only (never the network, never any AI): what the prompt carries (text, date,
-  weekday, first names and group names by index; no ids or emails), structured outputs, the refusal fallback,
+- the AI reader through a FAKE client only (never the network, never any AI): what the prompt carries (exactly text,
+  date, weekday and first names by index, S9; no ids, emails, group names, roles or the owner's name), structured
+  outputs, the refusal fallback,
   refusal / cut-off / timeout / bad answers falling back to the rules draft at 0 s;
-- S10: nothing is written but the AI minutes rows; the minutes (flat 10 s per AI read, rules free, refused at the
+- S10: nothing is written but the AI minutes rows (every table's row count is compared, review finding 13); the minutes (flat 10 s per AI read, rules free, refused at the
   limit), the AI voice switches, validation, the PC-without-member answer and the version gate.
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+from django.apps import apps
 from django.core.cache import cache
 from django.test import SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APIClient
@@ -70,7 +72,7 @@ class FakeAi:
 
 def ai_answer(**fields: Any) -> dict[str, Any]:
     base = {"intent": "task", "confidence": 0.9, "title": "", "body": "", "note_kind": "text", "items": [],
-            "people": [], "ambiguous": False, "group": None, "me": False, "admin": False, "due_date": None,
+            "people": [], "ambiguous": False, "me": False, "admin": False, "due_date": None,
             "due_time": None, "priority": "normal"}
     base.update(fields)
     return base
@@ -153,6 +155,25 @@ FIXTURES: list[tuple[str, str, dict[str, Any]]] = [
     ("m", "task for the Design team new banner",
      {"intent": "task", "me": True, "group": None, "warning": "To give a task to someone else, ask {owner}."}),
     ("m", "मुझे कल दवाई लेना है टास्क", {"intent": "task", "me": True, "date": "2026-12-23"}),
+    # review finding 4: "main" / "mein" after a name is the speaker's "I", kept in the body; "me" in a message too
+    ("m", "bolo Vishal ko main late hoon",
+     {"intent": "message", "target": {"kind": "admin", "id": None}, "body": "Main late hoon", "sure": True}),
+    ("m", "Priya ko bolo mein kal nahi aaunga",
+     {"intent": "message", "target": {"kind": "direct", "id": 9}, "body": "Mein kal nahi aaunga"}),
+    ("o", "Priya ko bolo mujhe call kare", {"intent": "message", "target": {"kind": "admin", "id": 9},
+                                            "body": "Mujhe call kare"}),
+    ("o", "tell Karan to call me back", {"intent": "message", "target": {"kind": "admin", "id": 7},
+                                         "body": "Call me back"}),
+    ("o", "task for Karan main gate ki chabi lana", {"intent": "task", "who": [7], "title": "Main gate ki chabi lana",
+                                                     "sure": True}),
+    # a time or date that doesn't read, or a title of only digits, is never sure (the AI gets a look)
+    ("o", "task for Karan at 25:99", {"intent": "task", "who": [7], "time": None, "unresolved": "Fill in the rest.",
+                                      "sure": False}),
+    ("o", "task for Karan report by 31/2", {"intent": "task", "who": [7], "date": None,
+                                            "unresolved": "Fill in the rest.", "sure": False}),
+    ("o", "task for Karan 4455", {"intent": "task", "who": [7], "unresolved": "Fill in the rest.", "sure": False}),
+    ("o", "message Priya 4455", {"intent": "message", "target": {"kind": "admin", "id": 9}, "body": "4455",
+                                 "sure": True}),  # a number is a fine message (a code, an amount)
     # nothing to go on
     ("o", "hello there", {"intent": "unknown", "unresolved": "Say if it's a task, a note or a message."}),
     ("o", "kal", {"intent": "unknown"}),
@@ -220,6 +241,23 @@ class RulesReaderTests(SimpleTestCase):
 
 
 class FromAiTests(SimpleTestCase):
+    def test_the_group_and_the_admin_come_from_our_rules_never_the_model(self) -> None:
+        """S9: the model never sees group names or the owner's name, so a "group" it answers is ignored; the group
+        and a member's admin are what the rules matched by name on our side (review findings 2 / 10)."""
+        d = reader.from_ai(ai_answer(intent="message", body="Hi", group=0), today=TODAY, pick=OWNER_PICK,
+                           rules=reader.Draft())
+        self.assertIsNone(d.message["target"])
+        self.assertIn(reader.WHO_TO, d.unresolved)
+        rules = reader.read("Vishal ko kuch bata do kal ke baare mein", today=TODAY, pick=MEMBER_PICK)
+        self.assertTrue(rules.admin_hit)
+        d = reader.from_ai(ai_answer(intent="message", body="Kal ke baare mein"), today=TODAY, pick=MEMBER_PICK,
+                           rules=rules)
+        self.assertEqual(d.message["target"], {"kind": "admin", "id": None})
+        self.assertNotIn("group_id", d.body())
+        self.assertNotIn("admin_hit", d.body())
+        self.assertNotIn("group", ai.SCHEMA["properties"])
+
+
     def rules(self) -> reader.Draft:
         return reader.read("Karan ko invoice Friday tak bhejna hai", today=TODAY, pick=OWNER_PICK)
 
@@ -237,8 +275,8 @@ class FromAiTests(SimpleTestCase):
             self.assertEqual(d.task["due"], {"date": None, "time": None}, bad)
 
     def test_the_member_rule_holds_whatever_the_model_says(self) -> None:
-        d = reader.from_ai(ai_answer(title="Banner", people=[0], group=0, me=False), today=TODAY, pick=MEMBER_PICK,
-                           rules=reader.Draft())
+        d = reader.from_ai(ai_answer(title="Banner", people=[0], me=False), today=TODAY, pick=MEMBER_PICK,
+                           rules=reader.Draft(group_id=31))
         self.assertEqual(d.task["who"], {"member_ids": [], "group_id": None, "me": True})
         self.assertEqual(d.warning, reader.ASK_OWNER)
 
@@ -257,8 +295,9 @@ class FromAiTests(SimpleTestCase):
         self.assertLessEqual(d.confidence, reader.LOW)
 
     def test_message_and_note_shapes(self) -> None:
-        d = reader.from_ai(ai_answer(intent="message", body="On my way", group=1), today=TODAY, pick=OWNER_PICK,
-                           rules=reader.Draft())
+        rules = reader.read("Sales Team ko bhejo on my way", today=TODAY, pick=OWNER_PICK)
+        self.assertEqual(rules.group_id, 32)
+        d = reader.from_ai(ai_answer(intent="message", body="On my way"), today=TODAY, pick=OWNER_PICK, rules=rules)
         self.assertEqual(d.message, {"target": {"kind": "group", "id": 32}, "body": "On my way"})
         d = reader.from_ai(ai_answer(intent="note", note_kind="checklist", title="Trip", items=["Tickets", " ", 5]),
                            today=TODAY, pick=OWNER_PICK, rules=reader.Draft())
@@ -306,8 +345,18 @@ class _Case(TestCase):
         self.assertEqual(response["Cache-Control"], "no-store")
         return response.json()
 
-    def counts(self) -> tuple[int, ...]:
-        return (Task.objects.count(), Note.objects.count(), ChatMessage.objects.count(), Message.objects.count())
+    def counts(self) -> dict[str, int]:
+        """S10 (review finding 13): the row count of EVERY table but the two AI minutes ones (tasks, notes, their
+        items / files / shares, chat lines and members, admin chat, task placements, live events, ...), so a side
+        effect added later anywhere in `pickable()`, `people_for()` or the readers shows up here."""
+        out = {}
+        for model in apps.get_models():
+            if model._meta.proxy or not model._meta.managed or model in (AiUsageEvent, AiUsageMonth):
+                continue
+            out[model._meta.label] = model.objects.count()
+        for named in (Task, Note, ChatMessage, Message):  # the four the spec names are certainly in it
+            assert named._meta.label in out
+        return out
 
     def fake(self, **kwargs: Any) -> FakeAi:
         fake = FakeAi(**kwargs)
@@ -449,13 +498,12 @@ class CommandAiTests(_Case):
         self.assertEqual(call["output_config"]["effort"], "low")
         self.assertEqual(call["output_config"]["format"], {"type": "json_schema", "schema": ai.SCHEMA})
         sent = json.loads(call["messages"][0]["content"])
-        self.assertEqual(set(sent), {"command", "today", "weekday", "speaker", "people", "groups"})
+        self.assertEqual(set(sent), {"command", "today", "weekday", "people"})  # S9, exactly
         self.assertEqual((sent["command"], sent["today"], sent["weekday"]), (self.LOW_TEXT, "2026-12-22", "Tuesday"))
         self.assertEqual(sent["people"][karan_i], {"i": karan_i, "first_name": "Karan"})
         self.assertTrue(all(set(p) == {"i", "first_name"} for p in sent["people"]))
-        self.assertEqual(sent["groups"], [{"i": 0, "name": "Design"}])
         whole = json.dumps(call)
-        for leak in ("@voicecmd.in", "Mehta", "Rao", "Gupta", "Voicecmd", "Shakya"):
+        for leak in ("@voicecmd.in", "Mehta", "Rao", "Gupta", "Voicecmd", "Shakya", "Design", "Vishal", "owner"):
             self.assertNotIn(leak, whole)  # no emails, surnames or company name
         self.assertNotIn(f'"{self.karan.pk}"', whole)
         event = AiUsageEvent.objects.get()
@@ -528,7 +576,8 @@ class CommandAiTests(_Case):
         body = self.ok(self.say(self.as_member(), "Priya ko invoice Friday tak bhejna hai"))
         self.assertEqual(len(fake.calls), 1)
         sent = json.loads(fake.calls[0]["messages"][0]["content"])
-        self.assertEqual(sent["admin_first_name"], "Vishal")
+        self.assertEqual(set(sent), {"command", "today", "weekday", "people"})  # no owner's name, no groups (S9)
+        self.assertNotIn("Vishal", json.dumps(fake.calls[0]))
         self.assertEqual(sent["people"], [{"i": 0, "first_name": "Priya"}])  # chat people only
         self.assertEqual(body["task"]["who"], {"member_ids": [], "group_id": None, "me": True})
         self.assertEqual(body["warning"], "To give a task to someone else, ask Vishal.")

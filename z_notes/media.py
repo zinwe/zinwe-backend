@@ -43,6 +43,10 @@ INK_MAX_MS = 10 * 60 * 1000  # ms since the stroke started: a stroke longer than
 INK_TOOLS = ("pen", "highlight")
 COLOUR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 FILES_PER_NOTE = 20          # §3.6: files that can still be opened (stopped / lost / old ones don't count)
+# Review findings 5 / 12: a note keeps at most this many file links in all. Stopped, lost and old files stay listed
+# ("Not shared any more") until a new file needs the room; then the oldest of them leave the note (never a usable one,
+# and at most 20 are usable), so add-and-stop can't grow NoteJSON without end.
+FILE_LINKS_PER_NOTE = 100
 
 NO_SECRET_INK = "A Secret card can't hold a drawing."
 NO_SECRET_FILES = "A Secret card can't hold files."
@@ -120,8 +124,14 @@ def _side(raw: Any, field: str) -> int:
 def parse_strokes(w_raw: Any, h_raw: Any, raw: Any) -> dict[str, Any]:
     """Stroke JSON v1 (§5): `{"v": 1, "w", "h", "bg", "strokes": [{"c", "s", "t", "p": [[x, y, pressure, ms]]}]}`.
     `raw` may be that whole object (its `w` / `h` must match) or just the strokes list. Shape and limits only: w, h
-    <= 4096; <= 2,000 strokes; <= 50,000 points; <= 256 KB as JSON; integer pixels inside w x h, pressure 0-1 (kept
-    to 2 decimals), ms >= 0. Returns the clean v1 object that is stored and served by `GET …/ink/`."""
+    <= 4096; <= 2,000 strokes; <= 50,000 points; integer pixels inside w x h, pressure 0-1 (kept to 2 decimals),
+    ms >= 0. Returns the clean v1 object that is stored and served by `GET …/ink/`.
+
+    Two readings, written down (review finding 6): "inside w x h" takes the edge too (0 <= x <= w, 0 <= y <= h): a pen
+    on the pad's border reports x == w, and refusing the whole drawing for one border point would lose the user's
+    work. The 256 KB limit is measured on the CLEAN object as stored (compact JSON, pressure at 2 decimals), not on the
+    request body: what we keep and serve is what is capped; the request body itself is capped by Django's
+    DATA_UPLOAD_MAX_MEMORY_SIZE."""
     w, h = _side(w_raw, "w"), _side(h_raw, "h")
     bg = "#FFFFFF"
     if isinstance(raw, dict):
@@ -260,11 +270,20 @@ def get_thumb(viewer: Viewer, note_id: Any) -> tuple[bytes, str] | None:
 # --- files (BD5a, §6) -----------------------------------------------------------------------------------------------
 
 
-def _usable(qs: Any, now: Any) -> int:
-    """Files of a note that can still be opened (`z_chat.files.state == ok`); only these count toward the 20."""
+def _make_room(note: Note, now: Any) -> int:
+    """Before a file is linked: how many of the note's files can still be opened (`z_chat.files.state == ok`; only
+    these count toward the 20), after dropping the oldest dead links (stopped / lost / old) beyond
+    FILE_LINKS_PER_NOTE - 1, so the new one fits under the total cap. Dead files are already unshared: unlinking them
+    sends nothing of its own (the caller's `note.upsert` carries the new list)."""
     from z_chat import files
 
-    return sum(1 for nf in qs.select_related("file") if files.state(nf.file, now) == files.STATE_OK)
+    links = list(NoteFile.objects.filter(note=note).select_related("file").order_by("added_at", "pk"))
+    usable = [nf for nf in links if files.state(nf.file, now) == files.STATE_OK]
+    extra = len(links) - (FILE_LINKS_PER_NOTE - 1)
+    if extra > 0 and len(usable) < FILES_PER_NOTE:
+        dead = [nf.pk for nf in links if files.state(nf.file, now) != files.STATE_OK][:extra]
+        NoteFile.objects.filter(pk__in=dead).delete()
+    return len(usable)
 
 
 def add_file(viewer: Viewer, note_id: Any, data: Any) -> Note | None:
@@ -287,7 +306,7 @@ def add_file(viewer: Viewer, note_id: Any, data: Any) -> Note | None:
         if files.is_risky(f.name):
             raise NoteRefused(RISKY, field="file_id")
         now = timezone.now()
-        if _usable(NoteFile.objects.filter(note=note), now) >= FILES_PER_NOTE:
+        if _make_room(note, now) >= FILES_PER_NOTE:
             raise NoteRefused(f"A note holds at most {FILES_PER_NOTE} files.", field="file_id")
         files.attach_to_note(f)
         NoteFile.objects.create(note=note, file=f, added_by_kind=viewer.kind,

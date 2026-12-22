@@ -80,7 +80,10 @@ PRIORITY = _rx(r"urgent(?:ly)?|asap|important|high\s+priority|jaldi(?:\s+se)?|za
 
 # A name binds as the target with these around it ("for Ananya", "Ananya ko", "Ananya ke liye", "to Ananya").
 BEFORE = r"(?:(?:for|to|assign\s+to|with|message|tell|ping|text)\s+)?"
-AFTER = r"(?:\s+(?:ko|ke\s+liye|ki|ka|ke|se|को|के\s+लिए|group|grp|team|wale|waale|mein|me|main|में))*"
+# After a person only the case words: "mein" / "main" / "me" after a name is the pronoun "I" or "me" ("Vishal ko main
+# late hoon" keeps "main"; review finding 4). Groups also take "group", "team" and "in" ("Design group mein").
+AFTER = r"(?:\s+(?:ko|ke\s+liye|ki|ka|ke|se|को|के\s+लिए))*"
+GROUP_AFTER = r"(?:\s+(?:ko|ke\s+liye|ki|ka|ke|se|को|के\s+लिए|group|grp|team|wale|waale|mein|me|main|में))*"
 
 # Words trimmed from the ends of a title or a body (never from its middle).
 LEAD_ONLY = {"tak", "that", "ki", "saying", "about", "for", "to", "ko", "ke", "liye", "and", "aur", "by", "on", "at"}
@@ -175,6 +178,10 @@ class Draft:
     unresolved: list[str] = field(default_factory=list)
     candidates: list[int] = field(default_factory=list)
     warning: str | None = None
+    # What the rules matched on our side, kept for `from_ai` (never in the 200 body): the model is never sent group
+    # names or the owner's name (S9), so a group or the admin found here carries over into the AI's draft.
+    group_id: int | None = None
+    admin_hit: bool = False
 
     def body(self) -> dict[str, Any]:
         return {"intent": self.intent, "confidence": round(self.confidence, 2), "task": self.task, "note": self.note,
@@ -201,6 +208,7 @@ class _Text:
     def __init__(self, text: str) -> None:
         self.text = text
         self.cut = [False] * len(text)
+        self.bad = False  # a date or time was said but didn't read ("25:99", "31/2"): the draft can't be sure
 
     def free(self, start: int, end: int) -> bool:
         return not any(self.cut[start:end])
@@ -300,6 +308,7 @@ def find_date(t: _Text, today: date) -> date | None:
         ahead = (WEEKDAYS[m.group(1).lower()] - today.weekday()) % 7
         found = today + timedelta(days=ahead or 7)  # a weekday's name is the coming one; today is "today"
     if found is None:
+        t.bad = True
         return None
     t.remove(m.start(), m.end())
     return found
@@ -318,6 +327,7 @@ def find_time(t: _Text) -> str | None:
     hour, minute = int(m.group(2)), int(m.group(3) or 0)
     ampm = (m.group(4) or "").lower().replace(".", "")
     if hour > 23 or minute > 59:
+        t.bad = True
         return None
     if ampm == "pm" or part in ("dopahar", "dopehar", "afternoon", "shaam", "sham", "evening", "raat", "night"):
         if hour < 12:
@@ -328,6 +338,7 @@ def find_time(t: _Text) -> str | None:
     elif 1 <= hour <= 7:
         hour += 12  # "at 4" in a work day is the afternoon
     if hour > 23:
+        t.bad = True
         return None
     t.remove(m.start(), m.end())
     return f"{hour:02d}:{minute:02d}"
@@ -372,7 +383,7 @@ def _group_hits(t: _Text, groups: list[Group]) -> list[tuple[int, Group]]:
         name = g.name.strip()
         if len(name) < 3:
             continue
-        pattern = re.compile(_W + BEFORE + r"(?:the\s+)?" + re.escape(name) + AFTER + _E, _I)
+        pattern = re.compile(_W + BEFORE + r"(?:the\s+)?" + re.escape(name) + GROUP_AFTER + _E, _I)
         m = t.find(pattern)
         if m is not None:
             out.append((m.start(), g))
@@ -427,7 +438,9 @@ def read(raw: str, *, today: date, pick: Pickable) -> Draft:
     groups = _group_hits(t, pick.groups)
     hits = _name_hits(t, pick.people)
     me = None
-    if (m := t.find(_rx(BEFORE + r"(?:me|myself|mujhe|mere\s+liye|khud|apne\s+liye|मुझे|मेरे\s+लिए)" + AFTER))):
+    # "me" decides a task's person only: in a message it is the body's own word ("Priya ko bolo mujhe call kare").
+    if draft.intent != "message" and (
+            m := t.find(_rx(BEFORE + r"(?:me|myself|mujhe|mere\s+liye|khud|apne\s+liye|मुझे|मेरे\s+लिए)" + AFTER))):
         me = m
         t.remove(m.start(), m.end())
     admin = None
@@ -449,10 +462,17 @@ def read(raw: str, *, today: date, pick: Pickable) -> Draft:
             draft.unresolved.append(SAY_WHAT)
             return draft
 
+    draft.group_id = groups[0][1].id if groups else None
+    draft.admin_hit = admin is not None
     content = _trim(t.rest())
     score = 0.5 if explicit else 0.25
-    if content:
+    # A task whose title is only digits or punctuation ("25: 99"), or whose date or time didn't read, is not a sure
+    # draft: "Fill in the rest", below the threshold, so the AI (when on) gets a look (review finding 4).
+    weak = draft.intent == "task" and (t.bad or bool(content and not re.search(r"[^\W\d_]", content)))
+    if content and not weak:
         score += 0.25
+    if weak:
+        draft.unresolved.append(FILL_IN)
 
     ambiguous = [h for h in hits if not h.exact]
     for h in ambiguous:
@@ -598,9 +618,13 @@ def _ai_time(value: Any) -> str | None:
 def from_ai(data: dict[str, Any], *, today: date, pick: Pickable, rules: Draft) -> Draft:
     """
     The AI reader's structured answer (`ai.SCHEMA`) as a Draft, checked on our side like any client input: indexes
-    outside the lists are dropped, dates and times must parse, text is cut to the same limits as the rules draft, and
+    outside the list are dropped, dates and times must parse, text is cut to the same limits as the rules draft, and
     the member rule (L39, L18) is applied again whatever the model said. An answer of "unknown" keeps the rules draft
     (low, "Fill in the rest") when the rules had found an intent.
+
+    Groups and the admin (S9: the model sees only first names by index): the group is the one the rules matched by
+    name on our side (`rules.group_id`), never one the model names; a member's admin is the model's `admin` flag
+    ("boss", "sir") or the rules' own match of the owner's first name (`rules.admin_hit`).
     """
     intent = data.get("intent") if isinstance(data.get("intent"), str) else "unknown"
     if intent not in ("task", "note", "message"):
@@ -616,10 +640,9 @@ def from_ai(data: dict[str, Any], *, today: date, pick: Pickable, rules: Draft) 
     people_raw = data.get("people") if isinstance(data.get("people"), list) else []
     picked = [pick.people[i] for i in dict.fromkeys(_ai_index(x, len(pick.people)) for x in people_raw)
               if i is not None]
-    group_i = _ai_index(data.get("group"), len(pick.groups))
-    group = pick.groups[group_i] if group_i is not None else None
+    group = next((g for g in pick.groups if g.id == rules.group_id), None) if rules.group_id is not None else None
     ambiguous = bool(data.get("ambiguous") is True and len(picked) > 1)
-    admin = data.get("admin") is True and pick.audience == "member"
+    admin = (data.get("admin") is True or rules.admin_hit) and pick.audience == "member"
     if ambiguous:
         firsts = {p.first for p in picked}
         name = picked[0].first if len(firsts) == 1 else "that name"

@@ -65,6 +65,20 @@ class UnreadTests(TestCase):
         Message.objects.filter(owner=self.c.owner).update(read_by_owner=True)
         self.assertEqual(self.owner_counts(), {"chats": 0, "admin_chat": 0, "total": 0})
 
+    def test_owner_skips_the_groups_they_muted(self) -> None:
+        """Review finding 3: a group the owner muted counts neither on the dashboard bell nor here (the member rule)."""
+        sales = chat.create_group(self.c.owner, "Sales", member_ids=[self.karan.pk])
+        chat.post(self.design, "Logo ready", self.karan, self.row(self.karan))
+        chat.post(sales, "Lead in", self.karan, self.row(self.karan, sales))
+        devices.reply_from_member(Device.objects.get(member=self.karan), "On it")
+        self.assertEqual(self.owner_counts(), {"chats": 2, "admin_chat": 1, "total": 3})
+        self.api.credentials(HTTP_AUTHORIZATION=f"Token {self.c.owner_token}")
+        muted = self.api.patch(f"/api/chat/groups/{sales.pk}/", {"muted": True}, format="json")
+        self.assertEqual(muted.status_code, 200, muted.content)
+        self.assertEqual(self.owner_counts(), {"chats": 1, "admin_chat": 1, "total": 2})
+        self.api.patch(f"/api/chat/groups/{sales.pk}/", {"muted": False}, format="json")
+        self.assertEqual(self.owner_counts()["chats"], 2)
+
     def test_member_counts_others_lines_in_their_chats_skipping_muted_ones(self) -> None:
         chat.post(self.design, "My own", self.karan, self.row(self.karan))  # first: posting moves the read mark
         chat.post(self.design, "Logo ready", self.priya, self.row(self.priya))

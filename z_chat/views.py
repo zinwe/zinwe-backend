@@ -346,9 +346,16 @@ def _thumb(row: Any) -> Any:
 class _OwnerFileView(_OwnerView):
     """An owner route on one file: groups, the owner's admin chats and own files. Never a direct chat's file (404)."""
 
-    def file(self, request: Request, file_id: Any) -> Any:
+    def file(self, request: Request, file_id: Any, *, sender_ok: bool = False) -> Any:
+        """The file when the owner may get it. `sender_ok` (stop, holder PATCH): the owner's own file is reachable
+        even when the read rules say no, e.g. a note re-shared away from them (v1.9 BD5a, review finding 9): who
+        shared a file can always stop it and report it gone, while downloads stay with the audience."""
         row = files.find(file_id)
-        if row is None or not files.owner_may_get(request.user, row):
+        if row is None:
+            raise Http404
+        if sender_ok and files.is_sender(row, request.user, None):
+            return row
+        if not files.owner_may_get(request.user, row):
             raise Http404
         return row
 
@@ -372,14 +379,14 @@ class FileView(_OwnerFileView):
         return Response(_json(request, self.file(request, file_id), None, None))
 
     def patch(self, request: Request, file_id: Any) -> Response:
-        return _patch(request, self.file(request, file_id), request.user, None, None)
+        return _patch(request, self.file(request, file_id, sender_ok=True), request.user, None, None)
 
 
 class FileStopView(_OwnerFileView):
     """POST /api/chat/files/<uuid>/stop/ -- the owner stops sharing their own file -> FileJSON."""
 
     def post(self, request: Request, file_id: Any) -> Response:
-        row = self.file(request, file_id)
+        row = self.file(request, file_id, sender_ok=True)
         if not files.is_sender(row, request.user, None):
             raise Http404
         return Response(_json(request, files.stop(row), None, None))
@@ -613,12 +620,18 @@ class DeviceFilesView(_DeviceView):
 class _DeviceFileView(_DeviceView):
     """A device route on one file: chats the member can see, their admin chat, their own files."""
 
-    def file(self, request: Request, file_id: Any):  # type: ignore[no-untyped-def]
+    def file(self, request: Request, file_id: Any, *, sender_ok: bool = False):  # type: ignore[no-untyped-def]
+        """`sender_ok` (stop, holder PATCH): the member's own file is reachable even when the read rules say no, e.g.
+        a note re-shared away from them (v1.9 BD5a, review finding 9). Downloads stay audience-only."""
         if not self.allowed(request):
             raise plan.FeatureLocked(plan.TEAM_CHAT)
         member = self.member(request)
         row = files.find(file_id)
-        if row is None or not files.member_may_get(member, row):
+        if row is None:
+            raise Http404
+        if sender_ok and files.is_sender(row, request.auth.owner, member):
+            return member, row
+        if not files.member_may_get(member, row):
             raise Http404
         return member, row
 
@@ -631,7 +644,7 @@ class DeviceFileView(_DeviceFileView):
         return Response(_json(request, row, member, request.auth))
 
     def patch(self, request: Request, file_id: Any) -> Response:
-        member, row = self.file(request, file_id)
+        member, row = self.file(request, file_id, sender_ok=True)
         return _patch(request, row, request.auth.owner, member, request.auth)
 
 
@@ -639,7 +652,7 @@ class DeviceFileStopView(_DeviceFileView):
     """POST /api/devices/chat/files/<uuid>/stop/ -- the member who shared it stops sharing -> FileJSON."""
 
     def post(self, request: Request, file_id: Any) -> Response:
-        member, row = self.file(request, file_id)
+        member, row = self.file(request, file_id, sender_ok=True)
         if not files.is_sender(row, request.auth.owner, member):
             raise Http404
         return Response(_json(request, files.stop(row), member, request.auth))

@@ -2,10 +2,11 @@
 v1.9 VOICE-03 (specs/v19.md §8.3, V12, Q19): the AI reader for `POST /api/voice/command/`, used only when the rules
 reader (`reader.py`) stays below its threshold, AI voice is on and minutes are left.
 
-What goes to the model (S9): the command's text, today's date and weekday in the company's work time zone, and the
-people and groups the caller may pick as opaque indexes (`[{"i": 0, "first_name": "Ananya"}]`,
-`[{"i": 0, "name": "Design"}]`). Never an id, an email, a phone number or any other field. The model answers indexes;
-`reader.from_ai` maps them back to ids on our side and applies the member rule again.
+What goes to the model (S9, §8.3, exactly): the command's text, today's date and weekday in the company's work time
+zone, and the people the caller may pick as opaque indexes (`[{"i": 0, "first_name": "Ananya"}]`). Nothing else: no
+id, email, phone number, surname, group name (a group can carry a client's or a project's name), caller role or the
+owner's name (review findings 2 / 10). The model answers indexes; `reader.from_ai` maps them back to ids on our side,
+takes a group or a member's admin from what the rules reader matched by name here, and applies the member rule again.
 
 The call: Anthropic Messages API through the `anthropic` SDK with `ANTHROPIC_API_KEY` from the environment
 (`config/settings.py`), model `ZINWE_VOICE_MODEL` (default `claude-opus-5-5`), structured outputs
@@ -39,7 +40,7 @@ SYSTEM = (
     "You turn one short spoken command from a team work app into a draft. The command may be English, Hindi written "
     "in Latin letters, Hinglish or Hindi in Devanagari. Decide whether it asks for a task, a note or a chat message; "
     "if it is none of these, answer intent \"unknown\".\n"
-    "- people and groups are the only ones the speaker may pick. Answer their index numbers (\"i\"), never names. If "
+    "- people are the only ones the speaker may pick. Answer their index numbers (\"i\"), never names. If "
     "a name in the command matches more than one person, list every matching index in people and set "
     "ambiguous to true. If the command names someone who is not in the list, leave them out.\n"
     "- me is true when the speaker means themselves (\"me\", \"mujhe\", \"khud\", \"remind me\").\n"
@@ -63,15 +64,14 @@ SCHEMA: dict[str, Any] = {
         "items": {"type": "array", "items": {"type": "string"}},
         "people": {"type": "array", "items": {"type": "integer"}},
         "ambiguous": {"type": "boolean"},
-        "group": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
         "me": {"type": "boolean"},
         "admin": {"type": "boolean"},
         "due_date": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "due_time": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "priority": {"type": "string", "enum": ["normal", "high"]},
     },
-    "required": ["intent", "confidence", "title", "body", "note_kind", "items", "people", "ambiguous", "group", "me",
-                 "admin", "due_date", "due_time", "priority"],
+    "required": ["intent", "confidence", "title", "body", "note_kind", "items", "people", "ambiguous", "me", "admin",
+                 "due_date", "due_time", "priority"],
     "additionalProperties": False,
 }
 
@@ -107,19 +107,14 @@ WEEKDAY = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "
 
 
 def prompt(text: str, today: date, pick: Pickable) -> dict[str, Any]:
-    """The whole user message, and nothing more (S9): text, date, weekday, first names and group names by index.
-    A member's task is always their own (L39): `reader.from_ai` applies that rule to whatever the model answers."""
-    body: dict[str, Any] = {
+    """The whole user message, and nothing more (S9): text, date, weekday, first names by index. A member's task is
+    always their own (L39): `reader.from_ai` applies that rule to whatever the model answers."""
+    return {
         "command": text,
         "today": today.isoformat(),
         "weekday": WEEKDAY[today.weekday()],
-        "speaker": "the company owner" if pick.audience == "owner" else "a team member",
         "people": [{"i": i, "first_name": p.first} for i, p in enumerate(pick.people)],
-        "groups": [{"i": i, "name": g.name} for i, g in enumerate(pick.groups)],
     }
-    if pick.audience == "member":
-        body["admin_first_name"] = pick.owner_first_name
-    return body
 
 
 @dataclass(frozen=True)

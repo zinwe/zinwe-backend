@@ -13,7 +13,8 @@ from z_chat.models import ChatFile
 from z_devices.models import Device
 
 from ._testing import NotesCase
-from .media import FILES_PER_NOTE, INK_MAX_POINTS, INK_MAX_SIDE, INK_MAX_STROKES, parse_strokes
+from .media import (FILE_LINKS_PER_NOTE, FILES_PER_NOTE, INK_MAX_BYTES, INK_MAX_POINTS, INK_MAX_SIDE,
+                    INK_MAX_STROKES, parse_strokes)
 from .models import NoteFile, NoteInk
 from .services import NoteRefused
 
@@ -98,6 +99,17 @@ class StrokeJsonTests(MediaCase):
                 with self.assertRaises(NoteRefused) as caught:
                     parse_strokes(w, h, raw)
                 self.assertEqual(caught.exception.field, field)
+
+    def test_the_edge_is_inside_and_the_size_is_measured_after_cleaning(self) -> None:
+        """Review finding 6, the two readings written down in `parse_strokes`."""
+        edge = parse_strokes(300, 200, [stroke(p=[[300, 200, 1, 0], [0, 0, 0, 1]])])
+        self.assertEqual(edge["strokes"][0]["p"][0], [300, 200, 1.0, 0])
+        long_pressure = [[i % 300, i % 200, 0.123456789012345, i % 1000] for i in range(10_000)]
+        import json
+
+        self.assertGreater(len(json.dumps(long_pressure, separators=(",", ":"))), INK_MAX_BYTES)  # as sent
+        clean = parse_strokes(300, 200, [stroke(p=long_pressure)])  # as kept: pressure at 2 decimals, under 256 KB
+        self.assertLessEqual(len(json.dumps(clean, separators=(",", ":"))), INK_MAX_BYTES)
 
     def test_too_many_bytes_is_refused(self) -> None:
         big = [stroke(p=[[4000, 4000, 0.55, 599_999]] * 4000) for _ in range(5)]
@@ -311,6 +323,30 @@ class NoteFilesTests(MediaCase):
         self.assertEqual(self.add_file(self.owner, note["id"], self.pc_file(None, name="n.pdf")).status_code, 200)
 
 
+    def test_dead_links_make_room_so_a_note_never_lists_more_than_the_cap(self) -> None:
+        """Review findings 5 / 12: stopped / lost / old files stay listed, but a note holds at most
+        FILE_LINKS_PER_NOTE links: the oldest dead ones leave when a new file needs the room; usable ones never."""
+        note = self.make(self.owner)
+        now = timezone.now()
+        keep = self.pc_file(None, name="keep.pdf")
+        self.assertEqual(self.add_file(self.owner, note["id"], keep).status_code, 200)
+        dead = []
+        for i in range(FILE_LINKS_PER_NOTE - 1):
+            f = self.pc_file(None, name=f"dead{i}.pdf", attached_at=now, stopped_at=now)
+            dead.append(NoteFile.objects.create(note_id=note["id"], file=f, added_by_kind="owner",
+                                                added_at=now + timedelta(seconds=i)))
+        self.assertEqual(NoteFile.objects.filter(note_id=note["id"]).count(), FILE_LINKS_PER_NOTE)
+        for name in ("new1.pdf", "new2.pdf"):
+            self.assertEqual(self.add_file(self.owner, note["id"], self.pc_file(None, name=name)).status_code, 200)
+        links = NoteFile.objects.filter(note_id=note["id"])
+        self.assertEqual(links.count(), FILE_LINKS_PER_NOTE)
+        self.assertTrue(links.filter(file=keep).exists())  # usable: never dropped
+        self.assertFalse(links.filter(pk__in=[dead[0].pk, dead[1].pk]).exists())  # the oldest dead ones left
+        self.assertTrue(links.filter(pk=dead[2].pk).exists())
+        body = self.owner.get(f"/api/notes/{note['id']}/").json()
+        self.assertEqual(len(body["files"]), FILE_LINKS_PER_NOTE)
+
+
 class NoteFileAccessTests(MediaCase):
     def test_only_the_notes_audience_may_download(self) -> None:
         note = self.shared_with_karan()
@@ -328,6 +364,52 @@ class NoteFileAccessTests(MediaCase):
         f.refresh_from_db()
         self.assertTrue(files.member_may_get(self.priya, f))
         self.assertFalse(files.member_may_get(self.karan, f))
+
+    def test_the_sender_can_still_stop_and_report_their_file_after_losing_the_note(self) -> None:
+        """Review finding 9 (S5/BD5a): the owner re-shares the note from Karan to Priya. Karan's file still sits on
+        his PC and is served to the note's audience, so he must keep Stop (and his PC the holder PATCH), while
+        reading it (FileJSON GET, ticket, thumb) stays with the audience."""
+        note = self.shared_with_karan()
+        f = self.pc_file(self.karan, thumb=JPEG)
+        self.assertEqual(self.add_file(self.device, note["id"], f).status_code, 200)
+        self.owner.patch(f"/api/notes/{note['id']}/", {"share": {"mode": "people", "member_ids": [self.priya.pk]}},
+                         format="json")
+        route = f"/api/devices/chat/files/{f.pk}/"
+        self.assertEqual(self.device.get(route).status_code, 404)
+        self.assertEqual(self.device.post(route + "ticket/").status_code, 404)
+        self.assertEqual(self.device.get(route + "thumb/").status_code, 404)
+        sha = "a" * 64
+        patched = self.device.patch(route, {"sha256": sha}, format="json")
+        self.assertEqual(patched.status_code, 200, patched.content)
+        stopped = self.device.post(route + "stop/")
+        self.assertEqual(stopped.status_code, 200, stopped.content)
+        self.assertEqual(stopped.json()["state"], "stopped")
+        f.refresh_from_db()
+        self.assertIsNotNone(f.stopped_at)
+        self.assertEqual(f.sha256, sha)
+        rows = self.live_rows(type="note.upsert", ref=f"note:{note['id']}", data__reason="file_state")
+        self.assertTrue(rows)  # Priya's copy shows it stopped
+        # Not the sender: Priya's PC-less session and another member's PC still get nothing beyond the audience.
+        self.assertFalse(files.is_sender(f, self.a.owner, self.priya))
+
+    def test_the_owner_can_stop_their_own_file_in_a_note_that_left_them(self) -> None:
+        note = self.make(self.device, share={"mode": "people", "owner": True, "can_edit": True})
+        f = self.pc_file(None)
+        added = self.add_file(self.owner, note["id"], f)
+        self.assertEqual(added.status_code, 200, added.content)
+        unshared = self.device.patch(f"/api/notes/{note['id']}/", {"share": {"mode": "private"}}, format="json")
+        self.assertEqual(unshared.status_code, 200, unshared.content)
+        route = f"/api/chat/files/{f.pk}/"
+        f.refresh_from_db()
+        self.assertFalse(files.owner_may_get(self.a.owner, f))
+        self.assertEqual(self.owner.get(route).status_code, 404)
+        self.assertEqual(self.owner.post(route + "ticket/").status_code, 404)
+        gone = self.owner.patch(route, {"gone": True}, format="json")
+        self.assertEqual(gone.status_code, 200, gone.content)
+        self.assertEqual(self.owner.post(route + "stop/").status_code, 200)
+        # A member's file is never the owner's to stop, in or out of a note.
+        karans = self.pc_file(self.karan)
+        self.assertEqual(self.owner.post(f"/api/chat/files/{karans.pk}/stop/").status_code, 404)
 
     def test_a_private_note_keeps_its_file_from_the_owner(self) -> None:
         note = self.make(self.device)
@@ -396,3 +478,44 @@ class MediaRouteTests(MediaCase):
         anon = APIClient()
         self.assertEqual(anon.get(f"/api/notes/{note['id']}/ink/").status_code, 401)
         self.assertEqual(anon.post(f"/api/notes/{note['id']}/files/", {}, format="json").status_code, 401)
+
+
+class NoteFilesPlanGateTests(MediaCase):
+    """Review findings 1 / 11, OPEN for the lead: today a note's FILES ride on the chat file rules, so they need the
+    plan's team chat module and the owner's "allow files" switch (registration, PC download routes), while notes
+    themselves are on every plan (v19 §2). Every plan has team chat today (z_auth 0022), so this only bites when staff
+    take the module off a plan. Pinned as it is, so the lead's choice (own gate, or a documented 403) is visible."""
+
+    def drop_team_chat(self) -> None:
+        from django.core.cache import cache
+
+        from z_auth.models import Plan
+
+        plan = Plan.objects.get(code="businesses")
+        plan.modules = [m for m in plan.modules if m != "team_chat"]
+        plan.save(update_fields=["modules"])
+        cache.clear()
+
+    def test_without_team_chat_notes_work_and_their_files_are_plan_feature(self) -> None:
+        note = self.shared_with_karan()
+        f = self.pc_file(self.karan, thumb=JPEG)
+        self.assertEqual(self.add_file(self.device, note["id"], f).status_code, 200)
+        self.drop_team_chat()
+        self.assertEqual(self.owner.get(f"/api/notes/{note['id']}/").status_code, 200)  # notes: every plan
+        self.assertEqual(self.make(self.device, title="Still works")["title"], "Still works")
+        for client, path in ((self.device, "/api/devices/chat/files/"), (self.owner, "/api/chat/files/")):
+            with self.subTest(path=path):
+                r = client.post(path, {"name": "a.pdf", "size": 10, "local_ref": "C:/a.pdf",
+                                       "browser_id": "tab1"}, format="json")
+                self.assertEqual((r.status_code, r.json()["code"]), (403, "plan_feature"))
+        r = self.device.post(f"/api/devices/chat/files/{f.pk}/ticket/")
+        self.assertEqual((r.status_code, r.json()["code"]), (403, "plan_feature"))
+
+    def test_the_owner_switching_files_off_stops_new_note_files(self) -> None:
+        from z_chat.models import ChatSettings
+
+        ChatSettings.objects.update_or_create(owner=self.a.owner, defaults={"allow_files": False})
+        r = self.device.post("/api/devices/chat/files/", {"name": "a.pdf", "size": 10, "local_ref": "C:/a.pdf"},
+                             format="json")
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json()["detail"], files.SHARING_OFF)

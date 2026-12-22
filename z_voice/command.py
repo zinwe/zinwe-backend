@@ -17,7 +17,10 @@ Order:
    didn't reach the threshold always comes back with low confidence and "Fill in the rest" (never a blocking error).
 
 Message targets: `group` -> the group's conversation id; `direct` (member) -> the other member's id; `admin` -> the
-member's id (owner) or null (a member's own admin chat).
+member's id (owner) or null (a member's own admin chat). A direct target is a member id, not a conversation id, because
+the two may have no direct chat yet: the client opens it with member-api C9 `POST /api/member/chat/direct/
+{member_id}` (200 existing / 201 new; a PC: `POST /api/devices/chat/direct/`), then posts with C5 (review finding 8; open for the lead to confirm with the
+portal and Windows lanes).
 """
 from __future__ import annotations
 

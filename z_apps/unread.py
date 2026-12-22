@@ -6,7 +6,8 @@
 
 - **Owner** (`Token`): `chats` = member lines in the owner's groups after the owner's read mark (never a direct chat:
   the owner never reaches one; only with team chat on the plan, inside the plan's history), as
-  `z_chat.services.unread_count(conv, None)`; `admin_chat` = members' lines in admin chats the owner hasn't read
+  `z_chat.services.unread_count(conv, None)`, **groups the owner muted not counted** (`Conversation.owner_muted`, the
+  dashboard bell's rule for group chats and the member side's rule; review finding 3); `admin_chat` = members' lines in admin chats the owner hasn't read
   (`z_devices.services.chat_tiles` `unread`), never a line about a member's private personal task (the H2 rule).
 - **Member** (`Member` session): `chats` = lines by others in the member's groups and direct chats after their read
   mark, while they were in the chat (`visible_lines` + `unread_count`), **muted chats not counted** (Lead default),
@@ -47,7 +48,8 @@ def owner_unread(owner: User) -> dict[str, int]:
     ent = entitlements_for(owner)
     if ent.has(plan.TEAM_CHAT):
         lines = ChatMessage.objects.filter(
-            conversation__owner=owner, conversation__kind=Conversation.Kind.GROUP, deleted_at__isnull=True,
+            conversation__owner=owner, conversation__kind=Conversation.Kind.GROUP, conversation__owner_muted=False,
+            deleted_at__isnull=True,
             system=False, sender_member__isnull=False,
             created_at__gt=Coalesce(F("conversation__owner_last_read_at"), _EPOCH))
         floor = ent.chat_since(now)
