@@ -297,7 +297,7 @@ class LiveVersionTests(_Case):
 
         async def go() -> None:
             app = await self.started()
-            first = await Poll(app, ticket, after=0).result()
+            first = await Poll(app, ticket, after=app.watermark).result()  # the head, as a client starts
             self.assertEqual(first.status, 200)
             nxt = first.json()["next_ticket"]
             outside_loop(lambda: rule(min_version="1.7.1"))
