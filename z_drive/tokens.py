@@ -2,14 +2,21 @@
 Token life (FILE-01, v18 §3.4, §3.15; item Z2b).
 
 - `access_token(owner_id)`: the cached access token, refreshed when under 5 minutes are left. The refresh runs inside
-  `transaction.atomic()` with `select_for_update()` on the connection row, so two API workers never refresh at once
-  (the second waits, then reads the fresh token). The Google call has the 10 s timeout.
+  a DURABLE `transaction.atomic()` with `select_for_update()` on the connection row, so two API workers never refresh
+  at once (the second waits, then reads the fresh token). ONE Google call (10 s timeout) runs under the lock.
+  It must be called outside any transaction (durable: a nested call raises RuntimeError), because a broken
+  connection is written, announced and mailed in its own commit; an outer rollback would undo all three.
 - A refresh answered `invalid_grant` (the owner removed Zinwe at Google, a password reset, the 7-day test-mode
   expiry) -> `broken` + `drive.changed` + ONE email per break ("Google Drive got disconnected from Zinwe…", no file
-  names). Other Google errors (5xx, timeout) are retried once with a short back-off; the state stays `connected` and
-  `last_error_*` is set.
+  names). Other Google errors (5xx, timeout): `last_error_*` is committed, the lock is released, and the whole call is
+  tried once more after a short back-off (outside the lock); the state stays `connected`.
+- A refresh also re-encrypts the refresh token with the writer key when an older key wrote it, so `key_id` is only
+  ever the key of EVERY blob on the row. Still, the proof that an old key can be dropped is `rotate_drive_keys`
+  saying "0 could not be read", not the `key_id` column.
 - Revoke paths: disconnect (oauth.py), account delete (`revoke_account`, called by `delete_customer` BEFORE the
-  cascade removes the rows), unfinished grants (`clean_grants`, hourly).
+  cascade removes the rows, and by a `pre_delete` signal for any other delete, e.g. the Django admin), unfinished
+  grants (`clean_grants`, hourly). Google's revoke drops the whole user+client grant, so a token whose Google account
+  is still connected somewhere is only wiped (`revoke_unless_in_use`).
 - `probe_idle`: connected rows not used for 7 days get one cheap `about.get`; `invalid_grant` -> broken.
 
 A token is never logged, never put in an event, an email or an answer.
@@ -52,8 +59,44 @@ def google_down() -> DriveRefused:
     return DriveRefused(503, "drive_unreachable", GOOGLE_DOWN)
 
 
+def account_in_use(sub: str, *, except_owner: int | None = None, except_grant: int | None = None,
+                   now: Any = None) -> bool:
+    """True when this Google account (`sub`) still backs a live link to Zinwe: a `connected` DriveConnection (any
+    company) or a parked grant that can still be finished.
+
+    Google's revoke endpoint drops the WHOLE user+client grant, not one token: revoking any token of an account kills
+    every refresh token that account gave our client, in every company. So a token of an account that is still in use
+    is only wiped on our side, never revoked (the live connection holds the same grant anyway, so nothing extra stays
+    open at Google). Spike Z0 confirms the revoke behaviour. `except_owner` leaves out that company's own rows (the
+    one being disconnected, deleted or replaced); `except_grant` leaves out the grant being refused."""
+    if not sub:
+        return False
+    conns = DriveConnection.objects.filter(google_sub=sub, state=DriveConnection.State.CONNECTED)
+    grants = DriveGrant.objects.filter(pending_sub=sub, finished_at__isnull=True, pending_refresh_enc__isnull=False,
+                                       pending_expires_at__gt=now or timezone.now())
+    if except_owner is not None:
+        conns = conns.exclude(owner_id=except_owner)
+        grants = grants.exclude(owner_id=except_owner)
+    if except_grant is not None:
+        grants = grants.exclude(pk=except_grant)
+    return conns.exists() or grants.exists()
+
+
+def revoke_unless_in_use(token: str, sub: str, why: str, *, except_owner: int | None = None,
+                         except_grant: int | None = None, now: Any = None) -> bool:
+    """`revoke_quietly`, except when the token's Google account is still in use (`account_in_use`): then the token
+    is only wiped by the caller, and nothing is sent to Google."""
+    if not token:
+        return False
+    if account_in_use(sub, except_owner=except_owner, except_grant=except_grant, now=now):
+        logger.info("drive: %s: the Google account is still connected, so the token is wiped, not revoked", why)
+        return False
+    return revoke_quietly(token, why)
+
+
 def revoke_quietly(token: str, why: str) -> bool:
-    """Revoke a token at Google; a failure is logged (never the token) and swallowed."""
+    """Revoke a token at Google; a failure is logged (never the token) and swallowed. Google drops the whole grant of
+    that account (see `account_in_use`), so callers that may share an account use `revoke_unless_in_use`."""
     if not token:
         return False
     try:
@@ -97,23 +140,29 @@ def mark_broken(conn: DriveConnection, code: str) -> None:
         transaction.on_commit(lambda: _send_broken_email(owner_id))
 
 
-def _refresh(refresh: str) -> dict[str, Any]:
-    """One refresh, retried once after a short back-off when Google is down (never for invalid_grant)."""
-    try:
-        return client().refresh(refresh)
-    except GoogleError as exc:
-        if exc.code != "unreachable":
-            raise
-    time.sleep(RETRY_BACKOFF_S)
-    return client().refresh(refresh)
+class _Unreachable(DriveRefused):
+    """503 `drive_unreachable` after a timeout / 5xx (not another Google error): `access_token` tries once more."""
 
 
 def access_token(owner_id: int, force_refresh: bool = False) -> str:
     """A live access token for the company's Drive. Raises `DriveRefused`: 503 `drive_off`, 409
-    `drive_not_connected`, 409 `drive_broken`, 503 `drive_unreachable` (Google down; try later)."""
+    `drive_not_connected`, 409 `drive_broken`, 503 `drive_unreachable` (Google down; try later).
+
+    Call it OUTSIDE any transaction (a nested call raises RuntimeError): a broken connection must commit on its own.
+    When Google is unreachable, the lock is let go and the call is tried once more after a short back-off."""
+    try:
+        return _access_token_once(owner_id, force_refresh)
+    except _Unreachable:
+        pass
+    time.sleep(RETRY_BACKOFF_S)
+    return _access_token_once(owner_id, force_refresh)
+
+
+def _access_token_once(owner_id: int, force_refresh: bool) -> str:
+    """One try: one Google call at most, under the row lock, in its own (durable) transaction."""
     require_enabled()
     outcome = ""
-    with transaction.atomic():
+    with transaction.atomic(durable=True):
         conn = DriveConnection.objects.select_for_update().filter(owner_id=owner_id).first()
         if conn is None or conn.state == DriveConnection.State.DISCONNECTED:
             raise not_connected()
@@ -134,7 +183,7 @@ def access_token(owner_id: int, force_refresh: bool = False) -> str:
             outcome = "broken"
         else:
             try:
-                body = _refresh(refresh)
+                body = client().refresh(refresh)
             except GoogleError as exc:
                 if exc.code == "invalid_grant":
                     mark_broken(conn, "invalid_grant")
@@ -143,7 +192,7 @@ def access_token(owner_id: int, force_refresh: bool = False) -> str:
                     conn.last_error_code = "google_unreachable" if exc.code == "unreachable" else "google_error"
                     conn.last_error_at = now
                     conn.save(update_fields=["last_error_code", "last_error_at", "updated_at"])
-                    outcome = "down"
+                    outcome = "unreachable" if exc.code == "unreachable" else "down"
             else:
                 access = str(body.get("access_token") or "")
                 expires_in = int(body.get("expires_in") or 3600)
@@ -152,6 +201,9 @@ def access_token(owner_id: int, force_refresh: bool = False) -> str:
                 new_refresh = str(body.get("refresh_token") or "")
                 if new_refresh and new_refresh != refresh:
                     conn.refresh_token_enc = crypto.encrypt(new_refresh, crypto.conn_aad(owner_id, "refresh_token"))
+                elif crypto.needs_rotation(conn.refresh_token_enc):
+                    # Written with an older key: re-encrypt it now, so the row's key_id is true for every blob.
+                    conn.refresh_token_enc = crypto.encrypt(refresh, crypto.conn_aad(owner_id, "refresh_token"))
                 conn.key_id = crypto.writer_key_id()
                 conn.last_ok_at = now
                 conn.last_error_code, conn.last_error_at = "", None
@@ -159,6 +211,8 @@ def access_token(owner_id: int, force_refresh: bool = False) -> str:
                 return access
     if outcome == "broken":
         raise broken()
+    if outcome == "unreachable":  # worth one more try, outside the lock
+        raise _Unreachable(503, "drive_unreachable", GOOGLE_DOWN)
     raise google_down()
 
 
@@ -174,7 +228,10 @@ def revoke_account(owner: Any) -> int:
     refresh token and every parked grant at Google. Failures are logged and the delete goes on. Returns how many
     tokens Google accepted. Drive files stay in the customer's Drive."""
     revoked = 0
+    if getattr(owner, "_zinwe_drive_revoked", False):
+        return 0  # already done for this delete (delete_customer, then the pre_delete signal)
     try:
+        owner._zinwe_drive_revoked = True
         conn = DriveConnection.objects.filter(owner_id=owner.pk).first()
         if conn is not None and conn.refresh_token_enc:
             try:
@@ -182,16 +239,25 @@ def revoke_account(owner: Any) -> int:
             except crypto.CryptoError:
                 logger.warning("drive: account delete: the refresh token of owner %s can't be read", owner.pk)
             else:
-                revoked += revoke_quietly(token, "account delete")
+                revoked += revoke_unless_in_use(token, conn.google_sub, "account delete", except_owner=owner.pk)
         for grant in DriveGrant.objects.filter(owner_id=owner.pk, finished_at__isnull=True,
                                                pending_refresh_enc__isnull=False):
-            revoked += _revoke_grant(grant, "account delete")
+            revoked += _revoke_grant(grant, "account delete", except_owner=owner.pk)
     except Exception:  # noqa: BLE001 -- a revoke problem never stops the delete
         logger.exception("drive: account delete revoke failed for owner %s", owner.pk)
     return revoked
 
 
-def _revoke_grant(grant: DriveGrant, why: str) -> int:
+def revoke_on_user_delete(sender: Any, instance: Any, **kwargs: Any) -> None:
+    """`pre_delete` on the user model: any delete path (the Django admin, a shell) revokes like `delete_customer`.
+    Runs before the cascade removes the encrypted tokens; never stops the delete."""
+    if getattr(instance, "is_staff", False):
+        return
+    revoke_account(instance)
+
+
+def _revoke_grant(grant: DriveGrant, why: str, *, except_owner: int | None = None, now: Any = None) -> int:
+    """Revoke a parked grant's token, unless its Google account is still connected (then the caller only wipes)."""
     if not grant.pending_refresh_enc:
         return 0
     try:
@@ -199,7 +265,8 @@ def _revoke_grant(grant: DriveGrant, why: str) -> int:
     except crypto.CryptoError:
         logger.warning("drive: %s: a parked grant of owner %s can't be read", why, grant.owner_id)
         return 0
-    return int(revoke_quietly(token, why))
+    return int(revoke_unless_in_use(token, grant.pending_sub, why, except_owner=except_owner, except_grant=grant.pk,
+                                    now=now))
 
 
 def wipe_grant(grant: DriveGrant) -> None:
@@ -232,7 +299,7 @@ def clean_grants(now: Any = None) -> GrantCleanResult:
             grant = DriveGrant.objects.select_for_update().filter(pk=pk, finished_at__isnull=True).first()
             if grant is None or not grant.pending_refresh_enc:
                 continue
-            result.revoked += _revoke_grant(grant, "unfinished grant")
+            result.revoked += _revoke_grant(grant, "unfinished grant", now=now)
             wipe_grant(grant)
             grant.pending_hash = None
             grant.save(update_fields=["pending_refresh_enc", "pending_access_enc", "verifier_enc", "pending_hash"])

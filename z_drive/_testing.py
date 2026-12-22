@@ -50,7 +50,11 @@ def id_token(sub: str = "g-sub-1", email: str = "ananya@kitecrest.in", **claims:
 
 class FakeGoogle:
     """In-memory Google: OAuth token endpoint, revoke, folders, files.get, about. Every call is recorded in `calls`
-    (name, args) with tokens as given, so tests can check what was revoked."""
+    (name, args) with tokens as given, so tests can check what was revoked.
+
+    Like Google, a revoke drops the WHOLE grant of that Google account (every refresh token issued to it so far; a
+    later consent issues live tokens again): a refresh with a dropped token answers `invalid_grant`. With
+    `unique_refresh` on, every code swap returns a new refresh token (`<refresh_token>-<n>`), as Google does."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
@@ -66,6 +70,10 @@ class FakeGoogle:
         self.files: dict[str, dict[str, Any]] = {}
         self.folder_counter = 0
         self.revoked: list[str] = []
+        self.unique_refresh = False
+        self.swaps = 0
+        self.token_sub: dict[str, str] = {}   # refresh token -> the Google account it was issued to
+        self.dead: set[str] = set()           # refresh tokens whose grant was revoked
 
     def _access(self) -> str:
         self.access_counter += 1
@@ -79,13 +87,19 @@ class FakeGoogle:
                                 "token_type": "Bearer",
                                 "id_token": id_token(**{"sub": self.sub, "email": self.email, **self.claims})}
         if self.refresh_token:
-            body["refresh_token"] = self.refresh_token
+            self.swaps += 1
+            token = f"{self.refresh_token}-{self.swaps}" if self.unique_refresh else self.refresh_token
+            self.token_sub[token] = self.sub
+            self.dead.discard(token)  # a new consent: a live grant again
+            body["refresh_token"] = token
         return body
 
     def refresh(self, refresh_token: str) -> dict[str, Any]:
         self.calls.append(("refresh", (refresh_token,)))
         if self.refresh_errors:
             raise self.refresh_errors.pop(0)
+        if refresh_token in self.dead:
+            raise GoogleError("invalid_grant", 400)
         return {"access_token": self._access(), "expires_in": 3599, "scope": self.scope}
 
     def revoke(self, token: str) -> None:
@@ -93,6 +107,12 @@ class FakeGoogle:
         if self.revoke_error is not None:
             raise self.revoke_error
         self.revoked.append(token)
+        sub = self.token_sub.get(token)
+        self.dead |= {t for t, s in self.token_sub.items() if s == sub} if sub is not None else {token}
+
+    def live(self, refresh_token: str) -> bool:
+        """Would Google still refresh with this token?"""
+        return refresh_token not in self.dead
 
     def create_folder(self, access: str, name: str, parent_id: str, app_properties: dict[str, str]) -> str:
         self.calls.append(("create_folder", (access, name, parent_id, dict(app_properties))))

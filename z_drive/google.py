@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import time
 import urllib.error
@@ -131,12 +132,19 @@ def jwt_claims(token: str) -> dict[str, Any]:
 
 
 def id_token_ok(claims: dict[str, Any], client_id: str) -> bool:
-    """aud = our client id, iss = Google, exp in the future, a verified email and a subject."""
+    """aud = our client id, iss = Google, exp in the future, a verified email and a subject. Never raises: an odd
+    claim (a non-numeric `exp`) is a refusal, so the callback answers `drive_error=google_error`, not a 500."""
+    try:
+        exp = float(claims.get("exp") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(exp):
+        return False
     return (
         bool(client_id)
         and claims.get("aud") == client_id
         and claims.get("iss") in GOOGLE_ISSUERS
-        and int(claims.get("exp") or 0) > time.time()
+        and exp > time.time()
         and claims.get("email_verified") in (True, "true", "True")
         and bool(str(claims.get("sub") or ""))
         and bool(str(claims.get("email") or ""))

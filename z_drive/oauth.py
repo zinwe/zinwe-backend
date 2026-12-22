@@ -10,10 +10,17 @@ Connect Google Drive (FILE-01, v18 §3.3, DR1/DR2; item Z2a). Server-side code f
    10 min) -> the redirect to the Storage page's finish screen. Any failure -> `?drive_error=<code>`; a grant we refuse
    is revoked at Google.
 3. `finish(owner, pending)`: only the owner who STARTED the flow can finish it (else 403 `not_your_pending` and the
-   parked grant is revoked at once). This stops the "attacker starts a connect in their own account and sends the
-   Google link to a victim" attack: the victim's browser holds the pending id but not the attacker's token.
-4. `disconnect(owner)`: revoke at Google (a failure is logged; we disconnect anyway), wipe both token blobs, keep the
-   Google account id, the folder ids and the rules.
+   parked grant is revoked at once, unless its Google account is connected; see below). This stops the "attacker
+   starts a connect in their own account and sends the Google link to a victim" attack: the victim's browser holds
+   the pending id but not the attacker's token.
+4. `disconnect(owner)`: under the row lock, read and wipe both token blobs (keep the Google account id, the folder
+   ids and the rules), commit, then revoke the token read under the lock at Google (a failure is logged; the
+   disconnect stands).
+
+Google's revoke drops the WHOLE user+client grant, not one token. So a token is never revoked while its Google
+account still backs a live link (`tokens.revoke_unless_in_use`): a same-account reconnect, an abandoned or refused
+grant of an account that is connected, or a disconnect while another company uses the same Google account only wipe
+the token on our side.
 """
 from __future__ import annotations
 
@@ -33,7 +40,7 @@ from . import crypto, events, folders
 from .config import PENDING_EXPIRED, NOT_YOUR_PENDING, DriveRefused, portal_url, require_enabled, drive_enabled
 from .google import AUTH_URL, DRIVE_FILE_SCOPE, SCOPES, GoogleError, client, granted_scopes, id_token_ok, jwt_claims
 from .models import DriveConnection, DriveGrant, DriveRules
-from .tokens import revoke_quietly, wipe_grant
+from .tokens import revoke_unless_in_use, wipe_grant
 
 logger = logging.getLogger("zinwe.drive")
 
@@ -92,10 +99,11 @@ def finish_url(pending: str) -> str:
     return portal_url(f"{STORAGE_PATH}?{urlencode({'drive': 'finish', 'pending': pending})}")
 
 
-def _refuse_tokens(tokens: Mapping[str, Any], why: str) -> None:
-    """A grant we won't keep: revoke what Google gave (the refresh token revokes the whole grant)."""
+def _refuse_tokens(tokens: Mapping[str, Any], sub: str, why: str) -> None:
+    """A grant we won't keep: revoke what Google gave (the refresh token revokes the whole grant), unless that
+    Google account is still connected (then revoking would kill the live connection too: we only drop it)."""
     token = str(tokens.get("refresh_token") or tokens.get("access_token") or "")
-    revoke_quietly(token, why)
+    revoke_unless_in_use(token, sub, why)
 
 
 def callback(params: Mapping[str, str]) -> str:
@@ -127,16 +135,17 @@ def callback(params: Mapping[str, str]) -> str:
     except GoogleError as exc:
         logger.warning("drive: code swap failed (%s, status %s)", exc.code, exc.status)
         return error_url("google_error")
-    if DRIVE_FILE_SCOPE not in granted_scopes(tokens.get("scope")):
-        _refuse_tokens(tokens, "scope_missing")
-        return error_url("scope_missing")
     claims = jwt_claims(str(tokens.get("id_token") or ""))
+    sub = str(claims.get("sub") or "")[:64]  # read from Google over TLS; only used to spare a connected account
+    if DRIVE_FILE_SCOPE not in granted_scopes(tokens.get("scope")):
+        _refuse_tokens(tokens, sub, "scope_missing")
+        return error_url("scope_missing")
     if not id_token_ok(claims, settings.ZINWE_DRIVE_CLIENT_ID):
-        _refuse_tokens(tokens, "bad id token")
+        _refuse_tokens(tokens, sub, "bad id token")
         return error_url("google_error")
     refresh, access = str(tokens.get("refresh_token") or ""), str(tokens.get("access_token") or "")
     if not refresh:
-        _refuse_tokens(tokens, "no_refresh")
+        _refuse_tokens(tokens, sub, "no_refresh")
         return error_url("no_refresh")
     pending = secrets.token_urlsafe(32)
     with transaction.atomic():
@@ -171,13 +180,14 @@ def finish(owner: Any, pending: Any) -> dict[str, Any]:
         raise _pending_expired()
     now = timezone.now()
     refuse: DriveRefused | None = None
-    revoke_token = ""
+    revoke_token, revoke_sub, revoke_grant = "", "", None
     taken: dict[str, Any] = {}
     with transaction.atomic():
         grant = DriveGrant.objects.select_for_update().filter(pending_hash=_hash(pending)).first()
         if grant is None:
             raise _pending_expired()
         parked = grant.finished_at is None and grant.pending_refresh_enc is not None
+        revoke_sub, revoke_grant = grant.pending_sub, grant.pk
         if grant.owner_id != owner.pk:
             # Someone else's flow: never bind it here; the parked grant is revoked at once.
             if parked:
@@ -219,7 +229,7 @@ def finish(owner: Any, pending: Any) -> dict[str, Any]:
             else:
                 _connect(owner, taken, now)
     if revoke_token:
-        revoke_quietly(revoke_token, "finish refused")
+        revoke_unless_in_use(revoke_token, revoke_sub, "finish refused", except_grant=revoke_grant)
     if refuse is not None:
         raise refuse
     _make_folders(owner.pk)
@@ -230,10 +240,13 @@ def _connect(owner: Any, taken: dict[str, Any], now: Any) -> None:
     """Inside finish's transaction: write the connection, the default rules, `drive.changed`, analytics."""
     from z_analytics.services import track
 
+    # Lock the owner's user row first: two finishes of the same company (two tabs) then run one after the other, so
+    # the second sees the first one's connection instead of inserting a second row (IntegrityError -> 500).
+    type(owner).objects.select_for_update().filter(pk=owner.pk).first()
     conn = DriveConnection.objects.select_for_update().filter(owner=owner).first()
     if conn is None:
         conn = DriveConnection(owner=owner)
-    old_token = ""
+    old_token, old_sub = "", conn.google_sub
     if conn.refresh_token_enc:  # a live connection being replaced: its token is revoked after commit
         try:
             old_token = crypto.decrypt(conn.refresh_token_enc, crypto.conn_aad(owner.pk, "refresh_token"))
@@ -265,8 +278,10 @@ def _connect(owner: Any, taken: dict[str, Any], now: Any) -> None:
     events.drive_changed(owner.pk)
     owner_id = owner.pk
     transaction.on_commit(lambda: track("drive_connected", {"same_account": same_account}, ref=owner))
-    if old_token and old_token != taken["refresh"]:
-        transaction.on_commit(lambda: revoke_quietly(old_token, "replaced connection"))
+    if old_token and old_token != taken["refresh"] and not same_account:
+        # Another Google account replaced this one: its grant is revoked after commit, unless that account is still
+        # connected elsewhere. The SAME account is never revoked here: Google would drop the new token with it.
+        transaction.on_commit(lambda: revoke_unless_in_use(old_token, old_sub, "replaced connection"))
     logger.info("drive: owner %s connected Google Drive", owner_id)
 
 
@@ -296,22 +311,25 @@ def disconnect(owner: Any) -> dict[str, Any]:
     from .status import status_json
 
     require_enabled()
-    conn = DriveConnection.objects.filter(owner=owner).first()
-    if conn is None or conn.state == DriveConnection.State.DISCONNECTED:
-        return status_json(owner)
-    token = ""
-    if conn.refresh_token_enc:
-        try:
-            token = crypto.decrypt(conn.refresh_token_enc, crypto.conn_aad(owner.pk, "refresh_token"))
-        except crypto.CryptoError:
-            logger.warning("drive: disconnect: the refresh token of owner %s can't be read", owner.pk)
-    revoke_quietly(token, "disconnect")  # first, as v18 §3.3 says; a failure is logged and we go on
+    token, sub = "", ""
     with transaction.atomic():
-        conn = DriveConnection.objects.select_for_update().get(owner=owner)
+        # Read and wipe under the row lock: a finish that commits meanwhile can't leave a token we wiped unrevoked.
+        conn = DriveConnection.objects.select_for_update().filter(owner=owner).first()
+        if conn is None or conn.state == DriveConnection.State.DISCONNECTED:
+            return status_json(owner)
+        sub = conn.google_sub
+        if conn.refresh_token_enc:
+            try:
+                token = crypto.decrypt(conn.refresh_token_enc, crypto.conn_aad(owner.pk, "refresh_token"))
+            except crypto.CryptoError:
+                logger.warning("drive: disconnect: the refresh token of owner %s can't be read", owner.pk)
         conn.state = DriveConnection.State.DISCONNECTED
         conn.refresh_token_enc = b""
         conn.access_token_enc, conn.access_expires_at = None, None
         conn.disconnected_at = timezone.now()
         conn.save()
         events.drive_changed(owner.pk)
+    # After the commit: the token read under the lock is revoked at Google (v18 §3.3; a failure is logged and the
+    # disconnect stands), unless another company still uses the same Google account.
+    revoke_unless_in_use(token, sub, "disconnect", except_owner=owner.pk)
     return status_json(owner)
