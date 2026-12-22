@@ -701,10 +701,13 @@ class DueReminderTests(_Case):
 
     def test_old_keys_are_removed_and_off_means_nothing(self) -> None:
         old = PushSent.objects.create(key="due-day-1-2026-11-01")
-        PushSent.objects.filter(pk=old.pk).update(sent_at=timezone.now() - timedelta(days=8))
+        # 8 days before the run's own clock (9 Dec), never the wall clock: once the real date passed ~17 Dec,
+        # "now - 8 days" was after 9 Dec and the key was no longer old for the run.
+        run_at = local(9, 11)
+        PushSent.objects.filter(pk=old.pk).update(sent_at=run_at - timedelta(days=8))
         self.task("Today", local(9, 23, 59))
         with self.settings(ZINWE_FCM_SENDER="off"):
-            result = self.run_jobs(local(9, 11))
+            result = self.run_jobs(run_at)
         self.assertEqual((result.pruned, result.day), (1, 0))
         self.assertIn("phone push off", result.summary())
         self.assertEqual(self.sent(), [])
