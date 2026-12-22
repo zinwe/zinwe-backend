@@ -65,6 +65,15 @@ class ConnectView(_OwnerDriveView):
         return Response(oauth.start(request.user))
 
 
+class PeekView(_OwnerDriveView):
+    """POST /api/drive/connect/peek/ {pending} -> {google_email} (core C48(a)); 404 not_your_pending otherwise.
+    Read-only: the finish screen shows the account before the owner taps Connect."""
+
+    def post(self, request: Request) -> Response:
+        data = request.data if isinstance(request.data, dict) else {}
+        return Response(oauth.peek(request.user, data.get("pending")))
+
+
 class FinishView(_OwnerDriveView):
     """POST /api/drive/connect/finish/ {pending} -> DriveStatus; 400 pending_expired; 403 not_your_pending."""
 

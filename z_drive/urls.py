@@ -8,6 +8,7 @@ app_name = "z_drive"
 urlpatterns = [
     path("", views.DriveStatusView.as_view(), name="status"),
     path("connect/", views.ConnectView.as_view(), name="connect"),
+    path("connect/peek/", views.PeekView.as_view(), name="peek"),  # core C48(a)
     path("connect/finish/", views.FinishView.as_view(), name="finish"),
     path("callback/", views.CallbackView.as_view(), name="callback"),
     path("disconnect/", views.DisconnectView.as_view(), name="disconnect"),

@@ -171,6 +171,23 @@ def _pending_expired() -> DriveRefused:
     return DriveRefused(400, "pending_expired", PENDING_EXPIRED)
 
 
+def peek(owner: Any, pending: Any) -> dict[str, Any]:
+    """core C48(a): `POST /api/drive/connect/peek/ {pending}` -> `{google_email}` of a parked grant THIS owner started,
+    still finishable, so the finish screen can say "Connect {google_email} to {company}?". Consumes nothing (no write,
+    no revoke). Anything else (unknown, expired, finished, or another owner's flow) -> 404 `not_your_pending`, the
+    same answer for every case so nothing about another account leaks."""
+    require_enabled()
+    refused = DriveRefused(404, "not_your_pending", NOT_YOUR_PENDING)
+    if not isinstance(pending, str) or not pending or len(pending) > 200:
+        raise refused
+    grant = DriveGrant.objects.filter(pending_hash=_hash(pending)).first()
+    if (grant is None or grant.owner_id != owner.pk or grant.finished_at is not None
+            or grant.pending_refresh_enc is None or grant.pending_expires_at is None
+            or grant.pending_expires_at < timezone.now() or not grant.pending_email):
+        raise refused
+    return {"google_email": grant.pending_email}
+
+
 def finish(owner: Any, pending: Any) -> dict[str, Any]:
     """The owner tapped Connect on the finish screen -> DriveStatus."""
     from .status import status_json
