@@ -180,10 +180,32 @@ class AppAccessTests(_Case):
         self.assertEqual((listed[self.c.member.pk]["app_access"], listed[self.c.member.pk]["app_sessions"]),
                          (True, 2))
 
+    def test_member_json_splits_sessions_by_kind(self) -> None:
+        # core C48(c) (DECISIONS L73(2)): phone = android/ios; member web and the Chrome extension are browsers; dead
+        # sessions (revoked, idle) count in neither, and phone + browser always equals app_sessions.
+        make_session(self.c.member, platform="chrome", app="extension", device_name="Chrome extension")
+        make_session(self.c.member, platform="ios", device_name="iPhone")
+        make_session(self.c.member, platform="android", revoked_at=timezone.now())
+        make_session(self.c.member, platform="web", last_used_at=timezone.now() - timedelta(days=IDLE_DAYS + 1))
+        listed = {m["id"]: m for m in self.as_owner().get("/api/devices/members/").json()}
+        row = listed[self.c.member.pk]
+        self.assertEqual(row["sessions_by_kind"], {"phone": 2, "browser": 2})
+        self.assertEqual(row["app_sessions"], 4)
+        response = self.patch({"role": ""})  # the one-member answer works its own summary out
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["sessions_by_kind"], {"phone": 2, "browser": 2})
+
+    def test_a_member_without_sessions_has_zero_of_each_kind(self) -> None:
+        MemberSession.objects.filter(member=self.c.member).delete()
+        listed = {m["id"]: m for m in self.as_owner().get("/api/devices/members/").json()}
+        self.assertEqual((listed[self.c.member.pk]["app_sessions"], listed[self.c.member.pk]["sessions_by_kind"]),
+                         (0, {"phone": 0, "browser": 0}))
+
     def test_off_signs_out_every_phone_and_refuses_sign_in_pc_keeps_working(self) -> None:
         response = self.patch({"app_access": False})
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual((response.json()["app_access"], response.json()["app_sessions"]), (False, 0))
+        self.assertEqual(response.json()["sessions_by_kind"], {"phone": 0, "browser": 0})
         for token in (self.c.member_token, self.web_token):
             self.assert_signed_out(token, "app_access_off")
         self.assertEqual(set(MemberSession.objects.filter(member=self.c.member).values_list("revoke_reason",

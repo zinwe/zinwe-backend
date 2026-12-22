@@ -359,9 +359,11 @@ class MemberTests(DeviceTestCase):
                 "id", "name", "email", "member_id", "role", "is_active", "created_at",
                 "online", "device", "download_url", "unread", "last_message", "picture",
                 "app_access", "app_sessions",  # v1.7 BE-03 (core §4.3)
+                "sessions_by_kind",  # core C48(c)
             },
         )
         self.assertEqual((row["app_access"], row["app_sessions"]), (True, 0))
+        self.assertEqual(row["sessions_by_kind"], {"phone": 0, "browser": 0})
 
     def test_member_shows_online_after_a_heartbeat(self) -> None:
         token = self.enroll().json()["device_token"]
