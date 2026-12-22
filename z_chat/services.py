@@ -293,6 +293,9 @@ def update_group(owner: User, group: Conversation, data: dict[str, Any]) -> Conv
     """PATCH groups/<id>/: name, icon, member_ids, announce (each change is a line in the chat), pinned, muted."""
     group = Conversation.objects.select_for_update().get(pk=group.pk, kind=GROUP)
     prefs_before = owner_prefs(owner) if {"pinned", "muted"} & set(data) else None
+    if data.get("pinned") and not group.owner_pinned and len(prefs_before["pins"]) >= MAX_PINS:
+        # core C48(d): a 4th pin is refused before anything is written, with the member side's answer.
+        raise ChatRefused(f"You can pin up to {MAX_PINS} chats.", field="pinned")
     now = timezone.now()
     lines: list[str] = []
     fields: list[str] = []

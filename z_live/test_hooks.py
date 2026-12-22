@@ -674,16 +674,39 @@ class FlagsAndPrefsTests(_Case):
                                               defaults={"owner_prefs": {"pins": [g], "muted": [g], "marked": [g]}})
         self.assertEqual(chat.owner_prefs(self.c.owner), {"pins": [], "muted": [], "marked": [g]})
 
-    def test_a_fourth_group_pin_keeps_the_three_pin_cap(self) -> None:
+    def test_a_fourth_group_pin_is_refused_and_writes_nothing(self) -> None:
+        # core C48(d) (DECISIONS L76): 400 on `pinned` with the member side's words; nothing written, nothing sent.
         self.as_owner()
         pins = [f"p{self.c.member.pk}", f"p{self.priya.pk}", "p999"]
         self.api.put("/api/chat/prefs/", {"pins": pins, "muted": [], "marked": []}, format="json")
         self.clear()
-        r = self.api.patch(f"/api/chat/groups/{self.group.pk}/", {"pinned": True}, format="json")
-        self.assertEqual(r.status_code, 200, r.content)
+        r = self.api.patch(f"/api/chat/groups/{self.group.pk}/", {"pinned": True, "name": "Renamed"}, format="json")
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertEqual(r.json(), {"pinned": ["You can pin up to 3 chats."]})
+        self.group.refresh_from_db()
+        self.assertFalse(self.group.owner_pinned)
+        self.assertNotEqual(self.group.name, "Renamed")  # the rest of the PATCH is not written either
         self.assertEqual(self.api.get("/api/chat/prefs/").json()["pins"], pins)
         self.assertEqual(ChatSettings.objects.get(owner=self.c.owner).owner_prefs["pins"], pins)
-        self.assertNotIn("chat.prefs", self.types())  # the answer did not change, so nothing to send
+        self.assertEqual(self.rows(), [])
+
+    def test_a_group_already_pinned_can_be_patched_pinned_again_at_the_cap(self) -> None:
+        self.as_owner()
+        g = f"g{self.group.pk}"
+        pins = [f"p{self.c.member.pk}", f"p{self.priya.pk}", g]
+        self.api.put("/api/chat/prefs/", {"pins": pins, "muted": [], "marked": []}, format="json")
+        r = self.api.patch(f"/api/chat/groups/{self.group.pk}/", {"pinned": True, "muted": True}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual((r.json()["pinned"], r.json()["muted"]), (True, True))
+        self.assertEqual(self.api.get("/api/chat/prefs/").json()["pins"], pins)
+
+    def test_a_third_group_pin_is_still_allowed(self) -> None:
+        self.as_owner()
+        pins = [f"p{self.c.member.pk}", f"p{self.priya.pk}"]
+        self.api.put("/api/chat/prefs/", {"pins": pins, "muted": [], "marked": []}, format="json")
+        r = self.api.patch(f"/api/chat/groups/{self.group.pk}/", {"pinned": True}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(self.api.get("/api/chat/prefs/").json()["pins"], [*pins, f"g{self.group.pk}"])
 
     def test_a_prefs_put_that_changes_nothing_sends_nothing(self) -> None:
         self.as_owner()
