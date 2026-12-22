@@ -21,7 +21,7 @@ from . import crypto, events
 from .access import is_creator
 from .models import Note, SecretCard, SecretReveal
 from .render import SECRET_FIELDS, secret_expired
-from .services import NO_EXTENSION_SECRET, NoteForbidden, NoteGone, NoteRefused, get_note
+from .services import NO_EXTENSION_SECRET, NoteForbidden, NoteGone, NoteRefused, get_note, one_of
 from .viewer import Viewer
 
 EXPIRES = {"1h": timedelta(hours=1), "1d": timedelta(days=1), "7d": timedelta(days=7), "30d": timedelta(days=30)}
@@ -66,7 +66,7 @@ def parse_secret(raw: Any, *, creating: bool, card_type: str | None = None) -> S
     if not isinstance(raw, dict):
         raise NoteRefused("Fill in the Secret card.", field="secret")
     kind = raw.get("type", card_type) if creating else card_type
-    if kind not in SECRET_FIELDS:
+    if not one_of(kind, SECRET_FIELDS):
         raise NoteRefused("Pick login, password, key or card.", field="secret")
     allowed = SECRET_FIELDS[kind]
     fields_raw = raw.get("fields")
@@ -91,7 +91,7 @@ def parse_secret(raw: Any, *, creating: bool, card_type: str | None = None) -> S
             raise NoteRefused("Fill in the Secret card.", field="secret")
     expires_given = "expires" in raw
     expires = raw.get("expires")
-    if expires is not None and expires not in EXPIRES:
+    if expires is not None and not one_of(expires, EXPIRES):
         raise NoteRefused("Pick 1h, 1d, 7d, 30d or keep.", field="secret")
     after_view = raw.get("after_view")
     if after_view is not None and not isinstance(after_view, bool):
@@ -142,10 +142,19 @@ def _seal(card: SecretCard, fields: dict[str, str]) -> None:
         raise
 
 
+def chosen_expiry(card: SecretCard) -> timedelta:
+    """The auto-delete time the creator picked (1h / 1d / 7d / 30d). Not stored: every write of `expires_at` (create,
+    PUT) also sets `updated_at` to the same `now`, and nothing else moves either, so their gap IS the choice (the
+    nearest of the four absorbs any rounding)."""
+    gap = card.expires_at - card.updated_at
+    return min(EXPIRES.values(), key=lambda choice: abs(choice - gap))
+
+
 @sensitive_variables("spec", "current", "merged")
 def update_card(viewer: Viewer, note_id: Any, raw: Any) -> Note | None:
     """`PUT /api/notes/<id>/secret/` (creator only): the given fields replace those values (others kept), `expires`
-    counts again from now, `after_view` switches. None = not in the caller's audience (or not a card)."""
+    counts again from now (a new choice, or the card's own one when the body has no `expires`, §4.6 "from the last
+    change"), `after_view` switches. None = not in the caller's audience (or not a card)."""
     with transaction.atomic():
         note = get_note(viewer, note_id, lock=True)
         if note is None or note.kind != Note.Kind.SECRET:
@@ -172,6 +181,9 @@ def update_card(viewer: Viewer, note_id: Any, raw: Any) -> Note | None:
             _seal(card, merged)
         if spec.expires_given:
             card.expires_at = now + EXPIRES[spec.expires] if spec.expires else None
+        elif card.expires_at is not None:
+            # §4.6: `expires` counts "from the last change", so any change restarts the card's chosen time.
+            card.expires_at = now + chosen_expiry(card)
         if spec.after_view is not None:
             card.after_view = spec.after_view
         card.updated_at = now
@@ -208,15 +220,22 @@ def reveal(viewer: Viewer, note_id: Any, raw: Any) -> Revealed | None:
     if not isinstance(raw, dict):
         raise NoteRefused("Say what to reveal.", field="purpose")
     purpose = raw.get("purpose")
-    if purpose not in PURPOSES:
+    if not one_of(purpose, PURPOSES):
         raise NoteRefused("Pick show or copy.", field="purpose")
     field = raw.get("field")
+    if field is not None and not isinstance(field, str):
+        raise NoteRefused("Name one field, or none for all.", field="field")
     unlock = raw.get("unlock") or "none"
-    if unlock not in UNLOCKS:
+    if not one_of(unlock, UNLOCKS):
         raise NoteRefused("Pick biometric, device_pin or none.", field="unlock")
     if viewer.is_android and unlock == "none":
         raise UNLOCK_REQUIRED
     with transaction.atomic():
+        # The audience again, under the note's row lock: an unshare (it locks the same row) that committed after the
+        # check above now wins, so access removed a moment ago never lets one more reveal through.
+        note = get_note(viewer, note_id, lock=True)
+        if note is None or note.kind != Note.Kind.SECRET:
+            return None
         card = SecretCard.objects.select_for_update().select_related("note", "dek").filter(note=note).first()
         now = timezone.now()
         if card is None or secret_expired(card, now):
@@ -269,8 +288,10 @@ def reveal_log(viewer: Viewer, note_id: Any) -> list[dict[str, Any]] | None:
 
 
 def wipe_card(note: Note, now: datetime) -> None:
-    """The blob goes (in the caller's transaction): a deleted or expired card can never be opened again."""
-    SecretCard.objects.filter(note=note).update(blob=None, wiped_at=now)
+    """The blob goes (in the caller's transaction): a deleted or expired card can never be opened again. Its plain
+    columns go too (`hint`, a card's last 4 digits; `site`, a login's host), like the note's title and body: the
+    90-day tombstone keeps only what the reveal log needs."""
+    SecretCard.objects.filter(note=note).update(blob=None, wiped_at=now, hint="", site="")
 
 
 # --- jobs (§4.6, §12) ----------------------------------------------------------------------------------------------

@@ -226,13 +226,30 @@ def ensure_company_key(owner_id: int) -> Any:
         return found
 
 
+def sealing_key(owner_id: int) -> Any:
+    """The company's active DEK row, LOCKED (`select_for_update`) until the caller's transaction ends, and checked
+    live under that lock. A rotation retires old versions only while holding the same row locks (`_retire_old`), so
+    a card sealed here either commits before the retirement looks for stragglers (and is re-sealed by it) or waits
+    and then picks the new version: no card is ever left on a retired, emptied key (S8). Callers run inside
+    `transaction.atomic()` (create, PUT secret)."""
+    from .models import CompanyKey
+
+    for _ in range(5):
+        ck = ensure_company_key(owner_id)
+        with transaction.atomic():  # a savepoint inside the caller's transaction: the row lock lasts until it ends
+            locked = CompanyKey.objects.select_for_update().filter(pk=ck.pk, retired_at__isnull=True).first()
+        if locked is not None:
+            return locked
+    raise SecretCryptoError("The Secret card key is being changed. Try again.")
+
+
 @sensitive_variables("fields", "plain", "dek")
 def seal(card: Any, fields: dict[str, str], ck: Any | None = None) -> None:
-    """Encrypt `fields` into `card.blob` under the company's active DEK (or `ck`); sets `card.dek`. The card's note
-    must be saved (its id is in the AAD). Never logs or raises with a value."""
+    """Encrypt `fields` into `card.blob` under the company's active DEK (locked, `sealing_key`) or `ck`; sets
+    `card.dek`. The card's note must be saved (its id is in the AAD). Never logs or raises with a value."""
     ring = keyring()
     owner_id = card.note.owner_id
-    ck = ck or ensure_company_key(owner_id)
+    ck = ck or sealing_key(owner_id)
     try:
         plain = json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     except Exception:  # noqa: BLE001
@@ -339,10 +356,43 @@ def rotate_dek(owner_id: int, batch: int = BATCH) -> RotationResult:
         last_pk = pks[-1]
         for pk in pks:
             _reseal_one(pk, target, out)
-    with transaction.atomic():
-        CompanyKey.objects.filter(owner_id=owner_id, retired_at__isnull=True).exclude(pk=target.pk).update(
-            retired_at=timezone.now(), wrapped=b"")
+    _retire_old(owner_id, target, out)
     return out
+
+
+RETIRE_TRIES = 20
+
+
+def cards_on(key_ids: list[int]) -> list[int]:
+    """Cards still pointing at these key versions (wiped ones too: they follow the move)."""
+    from .models import SecretCard
+
+    return list(SecretCard.objects.filter(dek_id__in=key_ids).order_by("pk").values_list("pk", flat=True))
+
+
+def _retire_old(owner_id: int, target: Any, out: RotationResult) -> None:
+    """
+    Retire every older live version, race-free (S8). Under row locks on those versions (the same locks
+    `sealing_key` takes while a card is sealed), look again for cards on them: a create that picked an old version
+    before `target` existed has either committed by now (found here) or waits on the lock and then sees it retired.
+    Stragglers are re-sealed OUTSIDE the lock (a card lock is never taken while key locks are held, so no deadlock
+    with a PUT that holds its card and waits for a key) and the check runs again, until none is left.
+    """
+    from .models import CompanyKey
+
+    for _ in range(RETIRE_TRIES):
+        with transaction.atomic():
+            old = list(CompanyKey.objects.select_for_update().filter(owner_id=owner_id, retired_at__isnull=True)
+                       .exclude(pk=target.pk).order_by("pk").values_list("pk", flat=True))
+            if not old:
+                return
+            stray = cards_on(old)
+            if not stray:
+                CompanyKey.objects.filter(pk__in=old).update(retired_at=timezone.now(), wrapped=b"")
+                return
+        for pk in stray:
+            _reseal_one(pk, target, out)
+    raise SecretCryptoError("Old Secret card keys are still in use. Run rotate-dek again.")
 
 
 @sensitive_variables("fields")

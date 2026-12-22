@@ -62,6 +62,18 @@ def secret_expired(card: Any, now: Any = None) -> bool:
     return due is not None and due <= (now or timezone.now())
 
 
+def removed_reason(note: Any) -> str:
+    """Why a deleted note is gone, the same word its `note.removed` event used: `expired` for a Secret card wiped at
+    or after its auto-delete time (the hourly job, or a delete of a card already past it), else `deleted`."""
+    if note.kind == Note.Kind.SECRET:
+        card = getattr(note, "secret", None)
+        if card is not None and card.wiped_at is not None:
+            due = secret_due(card)
+            if due is not None and due <= card.wiped_at:
+                return "expired"
+    return "deleted"
+
+
 class Renderer:
     """Renders a batch of notes for one viewer with a fixed number of queries (no N+1 in lists)."""
 
@@ -165,7 +177,7 @@ class Renderer:
 
     def note(self, note: Note) -> dict[str, Any]:
         if note.deleted_at is not None:
-            return tombstone(note, "deleted")
+            return tombstone(note, removed_reason(note))
         creator = is_creator(self.viewer, note)
         share: dict[str, Any] = {
             "mode": note.share_mode, "owner": bool(note.share_owner or note.share_mode == Note.Share.TEAM),

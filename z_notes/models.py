@@ -144,6 +144,26 @@ class NoteRemoval(models.Model):
         indexes = [models.Index(fields=["subject", "at"], name="z_notes_removal_subject_at")]
 
 
+class NoteMemberOff(models.Model):
+    """
+    When notes saw a member of this company switched off, or moved to another company (§3.3, Lead default Q3): the
+    start of the 30-day keep for their private notes and private Secret cards. Written by the hourly job for anyone
+    with private notes it finds gone (so the keep is 30 days plus at most one job interval); removed by the job when
+    they are back (re-activated, or moved back), which keeps every note. After 30 days the job deletes and wipes
+    those notes. No signal on Member: nothing outside z_notes changes, and old-state migration tests stay untouched.
+    """
+
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
+    member = models.ForeignKey("z_devices.Member", on_delete=models.CASCADE, related_name="+")
+    since = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["owner", "member"], name="z_notes_member_off_once")]
+
+    def __str__(self) -> str:
+        return f"member {self.member_id} off in company {self.owner_id}"
+
+
 class NoteInk(models.Model):
     """A drawing (§5): stroke JSON v1 + a <= 40 KB preview, always kept; the PNG file is optional."""
 

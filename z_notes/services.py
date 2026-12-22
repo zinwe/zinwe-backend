@@ -41,7 +41,6 @@ ITEM_MAX = 500
 LINK_MAX = 2000
 LIVE_NOTES_MAX = 5000
 SHARE_MAX = 500
-SOURCE_MAX_BYTES = 2048
 CLIENT_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 Q_MIN, Q_MAX = 2, 100
 LIST_DEFAULT, LIST_MAX = 50, 200
@@ -53,6 +52,18 @@ ICON_MAX_PIXELS = 1024 * 1024
 KINDS = {k.value for k in Note.Kind}
 SCOPES = {"mine", "shared", "all"}
 VIAS = {v.value for v in Note.Via}
+SHARE_MODES = {m.value for m in Note.Share}
+# `source` (§3.4): where a note was made from. Only these keys, typed, like tasks §6.5 (`kind`, `id`, `url`) plus the
+# page `title` the extension sends on Save page (§10.4 EXT-02). Anything else is refused, so a client can never park a
+# `fields` key (live guard e) or other data in a NoteJSON the whole audience receives.
+SOURCE_KINDS = {"web", "page", "chat_line", "admin_line", "voice", "share"}
+SOURCE_KEYS = {"kind", "id", "url", "title"}
+SOURCE_TITLE_MAX = 300
+
+
+def one_of(value: Any, choices: Any) -> bool:
+    """`value in choices` for a JSON value: a list or object is never a choice (and never a 500 on an unhashable)."""
+    return isinstance(value, str) and value in choices
 
 
 class NoteRefused(Exception):
@@ -113,17 +124,43 @@ def _encode_cursor(data: dict[str, Any]) -> str:
     return base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).decode().rstrip("=")
 
 
+def _aware(raw: Any) -> datetime:
+    """An ISO time with its zone from a cursor (ValueError otherwise)."""
+    if not isinstance(raw, str):
+        raise ValueError
+    stamp = parse_datetime(raw)
+    if stamp is None or stamp.tzinfo is None:
+        raise ValueError
+    return stamp
+
+
+def _whole(raw: Any) -> int:
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw < 0:
+        raise ValueError
+    return raw
+
+
 def _decode_cursor(raw: str | None) -> dict[str, Any] | None:
+    """A cursor made by `_encode_cursor`, checked part by part: anything else (hand-made, cut, old) is a 400."""
     if not raw:
         return None
     try:
         data = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
-        stamp = parse_datetime(data["s"])
-        if stamp is None or data.get("p") not in ("n", "r"):
+        if not isinstance(data, dict):
             raise ValueError
-        data["s"] = stamp
-        return data
-    except (ValueError, KeyError, TypeError, binascii.Error, json.JSONDecodeError):
+        out: dict[str, Any] = {"s": _aware(data.get("s")), "p": data.get("p")}
+        if out["p"] == "n":
+            key = data.get("k")
+            if not isinstance(key, list) or len(key) != 2 or key[0] not in (0, 1) or isinstance(key[0], bool):
+                raise ValueError
+            out["k"] = (bool(key[0]), _aware(key[1]))
+            out["i"] = _whole(data.get("i"))
+        elif out["p"] == "r":
+            out["i"] = _whole(data.get("i", 0))
+        else:
+            raise ValueError
+        return out
+    except (ValueError, KeyError, TypeError, OverflowError, RecursionError, binascii.Error):
         raise NoteRefused("That cursor isn't valid. Load the list again.", field="cursor") from None
 
 
@@ -138,9 +175,9 @@ def list_notes(viewer: Viewer, *, q: str = "", kind: str = "", scope: str = "all
     q = (q or "").strip()
     if q and not Q_MIN <= len(q) <= Q_MAX:
         raise NoteRefused(f"Search with {Q_MIN} to {Q_MAX} characters.", field="q")
-    if kind and kind not in KINDS:
+    if kind and not one_of(kind, KINDS):
         raise NoteRefused("Pick text, checklist, link, secret or ink.", field="kind")
-    if scope not in SCOPES:
+    if not one_of(scope, SCOPES):
         raise NoteRefused("Pick mine, shared or all.", field="scope")
     limit = max(1, min(int(limit or LIST_DEFAULT), LIST_MAX))
     position = _decode_cursor(cursor)
@@ -174,7 +211,7 @@ def list_notes(viewer: Viewer, *, q: str = "", kind: str = "", scope: str = "all
         if pinned:
             qs = qs.filter(pin_first=True)
         if position is not None:
-            p, u, i = bool(position["k"][0]), parse_datetime(position["k"][1]), int(position["i"])
+            (p, u), i = position["k"], position["i"]
             after = Q(pin_first=p, updated_at__lt=u) | Q(pin_first=p, updated_at=u, pk__lt=i)
             if p:
                 after |= Q(pin_first=False)
@@ -202,7 +239,7 @@ def list_notes(viewer: Viewer, *, q: str = "", kind: str = "", scope: str = "all
         room = limit
     # Phase 2 (syncs only): notes that left this viewer without a delete (unshared), oldest first.
     removals = (NoteRemoval.objects.filter(subject=viewer.subject, owner_id=viewer.owner_id, at__gte=changed_since,
-                                           pk__gt=int(position.get("i") or 0))
+                                           pk__gt=position.get("i") or 0)
                 .select_related("note").order_by("pk"))
     if room <= 0:
         if removals.exists():
@@ -289,13 +326,34 @@ def _link(raw: Any) -> dict[str, str]:
 
 
 def _source(raw: Any) -> dict[str, Any] | None:
-    if raw is None:
+    """`{"kind", "id"?, "url"?, "title"?}` only (typed); 400 for any other key or value."""
+    if raw is None or raw == {}:
         return None
     if not isinstance(raw, dict):
         raise NoteRefused("Source is an object.", field="source")
-    if len(json.dumps(raw, separators=(",", ":"), default=str)) > SOURCE_MAX_BYTES:
-        raise NoteRefused("Source is too big.", field="source")
-    return raw
+    if set(raw) - SOURCE_KEYS:
+        raise NoteRefused("Source holds only kind, id, url and title.", field="source")
+    kind = raw.get("kind")
+    if not one_of(kind, SOURCE_KINDS):
+        raise NoteRefused("Pick what the note was made from.", field="source")
+    out: dict[str, Any] = {"kind": kind}
+    source_id = raw.get("id")
+    if source_id is not None:
+        if not isinstance(source_id, int) or isinstance(source_id, bool) or source_id < 1:
+            raise NoteRefused("The source id is a number.", field="source")
+        out["id"] = source_id
+    url = raw.get("url")
+    if url not in (None, ""):
+        try:
+            out["url"] = link_url(url)
+        except NoteRefused:
+            raise NoteRefused("The source link must be an http or https link.", field="source") from None
+    title = raw.get("title")
+    if title not in (None, ""):
+        if not isinstance(title, str):
+            raise NoteRefused("The source title is text.", field="source")
+        out["title"] = title.replace("\x00", "").strip()[:SOURCE_TITLE_MAX]
+    return out
 
 
 def _client_id(raw: Any) -> str:
@@ -320,7 +378,7 @@ def _share(viewer: Viewer, raw: Any, creator_kind: str, creator_member_id: int |
     if not isinstance(raw, dict):
         raise NoteRefused("Pick who sees this note.", field="share")
     mode = raw.get("mode", Note.Share.PRIVATE)
-    if mode not in {m.value for m in Note.Share}:
+    if not one_of(mode, SHARE_MODES):
         raise NoteRefused("Pick only me, named people or the whole team.", field="share")
     owner_flag = raw.get("owner", False)
     can_edit = raw.get("can_edit", False)
@@ -361,7 +419,7 @@ def default_via(viewer: Viewer) -> str:
 def _via(viewer: Viewer, raw: Any) -> str:
     if raw in (None, ""):
         return default_via(viewer)
-    if raw not in VIAS:
+    if not one_of(raw, VIAS):
         raise NoteRefused("That created_via isn't known.", field="created_via")
     return raw
 
@@ -432,12 +490,17 @@ def link_details(link: dict[str, str]) -> dict[str, Any]:
 
 
 def _existing(viewer: Viewer, client_id: str) -> Note | None:
+    """This creator's own earlier note with `client_id` (a retry). Only ever the caller's own note in the caller's
+    company: never a note of a member deleted since (its creator is NULL like the owner's), never one the member made
+    in a company they were moved out of (L53)."""
     if not client_id:
         return None
     if viewer.kind == "owner":
-        qs = Note.objects.filter(owner_id=viewer.owner_id, created_by_member__isnull=True, client_id=client_id)
+        qs = Note.objects.filter(owner_id=viewer.owner_id, created_by_kind=Note.By.OWNER,
+                                 created_by_member__isnull=True, client_id=client_id)
     else:
-        qs = Note.objects.filter(created_by_member_id=viewer.member_id, client_id=client_id)
+        qs = Note.objects.filter(owner_id=viewer.owner_id, created_by_kind=Note.By.MEMBER,
+                                 created_by_member_id=viewer.member_id, client_id=client_id)
     return with_details(qs).first()
 
 
@@ -504,7 +567,7 @@ def create(viewer: Viewer, data: dict[str, Any]) -> tuple[Note, bool]:
     if not isinstance(data, dict):
         raise NoteRefused("Send the note as an object.")
     kind = data.get("kind")
-    if kind not in KINDS:
+    if not one_of(kind, KINDS):
         raise NoteRefused("Pick text, checklist, link, secret or ink.", field="kind")
     client_id = _client_id(data.get("client_id"))
     found = _existing(viewer, client_id)
@@ -556,10 +619,13 @@ def create(viewer: Viewer, data: dict[str, Any]) -> tuple[Note, bool]:
             note = with_details(Note.objects.filter(pk=note.pk)).get()
             events.note_upsert(note, "created", viewer)
     except IntegrityError:
-        # The same client_id raced in from two requests: the first one won.
+        # The same client_id raced in from two requests: the first one won. No own note holds it: the id is taken by a
+        # row that is not this caller's (a deleted member's, or the member's in a company they left): a 400, never theirs.
         found = _existing(viewer, client_id)
         if found is None:
-            raise
+            if not client_id:
+                raise
+            raise NoteRefused("That client_id was already used. Send a new one.", field="client_id") from None
         return found, False
     return note, True
 
@@ -569,9 +635,34 @@ def _lost(before: list[str], after: list[str]) -> list[str]:
     return [s for s in before if s not in keep]
 
 
+def _prefetch_link(viewer: Viewer, note_id: Any, data: Any) -> tuple[str, dict[str, Any]] | None:
+    """A PATCH with a new link: its title / site / icon (D9 fetch, up to 3 s) BEFORE the transaction, so the network
+    never runs while the note row is locked (§3.2, the create path does the same). Only for a caller who may edit
+    this link note; anything odd is left to the checks under the lock (which keep their order: 404, then 400/403)."""
+    if not isinstance(data, dict) or "link" not in data:
+        return None
+    note = get_note(viewer, note_id)
+    if note is None or note.kind != Note.Kind.LINK or not may_edit(viewer, note):
+        return None
+    try:
+        link = _link(data.get("link"))
+    except NoteRefused:
+        return None
+    if link["url"] == note.link_url:
+        return None
+    return link["url"], link_details(link)
+
+
+def _offline_link_details(link: dict[str, str]) -> dict[str, Any]:
+    """Link details without the network (the URL changed under the lock after the prefetch): no icon."""
+    site = link["site"] or (urlsplit(link["url"]).hostname or "")[:200]
+    return {"link_url": link["url"], "link_title": link["title"], "link_site": site, "link_icon": None}
+
+
 def update(viewer: Viewer, note_id: Any, data: dict[str, Any]) -> Note | None:
     """`PATCH /api/notes/<id>/` (§3.4): title, body, items (replace, ticks kept by id), link, share (managers only),
     `if_rev` (409 conflict when it isn't the stored rev). None = not in the caller's audience."""
+    fetched = _prefetch_link(viewer, note_id, data)  # network, before the transaction
     with transaction.atomic():
         note = get_note(viewer, note_id, lock=True)
         if note is None:  # the audience first: a caller outside it learns nothing, not even a bad body
@@ -614,7 +705,10 @@ def update(viewer: Viewer, note_id: Any, data: dict[str, Any]) -> Note | None:
                 raise NoteRefused("Only a link note has a link.", field="link")
             link = _link(data.get("link"))
             if link["url"] != note.link_url:
-                details = link_details(link)
+                if fetched is not None and fetched[0] == link["url"]:
+                    details = fetched[1]  # made from this same link body before the lock
+                else:
+                    details = _offline_link_details(link)
             else:
                 details = {"link_url": note.link_url, "link_title": link["title"] or note.link_title,
                            "link_site": link["site"] or note.link_site, "link_icon": note.link_icon}
@@ -703,7 +797,9 @@ def delete(viewer: Viewer, note_id: Any) -> bool:
             return False
         if not may_manage(viewer, note):
             raise NOT_CREATOR_DELETE
-        soft_delete(note, "deleted")
+        # A card already past its auto-delete (the job hasn't run yet) goes as `expired`, the word its tombstone keeps.
+        expired = note.kind == Note.Kind.SECRET and _expired(note, timezone.now())
+        soft_delete(note, "expired" if expired else "deleted")
         return True
 
 
