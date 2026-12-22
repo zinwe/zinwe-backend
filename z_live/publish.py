@@ -45,6 +45,9 @@ EVENT_TYPES = frozenset({
     "feed.changed",
     # v1.8 (core C47, spec v18 §3.10): Drive connect / finish / disconnect / broken / rules change (z_drive.events).
     "drive.changed",
+    # v1.8 (specs/v18.md §3.10, core C47 A1): G2 owner side. (G2 member side is `chat.conversation.upsert` with
+    # `reason: "flags"`; be-data adds G3 and `drive.changed` / `file.drive_job` with its Drive items.)
+    "chat.prefs",
 }) | CONTROL_TYPES
 # Names reserved for later releases (core §3.7 "Later", R1): no v1.7 code writes them.
 RESERVED_TYPES = frozenset({"todo.upsert", "todo.removed", "work.changed"})

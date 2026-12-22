@@ -324,12 +324,29 @@ def _connect(ip: str, port: int, deadline: float) -> _DeadlineSocket:
     return sock
 
 
+_tls_lock = threading.Lock()
+_tls_shared: ssl.SSLContext | None = None
+
+
+def _tls_context() -> ssl.SSLContext:
+    """One TLS context per process (the system CAs, certificate and name check on), built on first use. Building one
+    loads the operating system's certificate store, which can take seconds on a busy Windows PC: per fetch that time
+    sat outside the 3 s deadline. An SSLContext is safe to share between threads."""
+    global _tls_shared
+    if _tls_shared is None:
+        with _tls_lock:
+            if _tls_shared is None:
+                context = ssl.create_default_context()
+                context.sslsocket_class = _DeadlineSSLSocket
+                _tls_shared = context
+    return _tls_shared
+
+
 class _PinnedHTTPS(http_client.HTTPSConnection):
     """HTTPS to an address already checked, with the real name for SNI and the certificate check."""
 
     def __init__(self, ip: str, host: str, port: int, deadline: float) -> None:
-        context = ssl.create_default_context()
-        context.sslsocket_class = _DeadlineSSLSocket
+        context = _tls_context()
         super().__init__(host, port, timeout=max(deadline - time.monotonic(), 0.01), context=context)
         self._ip = ip
         self._deadline = deadline

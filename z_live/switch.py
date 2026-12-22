@@ -76,11 +76,12 @@ def company_on(owner_id: int, cached: bool = True) -> bool:
     return _mode_on(mode)
 
 
-def plan_has_live(owner: Any) -> bool:
-    """Nothing to stream without the team chat module (core §3.3 `plan`, §3.14)."""
+def plan_has_live(owner: Any, ent: Any = None) -> bool:
+    """Nothing to stream without the team chat module (core §3.3 `plan`, §3.14). `ent`: the owner's entitlements when
+    the caller already read them (the Home summaries, BE-06), so they cost no second lookup."""
     from z_auth import entitlements
 
-    return entitlements.entitlements_for(owner).has(entitlements.TEAM_CHAT)
+    return (ent if ent is not None else entitlements.entitlements_for(owner)).has(entitlements.TEAM_CHAT)
 
 
 @dataclass(frozen=True)
@@ -93,8 +94,8 @@ class State:
         return {"enabled": False, "reason": self.reason, "recheck_s": self.recheck_s}
 
 
-def state_for(owner: Any, now: datetime | None = None) -> State:
-    """What the ticket and `GET /api/live/config/` answer for this company (no cache)."""
+def state_for(owner: Any, now: datetime | None = None, ent: Any = None) -> State:
+    """What the ticket and `GET /api/live/config/` answer for this company (no cache). `ent`: see `plan_has_live`."""
     if not server_on():
         return State(False, "server_off")
     if not owner.is_active:
@@ -106,7 +107,7 @@ def state_for(owner: Any, now: datetime | None = None) -> State:
     # may still have it cached as off. `changed_at` is only recent after a real off -> on change (`set_mode`).
     if changed_at is not None and (now or timezone.now()) - changed_at < SWITCH_ON_GRACE:
         return State(False, "company_off", 60)
-    if not plan_has_live(owner):
+    if not plan_has_live(owner, ent):
         return State(False, "plan")
     return State(True)
 

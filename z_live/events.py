@@ -197,6 +197,39 @@ def chat_conversation_removed(conv: Any, members: Iterable[Any], reason: str) ->
                 guard=_chat_guard(conv))
 
 
+def chat_member_flags(conv: Any, row: Any) -> int:
+    """
+    v1.8 G2 (specs/v18.md §3.10, core C47 A1): a member changed pinned, muted or "mark as unread" on one device
+    (`set_member_flags`): `chat.conversation.upsert` with `reason: "flags"` to that member's own subject only, so
+    their other devices follow. A conversation snapshot (ConversationJSON as REST gives it), not a read mark: "mark as
+    unread" moves `last_read_at` back on purpose. Never the owner (these are the member's own list flags; a direct
+    chat also keeps guard (a)).
+    """
+    from z_chat.services import conversation_json
+
+    member = row.member
+    if member.owner_id != conv.owner_id:  # staff moved them to another company (L53): nothing to sync here
+        return 0
+    subject = member_subject(member.pk)
+    return emit(conv.owner_id, "chat.conversation.upsert", [subject],
+                lambda _s: {"conversation": conversation_json(conv, row, member, member_request(member)),
+                            "reason": "flags"},
+                ref=f"conv:{conv.pk}", ids={"conversation_id": conv.pk}, guard=_chat_guard(conv))
+
+
+def chat_prefs(owner: Any, data: dict[str, list[str]] | None = None) -> int:
+    """
+    v1.8 G2, owner side (specs/v18.md §3.10, core C47 A1): the owner's chat list settings changed (`PUT
+    /api/chat/prefs/`, or a group PATCH with `pinned` / `muted`): `chat.prefs` to `o<id>` only, data = `owner_prefs()`
+    (`{"pins", "muted", "marked"}`), the same answer `GET /api/chat/prefs/` gives. Callers send it only when that
+    answer really changed, and may pass the answer they already read.
+    """
+    from z_chat.services import owner_prefs
+
+    data = owner_prefs(owner) if data is None else data
+    return emit(owner.pk, "chat.prefs", [owner_subject(owner.pk)], lambda _s: dict(data), ref=f"prefs:{owner.pk}")
+
+
 def chat_settings(owner: Any) -> int:
     """The owner changed `allow_member_dm` / `allow_files`: the owner and every active member."""
     from z_chat.services import settings_for

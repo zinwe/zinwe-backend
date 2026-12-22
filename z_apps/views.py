@@ -235,8 +235,8 @@ class MeView(MemberView):
             # Phone push (BE-04, core §5.1): false until Firebase is configured on this server.
             "push": {"enabled": push.enabled()},
             "consent": consent.consent_json(session),
-            # v1.7 values fixed by core §4.3 (R4: no member-token files before Drive; W1 is v2.0).
-            "files_send": "none",
+            # core §4.3 (R4: no member-token files before Drive, "drive" once it is connected, C47 A2; W1 is v2.0).
+            "files_send": services.files_send(owner),
             "work_tab": {"enabled": False, "alerts": False, "ask": False},
         })
 

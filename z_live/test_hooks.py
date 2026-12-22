@@ -196,7 +196,10 @@ class TeamChatHookTests(_Case):
         self.assertEqual(len(self.rows(type="chat.message.new", recipient=self.o)), 2)  # renamed + removed lines
         self.clear()
         chat.update_group(self.c.owner, self.group, {"pinned": True, "muted": True})  # the owner's own flags (G2)
-        self.assertEqual(self.rows(), [])
+        # v1.8 G2 (core C47 A1): only `chat.prefs`, only to the owner; the group's JSON did not change for anyone.
+        self.assertEqual([(r.type, r.recipient) for r in self.rows()], [("chat.prefs", self.o)])
+        self.assertEqual(self.rows()[0].data, {"pins": [f"g{self.group.pk}"], "muted": [f"g{self.group.pk}"],
+                                               "marked": []})
 
     def test_deleting_a_group_tells_everyone_and_scrubs_its_lines(self) -> None:
         line = chat.post(self.group, "for the group only", None)
@@ -547,3 +550,147 @@ class FileStateHookTests(_Case):
         with mock.patch("z_live.events.admin_line_updated") as updated:
             chat_files._line_changed(f)
         updated.assert_not_called()
+
+
+# --- v1.8 G2: pin / mute / unread live sync (specs/v18.md §3.10, core C47 A1) ----------------------------------------
+
+
+class FlagsAndPrefsTests(_Case):
+    """Y3: a member's own chat flags reach only their other devices; the owner's list prefs reach only the owner."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.group = chat.create_group(self.c.owner, "Design", "", [self.c.member.pk, self.priya.pk])
+        chat.post(self.group, "Hero v3 is up", self.priya, self.group.people.get(member=self.priya))
+        self.clear()
+
+    def patch_flags(self, conversation_id: int, body: dict[str, Any]) -> dict[str, Any]:
+        self.as_pc()
+        r = self.api.patch(f"/api/devices/chat/{conversation_id}/", body, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()
+
+    def test_a_pin_goes_to_the_members_own_subject_only_with_reason_flags(self) -> None:
+        answer = self.patch_flags(self.group.pk, {"pinned": True})
+        rows = self.rows()
+        self.assertEqual([(r.type, r.recipient) for r in rows], [("chat.conversation.upsert", self.k)])
+        data = rows[0].data
+        self.assertEqual(data["reason"], "flags")
+        self.assertEqual(rows[0].ref, f"conv:{self.group.pk}")
+        for key in ("id", "kind", "pinned", "muted", "unread", "read_only", "can_post", "name", "last"):
+            self.assertEqual(data["conversation"][key], answer[key], key)  # the REST answer for that member
+        self.assertTrue(data["conversation"]["pinned"])
+
+    def test_mute_and_mark_as_unread_send_the_new_snapshot(self) -> None:
+        self.patch_flags(self.group.pk, {"muted": True})
+        self.assertTrue(self.rows()[0].data["conversation"]["muted"])
+        chat.mark_read(self.group, self.group.people.get(member=self.c.member))
+        self.clear()
+        answer = self.patch_flags(self.group.pk, {"unread": True})
+        rows = self.rows(type="chat.conversation.upsert")
+        self.assertEqual([r.recipient for r in rows], [self.k])
+        self.assertEqual((rows[0].data["conversation"]["unread"], answer["unread"]), (1, 1))  # moved back on purpose
+
+    def test_a_patch_that_changes_nothing_sends_nothing(self) -> None:
+        self.patch_flags(self.group.pk, {"muted": False, "pinned": False})
+        self.assertEqual(self.rows(), [])
+        self.patch_flags(self.group.pk, {"unread": False})
+        self.assertEqual(self.rows(), [])
+
+    def test_a_direct_chats_flags_never_reach_the_owner(self) -> None:
+        conv, _ = chat.start_direct(self.c.member, self.priya.pk)
+        self.clear()
+        self.patch_flags(conv.pk, {"pinned": True})
+        self.assertEqual(self.subjects(), [self.k])
+        self.assertNotIn(self.p, self.subjects())  # the other person's list is theirs
+
+    def test_rolled_back_flags_leave_no_row(self) -> None:
+        row = self.group.people.get(member=self.c.member)
+        with self.assertRaises(RuntimeError), transaction.atomic():
+            chat.set_member_flags(row, {"pinned": True})
+            raise RuntimeError("roll back")
+        self.assertEqual(self.rows(), [])
+
+    def test_live_off_writes_no_flags_row(self) -> None:
+        switch.set_mode(self.c.owner, "off")
+        self.clear()
+        self.patch_flags(self.group.pk, {"pinned": True})
+        self.assertEqual(self.rows(), [])
+
+    def test_owner_prefs_put_sends_chat_prefs_to_the_owner_only(self) -> None:
+        self.as_owner()
+        body = {"pins": [f"g{self.group.pk}", f"p{self.c.member.pk}"], "muted": [f"p{self.priya.pk}"], "marked": []}
+        r = self.api.put("/api/chat/prefs/", body, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        rows = self.rows()
+        self.assertEqual([(x.type, x.recipient) for x in rows], [("chat.prefs", self.o)])
+        self.assertEqual(rows[0].data, self.api.get("/api/chat/prefs/").json())
+        self.assertEqual(rows[0].data, r.json())
+
+    def test_a_refused_prefs_put_sends_nothing(self) -> None:
+        self.as_owner()
+        r = self.api.put("/api/chat/prefs/", {"pins": ["x1"], "muted": [], "marked": []}, format="json")
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.rows(), [])
+
+    def test_a_group_patch_with_pinned_sends_chat_prefs_and_a_rename_does_not(self) -> None:
+        self.as_owner()
+        r = self.api.patch(f"/api/chat/groups/{self.group.pk}/", {"muted": True}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual([(x.type, x.recipient) for x in self.rows()], [("chat.prefs", self.o)])
+        self.assertEqual(self.rows()[0].data["muted"], [f"g{self.group.pk}"])
+        self.clear()
+        self.api.patch(f"/api/chat/groups/{self.group.pk}/", {"name": "Design team"}, format="json")
+        self.assertNotIn("chat.prefs", self.types())
+
+    def test_a_group_unpin_and_unmute_after_a_prefs_put_agree_everywhere(self) -> None:
+        # Y3 review: the stored list said pinned + muted while the group's own flags said neither.
+        self.as_owner()
+        g = f"g{self.group.pk}"
+        pk = f"p{self.c.member.pk}"
+        r = self.api.put("/api/chat/prefs/", {"pins": [pk, g], "muted": [g], "marked": []}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.clear()
+        r = self.api.patch(f"/api/chat/groups/{self.group.pk}/", {"pinned": False, "muted": False}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual((r.json()["pinned"], r.json()["muted"]), (False, False))
+        rows = self.rows(type="chat.prefs")
+        self.assertEqual(len(rows), 1)
+        expected = {"pins": [pk], "muted": [], "marked": []}
+        self.assertEqual(rows[0].data, expected)
+        self.assertEqual(self.api.get("/api/chat/prefs/").json(), expected)
+        self.assertEqual(ChatSettings.objects.get(owner=self.c.owner).owner_prefs["pins"], [pk])  # stored list too
+        # Pinning again puts it back at the end of the pin order, and GET agrees with the event.
+        self.clear()
+        self.api.patch(f"/api/chat/groups/{self.group.pk}/", {"pinned": True}, format="json")
+        rows = self.rows(type="chat.prefs")
+        self.assertEqual(rows[0].data["pins"], [pk, g])
+        self.assertEqual(self.api.get("/api/chat/prefs/").json(), rows[0].data)
+
+    def test_a_stale_stored_group_key_follows_the_groups_own_flag(self) -> None:
+        # Rows written before the fix: the stored list kept a group key whose flag is off.
+        g = f"g{self.group.pk}"
+        ChatSettings.objects.update_or_create(owner=self.c.owner,
+                                              defaults={"owner_prefs": {"pins": [g], "muted": [g], "marked": [g]}})
+        self.assertEqual(chat.owner_prefs(self.c.owner), {"pins": [], "muted": [], "marked": [g]})
+
+    def test_a_fourth_group_pin_keeps_the_three_pin_cap(self) -> None:
+        self.as_owner()
+        pins = [f"p{self.c.member.pk}", f"p{self.priya.pk}", "p999"]
+        self.api.put("/api/chat/prefs/", {"pins": pins, "muted": [], "marked": []}, format="json")
+        self.clear()
+        r = self.api.patch(f"/api/chat/groups/{self.group.pk}/", {"pinned": True}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(self.api.get("/api/chat/prefs/").json()["pins"], pins)
+        self.assertEqual(ChatSettings.objects.get(owner=self.c.owner).owner_prefs["pins"], pins)
+        self.assertNotIn("chat.prefs", self.types())  # the answer did not change, so nothing to send
+
+    def test_a_prefs_put_that_changes_nothing_sends_nothing(self) -> None:
+        self.as_owner()
+        body = {"pins": [f"g{self.group.pk}"], "muted": [f"p{self.priya.pk}"], "marked": []}
+        self.assertEqual(self.api.put("/api/chat/prefs/", body, format="json").status_code, 200)
+        self.assertEqual(self.types(), ["chat.prefs"])
+        self.clear()
+        r = self.api.put("/api/chat/prefs/", body, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(self.rows(), [])

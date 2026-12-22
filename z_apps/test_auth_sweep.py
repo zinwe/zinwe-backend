@@ -104,6 +104,8 @@ ROUTE_KINDS: dict[str, str] = {
     "api/tasks/<int:task_id>/attachments/<uuid:file_id>/": "T·D·M",
     # D9 (core C43): the chat link preview: owner Token, a PC with a member, a member session.
     "api/chat/preview/": "T·D·M",
+    # v1.8 BE-06 (member-api H1, specs/v18.md §3.13): the member's Home summary, a member session only.
+    "api/member/today/": "M",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.
@@ -496,7 +498,7 @@ class Sweep:
                 if any(isinstance(a, SessionAuthentication) for a in view.get_authenticators()):
                     self.problems.append(f"{route.path}: a token-only owner route with SessionAuthentication "
                                          f"(a cookie would be enough)")
-                if IsOwner not in permission_types(view.get_permissions()):
+                if not any(issubclass(t, IsOwner) for t in permission_types(view.get_permissions())):
                     self.problems.append(f"{route.path}: a token-only owner route without IsOwner")
             if route.path in c.public_paths and view.get_authenticators():
                 self.problems.append(f"{route.path}: a public path with authentication classes (it would read a "
@@ -938,6 +940,35 @@ class SweepConsentAndClassTests(_SweepCase):
                                              "get": lambda self, request: R({})}).as_view()
         problems = self.sweep(walk([path("api/drive/", member_view)]), {}, {}).run()
         self.assertIn("api/drive/: takes a Member token outside the member prefixes", problems)
+
+    def test_owner_token_routes(self) -> None:
+        # v1.8 (member-api M1 A6): `/api/owner/*` takes the owner's Token only: a cookie, staff, a PC are refused.
+        # (INT-18: be-core18's owner-token class joined be-drive's token-only class; IsCompanyOwner is an IsOwner.)
+        from django.urls import path
+        from rest_framework.authentication import TokenAuthentication
+
+        from z_devices.authentication import DeviceTokenAuthentication, IsDevice, IsOwner
+
+        from .views_today import IsCompanyOwner
+
+        def view(auth: list, perms: list) -> Any:
+            from rest_framework.response import Response as R
+
+            return type("V", (APIView,), {"authentication_classes": auth, "permission_classes": perms,
+                                          "get": lambda self, request: R({})}).as_view()
+
+        classes = Classes(set(), set(), (), set(), ("api/owner/",))
+        problems = self.run_classes([path("api/owner/ok/", view([TokenAuthentication], [IsCompanyOwner]))], classes)
+        self.assertEqual(problems, [], problems)
+        problems = self.run_classes([path("api/owner/cookie/", view([TokenAuthentication, SessionAuthentication],
+                                                                    [IsOwner]))], classes)
+        self.assertIn("api/owner/cookie/: a token-only owner route with SessionAuthentication (a cookie would be "
+                      "enough)", problems)
+        self.assertTrue(any(p.startswith("owner_session: GET api/owner/cookie/ admitted") for p in problems), problems)
+        self.assertTrue(any(p.startswith("staff_token: GET api/owner/cookie/ admitted") for p in problems), problems)
+        problems = self.run_classes([path("api/owner/pc/", view([TokenAuthentication, DeviceTokenAuthentication],
+                                                                [IsOwner | IsDevice]))], classes)
+        self.assertTrue(any(p.startswith("device: GET api/owner/pc/ admitted") for p in problems), problems)
 
 
 class MemberThrottleHazardTests(TestCase):

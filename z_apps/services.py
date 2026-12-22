@@ -237,6 +237,16 @@ def company_json(owner: User) -> dict[str, str]:
     return {"name": company_name(owner), "owner_first_name": owner_first_name(owner)}
 
 
+def files_send(owner: User) -> str:
+    """How a member's phone or browser may send files (core §4.3 `files_send`, member-api Q-M1 B): "none" until the
+    company's Google Drive is connected, then "drive" (v1.8 A2). One place for `GET /api/member/me/` and
+    `GET /api/member/today/`; the Drive lane (be-data Z3b) makes it answer "drive" when Drive is connected.
+    Query budget: H1 is at 14 queries (15 for an owner on the free plan) against the §3.11 ceiling of 15, so the Drive
+    lookup must cost H1 no query of its own: read it inside `z_apps.today._member_scalars` (one more scalar subquery in
+    that statement) and pass it in, or the lead raises the ceiling."""
+    return "none"
+
+
 def signed_in_json(session: MemberSession, token: str, request: Any = None) -> dict[str, Any]:
     """SignedIn (core §4.1)."""
     return {

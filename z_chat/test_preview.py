@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import ipaddress
 import socket
+import ssl
 from typing import Any
 from unittest import mock
 
@@ -414,6 +415,20 @@ class WallClockDeadlineTests(TestCase):
 
     DEADLINE = 0.6
     SLACK = 0.5
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # The process's one TLS context is built before the clock starts (a running server built it on its first
+        # fetch): loading the OS certificate store took 2-9 s on a busy PC and failed the TLS case (core18 fixer).
+        preview._tls_context()
+
+    def test_the_tls_context_is_built_once_and_keeps_the_certificate_check(self) -> None:
+        a, b = preview._tls_context(), preview._tls_context()
+        self.assertIs(a, b)
+        self.assertIs(a.sslsocket_class, preview._DeadlineSSLSocket)
+        self.assertEqual((a.verify_mode, a.check_hostname), (ssl.CERT_REQUIRED, True))
+        self.assertIs(preview._PinnedHTTPS("203.0.113.5", "example.com", 443, 10**9)._context, a)
 
     def serve(self, handler: Any) -> int:
         import threading
