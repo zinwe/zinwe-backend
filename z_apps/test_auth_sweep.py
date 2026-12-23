@@ -141,6 +141,8 @@ ROUTE_KINDS: dict[str, str] = {
     "api/member/chat/files/<uuid:file_id>/drive/failed/": "M",
     # v1.8 CHAT-05 (member-api A6 F9, spec v18 §3.8): Drive file search.
     "api/member/chat/files/search/": "M",
+    # v2.0 APP-09 / WA-01 (specs/v20.md V9): the member's share-in targets, a member session only.
+    "api/member/share/targets/": "M",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.
@@ -281,9 +283,10 @@ TOKEN_ONLY_PREFIXES = ("api/drive/", "api/storage/", "api/owner/")
 # v18 §3.13 "T" routes that sit under a prefix shared with cookie routes: the owner's Drive file search and the
 # browser's move jobs (wave-12 review: neither may take a cookie or a staff token). v1.9 (INT-19 sweep): the owner's
 # AI voice switch (specs/v19.md §8.5, owner Token only) sits under the T·D·M `api/voice/` prefix.
-# v2.0 (specs/v20.md §2.17, "O" = the owner's Token only): the plan usage readout (V16).
+# v2.0 (specs/v20.md §2.17, "O" = the owner's Token only): the plan usage readout (V16), the owner's share-in targets
+# (V9) and the app link email (V13).
 TOKEN_ONLY_PATHS: set[str] = {"api/chat/files/search/", "api/chat/files/drive-jobs/", "api/voice/settings/",
-                              "api/auth/usage/"}
+                              "api/auth/usage/", "api/devices/share/targets/", "api/devices/members/app-invite/"}
 # v1.8 (spec v18 §3.7.3, §3.13 "internal key only"): the relay's loopback broker reads no credential at all (its
 # own key header, constant time; nginx 404s `/api/internal/` publicly). Every `api/internal/` route must be here.
 PUBLIC_PATHS: set[str] = {"api/drive/callback/", "api/internal/drive/open/"}

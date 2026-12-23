@@ -1,6 +1,7 @@
 from django.urls import include, path
 
 from z_apps import views as app_views
+from z_apps import views_share as share_views
 
 from . import views, views_rules
 
@@ -18,6 +19,10 @@ urlpatterns = [
     ),
     path("members/", views.MemberListCreateView.as_view(), name="members"),
     path("members/tags/", views.MemberTagsView.as_view(), name="member-tags"),
+    # v2.0 PLAN-04 (specs/v20.md V13): email the Zinwe app link to the team. Before members/<id>/.
+    path("members/app-invite/", share_views.OwnerAppInviteView.as_view(), name="member-app-invite"),
+    # v2.0 APP-09 / WA-01 (specs/v20.md V9): the owner's share-in targets (Business app).
+    path("share/targets/", share_views.OwnerShareTargetsView.as_view(), name="share-targets"),
     path("members/<int:member_id>/", views.MemberDetailView.as_view(), name="member-detail"),
     # FR-44 team pictures: the owner sets any of their members'; a PC sets its own member's; a signed URL serves it.
     path("members/<int:member_id>/picture/", views.MemberPictureView.as_view(), name="member-picture"),

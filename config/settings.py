@@ -316,6 +316,7 @@ REST_FRAMEWORK = {
         # v1.9 BE-09 (specs/v19.md §8.2, §13): cloud voice to text per person (member / PC / owner), and the usage card.
         "voice": env_str("ZINWE_THROTTLE_VOICE", "60/hour"),
         "voice_usage": env_str("ZINWE_THROTTLE_VOICE_USAGE", "120/min"),
+        "app_invite": env_str("ZINWE_THROTTLE_APP_INVITE", "10/hour"),  # v2.0 V13, per owner
         # v1.8 CHAT-05 / FILE-03 (spec v18 §3.14): Drive file search ({P}search/) and the owner's Storage list.
         "files_search": env_str("ZINWE_THROTTLE_FILES_SEARCH", "120/min"),
         "storage_list": env_str("ZINWE_THROTTLE_STORAGE_LIST", "120/min"),

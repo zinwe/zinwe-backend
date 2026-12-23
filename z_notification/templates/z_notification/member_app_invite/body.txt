@@ -1,0 +1,14 @@
+{% autoescape off %}Hi {{ first_name }},
+
+{{ owner_first_name }} at {{ company }} asks you to get the Zinwe app on your phone, for team chat, tasks and notes on the go.
+
+1. Get Zinwe from Google Play:
+   {{ play_url }}
+2. Open the app. Sign in with {{ member_email }} (your work email).
+   Zinwe emails you a sign-in code. There is no password to remember.
+
+Questions? Ask {{ owner_first_name }}.
+
+The Zinwe team
+SKYTECHNO, New Delhi
+{% endautoescape %}
