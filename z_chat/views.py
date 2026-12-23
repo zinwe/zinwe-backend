@@ -15,6 +15,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from z_apps import client_ref as refs
 from z_apps.actor import actor
 from z_apps.authentication import IsMemberActor, MemberScopedThrottle, MemberTokenAuthentication
 from z_apps.consent import ConsentGate
@@ -164,13 +165,25 @@ class GroupMessagesView(_OwnerView):
         group = self.group(request, group_id)
         data = LineInSerializer(data=request.data)
         data.is_valid(raise_exception=True)
+        v = data.validated_data
         try:
-            line = services.post(group, data.validated_data["body"], None, None, data.validated_data["reply_to"],
-                                 file_id=data.validated_data["file_id"], client_ref=data.validated_data["client_ref"])
+            line, created = refs.once(
+                group.owner_id, refs.owner_sender(group.owner_id), refs.chat_scope(group.pk),
+                v["client_ref"],
+                lambda: services.post(group, v["body"], None, None, v["reply_to"], file_id=v["file_id"],
+                                      client_ref=v["client_ref"]),
+                lambda pk: _own_line(group, None, pk))
         except services.ChatRefused as exc:
             return _refused(exc)
         return Response(with_client_ref(services.line_json(line, group, None, services.readers(group), request),
-                                        data.validated_data["client_ref"]), status=status.HTTP_201_CREATED)
+                                        v["client_ref"]), status=refs.repeat_status(created))
+
+
+def _own_line(conv: Any, member: Any, line_id: int) -> ChatMessage | None:
+    """core C49: the line a repeat POST answers (the sender's own line in this chat, deleted or not)."""
+    return ChatMessage.objects.filter(conversation=conv, pk=line_id, system=False,
+                                      sender_member=member).select_related(
+        "sender_member", "reply_to__sender_member", "chat_file__by_member", "chat_file__owner").first()
 
 
 def _line(group: Any, line_id: int) -> ChatMessage:
@@ -507,13 +520,17 @@ class DeviceMessagesView(_DeviceView):
         member, conv, row = self.conv(request, conversation_id)
         data = LineInSerializer(data=request.data)
         data.is_valid(raise_exception=True)
+        v = data.validated_data
         try:
-            line = services.post(conv, data.validated_data["body"], member, row, data.validated_data["reply_to"],
-                                 file_id=data.validated_data["file_id"], client_ref=data.validated_data["client_ref"])
+            line, created = refs.once(
+                conv.owner_id, refs.member_sender(member.pk), refs.chat_scope(conv.pk), v["client_ref"],
+                lambda: services.post(conv, v["body"], member, row, v["reply_to"], file_id=v["file_id"],
+                                      client_ref=v["client_ref"]),
+                lambda pk: _own_line(conv, member, pk))
         except services.ChatRefused as exc:
             return _refused(exc)
         return Response(with_client_ref(services.line_json(line, conv, member, services.readers(conv), request),
-                                        data.validated_data["client_ref"]), status=status.HTTP_201_CREATED)
+                                        v["client_ref"]), status=refs.repeat_status(created))
 
 
 class DeviceMessageView(_DeviceView):

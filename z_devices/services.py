@@ -390,7 +390,16 @@ def reply_from_member(
     """
     if device.member_id is None:
         return None
-    member = device.member
+    return reply_as_member(device.member, body, about_task_id, about_todo_id, live)
+
+
+@transaction.atomic
+def reply_as_member(
+    member: Member, body: str, about_task_id: int | None = None, about_todo_id: int | None = None,
+    live: bool = True,
+) -> Message:
+    """The member's admin chat line, from any of their devices (member-api E9: a PC through `reply_from_member`, a
+    phone or member web from A2). Same rules as `reply_from_member`."""
     about_task = None
     if about_task_id:
         from .work_tasks import _for_member
@@ -432,9 +441,20 @@ def messages_for_device(device: Device) -> QuerySet:
     """
     if device.member_id is None:
         return Message.objects.none()
-    return _with_tasks(
-        Message.objects.filter(member_id=device.member_id).exclude(channel=Message.Channel.EMAIL)
-    ).order_by("-created_at", "-id")[:MESSAGE_FEED_LIMIT]
+    return _admin_lines(device.member_id, None)
+
+
+def messages_for_member(member: Member, before: int | None = None) -> QuerySet:
+    """member-api E9 / A1: the member's admin chat (both directions, never email-only lines), newest first, 50 at a
+    time; `before` = a message id: the 50 lines older than it (§4.4)."""
+    return _admin_lines(member.pk, before)
+
+
+def _admin_lines(member_id: int, before: int | None) -> QuerySet:
+    qs = Message.objects.filter(member_id=member_id).exclude(channel=Message.Channel.EMAIL)
+    if before is not None:
+        qs = qs.filter(pk__lt=before)
+    return _with_tasks(qs).order_by("-created_at", "-id")[:MESSAGE_FEED_LIMIT]
 
 
 def mark_delivered(device: Device) -> int:
@@ -444,15 +464,24 @@ def mark_delivered(device: Device) -> int:
     """
     if device.member_id is None:
         return 0
+    return _mark_delivered(device.member_id, lambda: device.member)
+
+
+def mark_delivered_for_member(member: Member) -> int:
+    """member-api E9: one of the member's devices (a PC, a phone, member web) has the admin's lines now."""
+    return _mark_delivered(member.pk, lambda: member)
+
+
+def _mark_delivered(member_id: int, member_of: Any) -> int:
     ids = list(Message.objects.filter(
-        member_id=device.member_id, sender=Message.Sender.OWNER, delivered_at__isnull=True
+        member_id=member_id, sender=Message.Sender.OWNER, delivered_at__isnull=True
     ).exclude(channel=Message.Channel.EMAIL).values_list("pk", flat=True))
     if not ids:  # the usual answer to a PC's poll: no write, no transaction
         return 0
     now = timezone.now()
     with transaction.atomic():
         changed = _stamp(ids, Q(delivered_at__isnull=True), delivered_at=now)
-        _marks_moved(device.member, "member", "delivered", changed, now)  # v1.7: the owner's "Delivered" ticks, live
+        _marks_moved(member_of(), "member", "delivered", changed, now)  # v1.7: the owner's "Delivered" ticks, live
     return len(changed)
 
 
@@ -484,16 +513,25 @@ def mark_read_by_member(device: Device) -> int:
     """
     if device.member_id is None:
         return 0
+    return _mark_read(device.member_id, lambda: device.member)
+
+
+def mark_read_for_member(member: Member) -> int:
+    """member-api E9 / A3: the member opened the admin's lines (on any of their devices). Returns how many."""
+    return _mark_read(member.pk, lambda: member)
+
+
+def _mark_read(member_id: int, member_of: Any) -> int:
     now = timezone.now()
     ids = list(Message.objects.filter(
-        member_id=device.member_id, sender=Message.Sender.OWNER, read_by_member=False
+        member_id=member_id, sender=Message.Sender.OWNER, read_by_member=False
     ).exclude(channel=Message.Channel.EMAIL).values_list("pk", flat=True))
     if not ids:
         return 0
     with transaction.atomic():
         changed = _stamp(ids, Q(read_by_member=False), read_by_member=True, read_by_member_at=now,
                          delivered_at=Coalesce(F("delivered_at"), Value(now)))
-        _marks_moved(device.member, "member", "read", changed, now)  # v1.7: the owner's "Seen" ticks, live
+        _marks_moved(member_of(), "member", "read", changed, now)  # v1.7: the owner's "Seen" ticks, live
     return len(changed)
 
 

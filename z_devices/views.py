@@ -168,41 +168,48 @@ class DeviceMessagesView(APIView):
         return Response(MessageSerializer(messages, many=True, context={"request": request}).data)
 
     def post(self, request: Request) -> Response:
-        from django.db import transaction
-
-        from z_chat import files as chat_files
-
         plan.require(request.auth.owner, plan.TEAM_CHAT)
         serializer = MemberReplySerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        file_id = serializer.validated_data.get("file_id")
-        body = serializer.validated_data["body"]
-        if file_id and request.auth.member_id is None:
+        if request.auth.member_id is None:
             return Response({"detail": "This PC isn't linked to a member."}, status=status.HTTP_400_BAD_REQUEST)
-        try:
-            with transaction.atomic():
-                chat_file = caption = None
-                if file_id:  # v1.5: a file line; the typed text is its caption, the body the fallback text
-                    chat_file = chat_files.claim(request.auth.owner_id, request.auth.member_id, file_id)
-                    caption = chat_files.clean_caption(body)
-                    body = chat_files.fallback_body(chat_file, caption)
-                message = services.reply_from_member(
-                    request.auth,
-                    body,
-                    about_task_id=serializer.validated_data.get("about_task"),
-                    about_todo_id=serializer.validated_data.get("about_todo"),
-                    live=False,
-                )
-                if message is not None and chat_file is not None:
-                    chat_files.attach(chat_file, caption or "", message=message)
-                if message is not None:  # v1.7: live after the attach, so the event carries the file
-                    services.line_posted(message, serializer.validated_data.get("client_ref"))
-        except chat_files.FileRefused as exc:
-            return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
-        if message is None:
-            return Response({"detail": "This PC isn't linked to a member."}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(_with_client_ref(MessageSerializer(message, context={"request": request}).data,
-                                         serializer.validated_data.get("client_ref")), status=status.HTTP_201_CREATED)
+        return member_admin_post(request, request.auth.member, serializer.validated_data)
+
+
+def member_admin_post(request: Request, member: Any, v: dict[str, Any]) -> Response:
+    """The member's admin chat line (a PC: `POST /api/devices/messages/`; a phone or member web: member-api A2), with
+    an optional file (v1.5: the typed text is its caption, the body the fallback text) and core C49: a repeat of the
+    same `client_ref` within 10 minutes answers 200 with the first line and makes nothing new."""
+    from z_apps import client_ref as refs
+    from z_chat import files as chat_files
+
+    from .models import Message
+
+    def make() -> Message:
+        with transaction.atomic():
+            body, file_id = v["body"], v.get("file_id")
+            chat_file = caption = None
+            if file_id:
+                chat_file = chat_files.claim(member.owner_id, member.pk, file_id)
+                caption = chat_files.clean_caption(body)
+                body = chat_files.fallback_body(chat_file, caption)
+            message = services.reply_as_member(member, body, about_task_id=v.get("about_task"),
+                                               about_todo_id=v.get("about_todo"), live=False)
+            if chat_file is not None:
+                chat_files.attach(chat_file, caption or "", message=message)
+            services.line_posted(message, v.get("client_ref"))  # v1.7: live after the attach, so the event has the file
+            return message
+
+    def find(pk: int) -> Message | None:
+        return Message.objects.filter(pk=pk, member_id=member.pk, sender=Message.Sender.MEMBER).first()
+
+    try:
+        message, created = refs.once(member.owner_id, refs.member_sender(member.pk), refs.admin_scope(member.pk),
+                                     v.get("client_ref"), make, find)
+    except chat_files.FileRefused as exc:
+        return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
+    data = MessageSerializer(message, context={"request": request}).data
+    return Response(_with_client_ref(data, v.get("client_ref")), status=refs.repeat_status(created))
 
 
 class OwnerFeedView(APIView):
@@ -605,15 +612,14 @@ class MemberMessageView(APIView):
                 about_task = about_todo = None
             if about_task is None and about_todo is None:
                 return Response({"about_todo": ["That to-do wasn't found."]}, status=status.HTTP_400_BAD_REQUEST)
-        from django.db import transaction
-
+        from z_apps import client_ref as refs
         from z_chat import files as chat_files
 
-        title = serializer.validated_data["title"]
-        body = serializer.validated_data["body"]
-        file_id = serializer.validated_data.get("file_id")
-        try:
+        v = serializer.validated_data
+
+        def make() -> Any:
             with transaction.atomic():
+                title, body, file_id = v["title"], v["body"], v.get("file_id")
                 chat_file = caption = None
                 if file_id:  # v1.5: a file line; the typed text is its caption, the body the fallback text
                     chat_file = chat_files.claim(request.user.pk, None, file_id)
@@ -625,8 +631,8 @@ class MemberMessageView(APIView):
                     member,
                     title=title,
                     body=body,
-                    severity=serializer.validated_data["severity"],
-                    channel=serializer.validated_data["channel"],
+                    severity=v["severity"],
+                    channel=v["channel"],
                     event=event,
                     about_task=about_task,
                     about_todo=about_todo,
@@ -634,11 +640,23 @@ class MemberMessageView(APIView):
                 )
                 if chat_file is not None:
                     chat_files.attach(chat_file, caption or "", message=message)
-                services.line_posted(message, serializer.validated_data.get("client_ref"))  # v1.7, after the attach
+                services.line_posted(message, v.get("client_ref"))  # v1.7, after the attach
+                return message
+
+        def find(pk: int) -> Any:
+            from .models import Message
+
+            return Message.objects.filter(pk=pk, member_id=member.pk, sender=Message.Sender.OWNER).first()
+
+        try:
+            # core C49: a repeat of the same `client_ref` within 10 minutes answers 200 with the first line (no second
+            # line, no second email).
+            message, created = refs.once(request.user.pk, refs.owner_sender(request.user.pk),
+                                         refs.admin_scope(member.pk), v.get("client_ref"), make, find)
         except chat_files.FileRefused as exc:
             return Response({exc.field: [exc.message]}, status=status.HTTP_400_BAD_REQUEST)
         return Response(_with_client_ref(MessageSerializer(message, context={"request": request}).data,
-                                         serializer.validated_data.get("client_ref")), status=status.HTTP_201_CREATED)
+                                         v.get("client_ref")), status=refs.repeat_status(created))
 
 
 class MemberThreadView(APIView):

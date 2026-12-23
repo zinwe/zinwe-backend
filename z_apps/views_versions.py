@@ -18,7 +18,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from . import versions
+from . import client_ref, versions
 from .models import AppVersionRule
 
 
@@ -55,6 +55,8 @@ class AppVersionView(APIView):
             "update": versions.update_state(rule, query.validated_data["version"].strip()),
             "store_url": rule.store_url if rule else "",
             "message": rule.message if rule else "",
+            # core C49 / L78(1): chat line POSTs with a `client_ref` are de-duplicated for 10 minutes on this server.
+            client_ref.DEDUPE_FLAG: True,
         })
         response["Cache-Control"] = "public, max-age=60"
         return response

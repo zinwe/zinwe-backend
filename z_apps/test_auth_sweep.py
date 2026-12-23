@@ -98,6 +98,24 @@ ROUTE_KINDS: dict[str, str] = {
     "api/tasks/<int:task_id>/attachments/<uuid:file_id>/": "T·D·M",
     # D9 (core C43): the chat link preview: owner Token, a PC with a member, a member session.
     "api/chat/preview/": "T·D·M",
+    # be-mchat (DECISIONS L86): member picture, Help, admin chat (member-api P1–P3, P6, A1–A3).
+    "api/member/me/picture/": "M",
+    "api/member/issues/": "M",
+    "api/member/admin-chat/": "M",
+    "api/member/admin-chat/read/": "M",
+    # be-mchat: chat files (F1, F3–F6; F2 = POST files/ -> 403 files_need_pc) and team chat (C1–C10).
+    "api/member/chat/files/": "M",
+    "api/member/chat/files/<uuid:file_id>/": "M",
+    "api/member/chat/files/<uuid:file_id>/stop/": "M",
+    "api/member/chat/files/<uuid:file_id>/ticket/": "M",
+    "api/member/chat/files/<uuid:file_id>/thumb/": "M",
+    "api/member/chat/": "M",
+    "api/member/chat/direct/": "M",
+    "api/member/chat/people/": "M",
+    "api/member/chat/<int:conversation_id>/": "M",
+    "api/member/chat/<int:conversation_id>/messages/": "M",
+    "api/member/chat/<int:conversation_id>/messages/<int:line_id>/": "M",
+    "api/member/chat/<int:conversation_id>/read/": "M",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.
@@ -116,6 +134,32 @@ def _task_of(company: Company) -> dict[str, Any]:
     return {"task_id": task.pk}
 
 
+def _chat_of(company: Company) -> dict[str, Any]:
+    """Company A's group with its member in it, a line by that member and a file on it (company B's member: 404)."""
+    from z_chat import services as chat
+    from z_chat.models import ChatFile, ChatMessage, Conversation
+
+    group = Conversation.objects.filter(owner=company.owner, kind="group", name="Sweep chat").first()
+    if group is None:
+        group = chat.create_group(company.owner, "Sweep chat", "", [company.member.pk])
+    line = ChatMessage.objects.filter(conversation=group, sender_member=company.member).first()
+    if line is None:
+        line = chat.post(group, "Sweep line", company.member, chat._row(group, company.member))
+    f = ChatFile.objects.filter(chat_line=line).first()
+    if f is None:
+        f = ChatFile.objects.create(owner=company.owner, by_member=company.member, name="sweep.txt", size=4,
+                                    holder="d1", chat_line=line)
+    return {"conversation_id": group.pk, "line_id": line.pk, "file_id": f.pk}
+
+
+def _conv_of(company: Company) -> dict[str, Any]:
+    return {"conversation_id": _chat_of(company)["conversation_id"]}
+
+
+def _file_of(company: Company) -> dict[str, Any]:
+    return {"file_id": _chat_of(company)["file_id"]}
+
+
 # Path kwargs for a member route with ids: filled from company A, so company B's member must get 404 (T-AUTH).
 ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
     "api/member/sessions/<uuid:session_id>/": lambda c: {
@@ -128,6 +172,15 @@ ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
     "api/tasks/<int:task_id>/place/": _task_of,
     "api/tasks/<int:task_id>/attachments/": _task_of,
     "api/tasks/<int:task_id>/attachments/<uuid:file_id>/": _task_of,  # file_id: a fresh uuid (404 either way)
+    "api/member/chat/files/<uuid:file_id>/": _file_of,
+    "api/member/chat/files/<uuid:file_id>/stop/": _file_of,
+    "api/member/chat/files/<uuid:file_id>/ticket/": _file_of,
+    "api/member/chat/files/<uuid:file_id>/thumb/": _file_of,
+    "api/member/chat/<int:conversation_id>/": _conv_of,
+    "api/member/chat/<int:conversation_id>/messages/": _conv_of,
+    "api/member/chat/<int:conversation_id>/messages/<int:line_id>/": lambda c: {
+        k: v for k, v in _chat_of(c).items() if k != "file_id"},
+    "api/member/chat/<int:conversation_id>/read/": _conv_of,
 }
 # core §4.5: the member routes that stay open while a session hasn't accepted the current notice (path -> methods).
 CONSENT_EXEMPT: dict[str, set[str]] = {

@@ -774,9 +774,24 @@ def line_json(line: ChatMessage, conv: Conversation, viewer_member: Member | Non
         "system": line.system, "edited": line.edited_at is not None,
         "edited_at": _iso(line.edited_at),  # v1.7 (DECISIONS L10): "which copy wins" against live events
         "deleted": deleted, "at": _iso(line.created_at), "seen_by": seen_by,
-        "file": None if deleted else files.file_json(files.file_of(line), request, device=viewer_member is not None,
-                                                     viewer_member_id=viewer_member.pk if viewer_member else None),
+        "file": None if deleted else files.file_json(
+            files.file_of(line), request, route=_file_route(request, viewer_member),
+            viewer_member_id=viewer_member.pk if viewer_member else None),
     }
+
+
+def _file_route(request: Any, viewer_member: Member | None) -> str:
+    """member-api §2.4: the owner's routes for the owner; for a member, the routes of the caller's token kind (a PC:
+    the device routes, a member session: the member routes, `actor()`). Without a request: the device routes, as
+    before (live events swap in the member routes themselves)."""
+    if viewer_member is None:
+        return "owner"
+    if request is not None and getattr(request, "auth", None) is not None:
+        from z_apps.actor import actor
+
+        if actor(request).kind == "member":
+            return "member"
+    return "device"
 
 
 def lines_json(lines: list[ChatMessage], conv: Conversation, viewer_member: Member | None,
@@ -794,7 +809,19 @@ def _last_json(line: ChatMessage | None, conv: Conversation, viewer_member: Memb
         text = line.body
         by = first_name(owner_name(conv.owner)) if line.sender_member_id is None else first_name(
             line.sender_member.name if line.sender_member else "")
-    return {"text": text[:140], "by": by, "at": _iso(line.created_at), "task_id": line.task_id}
+    return {"text": text[:140], "by": by, "by_kind": _last_by_kind(line, viewer_member), "at": _iso(line.created_at),
+            "task_id": line.task_id}
+
+
+def _last_by_kind(line: ChatMessage, viewer_member: Member | None) -> str:
+    """L-1 (2.12 journeys, proposed member-api amendment): who wrote the last line, as the reader sees it, so lists
+    can write "You:". `you` = the reader wrote it (the owner reading a group: an owner line); `owner` = the company
+    owner (a member reading); `member` = another member; `system` = a system line (`by` is "")."""
+    if line.system:
+        return "system"
+    if line.sender_member_id is None:
+        return "you" if viewer_member is None else "owner"
+    return "you" if viewer_member is not None and line.sender_member_id == viewer_member.pk else "member"
 
 
 def _people_json(conv: Conversation, request: Any = None) -> list[dict[str, Any]]:

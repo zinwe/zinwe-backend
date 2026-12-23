@@ -257,3 +257,32 @@ class AppVersionRule(models.Model):
 
     def __str__(self) -> str:
         return f"{self.app}/{self.platform} ≥ {self.min_version or 'any'}"
+
+
+# --- core C49: chat line POSTs de-duplicated by `client_ref` -------------------------------------------------------
+
+
+class ChatClientRef(models.Model):
+    """
+    One chat line a sender POSTed with a `client_ref` (core C49, DECISIONS L77(4)): a repeat of the same
+    `client_ref` by the same sender to the same place within `z_apps.client_ref.WINDOW` (10 minutes) answers the line
+    already made and makes nothing new. `sender` = `o<owner id>` | `m<member id>` (a member's PC, phone and member web
+    are one sender); `scope` = `c<conversation id>` (team chat) | `a<member id>` (the admin chat with that member).
+    `line_id` = the `z_chat.ChatMessage` (scope `c…`) or `z_devices.Message` (scope `a…`) it made. The row is the
+    claim: inserting it first (unique key) means two racing repeats never both make a line. Rows past the window are
+    deleted when that sender posts again and by `run_jobs`. `client_ref` is never shown to anyone.
+    """
+
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="+")
+    sender = models.CharField(max_length=16)
+    scope = models.CharField(max_length=16)
+    client_ref = models.CharField(max_length=64)
+    line_id = models.BigIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["sender", "scope", "client_ref"], name="uniq_chat_client_ref")]
+        indexes = [models.Index(fields=["sender", "created_at"], name="chat_client_ref_sender_at")]
+
+    def __str__(self) -> str:
+        return f"{self.sender} {self.scope} {self.client_ref}"
