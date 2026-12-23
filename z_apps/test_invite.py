@@ -9,16 +9,19 @@ from __future__ import annotations
 
 from datetime import timedelta
 from typing import Any
+from unittest import mock
 
 from django.core import mail
 from django.core.cache import cache
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
 
 from z_auth.models import User
 from z_devices.models import Member
+from z_notification import retry
+from z_notification.channels.email import EmailChannel
 from z_notification.models import Notification
 
 from . import invite, versions
@@ -29,6 +32,7 @@ URL = "/api/devices/members/app-invite/"
 PLAY = "https://play.google.com/store/apps/details?id=io.zinwe.member"
 
 
+@override_settings(ZINWE_APP_INVITE_INLINE=True)  # the queued job runs at commit; QueueTests check the real queue
 class _Case(TestCase):
     def setUp(self) -> None:
         cache.clear()
@@ -148,6 +152,99 @@ class SendTests(_Case):
     def test_a_repeated_id_gets_one_email(self) -> None:
         self.assertEqual(self.ok(self.post({"member_ids": [self.priya.pk, self.priya.pk]}))["sent"], 1)
         self.assertEqual(len(mail.outbox), 1)
+
+
+class FailedSendTests(_Case):
+    """Wave 17 findings 5/10: a failed invite that `run_jobs` will still retry counts as sent today."""
+
+    def test_a_failure_due_for_a_retry_blocks_a_second_invite_today(self) -> None:
+        with mock.patch.object(EmailChannel, "send", side_effect=ConnectionRefusedError("down")), \
+                self.assertLogs("zinwe.notification", "ERROR"):
+            self.assertEqual(self.ok(self.post({"member_ids": [self.priya.pk]}))["sent"], 1)
+        row = Notification.objects.get(template=invite.TEMPLATE)
+        self.assertEqual(row.status, Notification.Status.FAILED)
+        self.assertIsNotNone(row.next_retry_at)  # the default retry policy covers the invite
+        # The owner taps again: skipped, so the member doesn't get the re-tap AND the retry.
+        self.assertEqual(self.ok(self.post({"member_ids": [self.priya.pk]})),
+                         {"sent": 0, "skipped": [{"member_id": self.priya.pk, "reason": "sent_today"}]})
+        retry.run(now=row.next_retry_at + timedelta(seconds=1))
+        self.assertEqual([m.to for m in mail.outbox], [["priya@acme.in"]])  # one email in all
+        self.assertEqual(Notification.objects.get(pk=row.pk).status, Notification.Status.SENT)
+
+    def test_a_failure_given_up_opens_the_day_again(self) -> None:
+        Notification.objects.create(channel="email", recipient="priya@acme.in", template=invite.TEMPLATE,
+                                    status=Notification.Status.FAILED, ref_type="z_devices.member",
+                                    ref_id=str(self.priya.pk), next_retry_at=None, error="gave up")
+        self.assertEqual(self.ok(self.post({"member_ids": [self.priya.pk]}))["sent"], 1)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_a_claim_still_queued_counts_as_sent(self) -> None:
+        Notification.objects.create(channel="email", recipient="priya@acme.in", template=invite.TEMPLATE,
+                                    status=Notification.Status.QUEUED, ref_type="z_devices.member",
+                                    ref_id=str(self.priya.pk))
+        self.assertEqual(self.ok(self.post({"member_ids": [self.priya.pk]}))["skipped"],
+                         [{"member_id": self.priya.pk, "reason": "sent_today"}])
+
+
+@override_settings(ZINWE_APP_INVITE_INLINE=False)
+class QueueTests(_Case):
+    """Wave 17 findings 1/9: the request never emails; it writes the claims and queues one job after commit."""
+
+    def test_the_request_only_queues(self) -> None:
+        with mock.patch.object(invite.invite_sends, "submit", return_value=True) as submit, \
+                mock.patch.object(EmailChannel, "send", side_effect=AssertionError("sent inside the request")):
+            body = self.ok(self.post({"all": True}))
+        self.assertEqual(body, {"sent": 2, "skipped": [{"member_id": self.karan.pk, "reason": "already_on_app"}]})
+        self.assertEqual(mail.outbox, [])
+        claims = Notification.objects.filter(template=invite.TEMPLATE)
+        self.assertEqual(sorted(claims.values_list("recipient", "status")),
+                         [("priya@acme.in", "queued"), ("raj@acme.in", "queued")])
+        submit.assert_called_once()
+        fn, owner_id, jobs, link = submit.call_args.args
+        self.assertEqual((fn, owner_id, link), (invite.deliver, self.owner.pk, PLAY))
+        self.assertCountEqual(jobs, [(c.pk, int(c.ref_id)) for c in claims])
+        # A second tap before the queue ran: the claims already count (no lock-free gap).
+        with mock.patch.object(invite.invite_sends, "submit", return_value=True) as again:
+            self.assertEqual(self.ok(self.post({"member_ids": [self.priya.pk]}))["sent"], 0)
+        again.assert_not_called()
+        # The worker's job sends each claim on its own row.
+        self.assertEqual(invite.deliver(owner_id, jobs, link), 2)
+        self.assertCountEqual([m.to[0] for m in mail.outbox], ["priya@acme.in", "raj@acme.in"])
+        self.assertEqual(sorted(claims.values_list("status", flat=True)), ["sent", "sent"])
+        self.assertEqual(Notification.objects.filter(template=invite.TEMPLATE).count(), 2)  # no second log row
+        self.assertIn("Sign in with priya@acme.in", next(m.body for m in mail.outbox if m.to == ["priya@acme.in"]))
+
+    def test_a_slow_mail_server_never_holds_the_request(self) -> None:
+        def slow(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("SMTP inside the request")
+
+        with mock.patch.object(invite.invite_sends, "submit", return_value=True), \
+                mock.patch.object(EmailChannel, "send", side_effect=slow):
+            members = [Member.objects.create(owner=self.owner, name=f"M {i}", email=f"m{i}@acme.in")
+                       for i in range(60)]
+            body = self.ok(self.post({"member_ids": [m.pk for m in members]}))
+        self.assertEqual(body["sent"], 60)
+        self.assertEqual(Notification.objects.filter(template=invite.TEMPLATE, status="queued").count(), 60)
+
+    def test_a_full_queue_marks_the_claims_failed_so_the_owner_can_send_again(self) -> None:
+        with mock.patch.object(invite.invite_sends, "submit", return_value=False):
+            self.ok(self.post({"member_ids": [self.priya.pk]}))
+        row = Notification.objects.get(template=invite.TEMPLATE)
+        self.assertEqual((row.status, row.next_retry_at, row.error), ("failed", None, invite.DROPPED))
+        with mock.patch.object(invite.invite_sends, "submit", return_value=True):
+            self.assertEqual(self.ok(self.post({"member_ids": [self.priya.pk]}))["sent"], 1)
+
+    def test_deliver_skips_claims_already_closed_and_members_removed_since(self) -> None:
+        with mock.patch.object(invite.invite_sends, "submit", return_value=True) as submit:
+            self.ok(self.post({"member_ids": [self.priya.pk, self.raj.pk]}))
+        _, owner_id, jobs, link = submit.call_args.args
+        by_member = {member_id: row_id for row_id, member_id in jobs}
+        Notification.objects.filter(pk=by_member[self.priya.pk]).update(status="failed")  # marked stuck meanwhile
+        Member.objects.filter(pk=self.raj.pk).update(is_active=False)
+        self.assertEqual(invite.deliver(owner_id, jobs, link), 0)
+        self.assertEqual(mail.outbox, [])
+        raj = Notification.objects.get(pk=by_member[self.raj.pk])
+        self.assertEqual((raj.status, raj.next_retry_at), ("failed", None))
 
 
 class WhoMayCallTests(_Case):

@@ -91,6 +91,7 @@ def notify(
     fallback: bool = True,
     retry: bool | None = None,
     smtp: str = "",
+    row: Notification | None = None,
 ) -> Notification | None:
     """
     Render, log and send one notification. Never raises.
@@ -107,6 +108,9 @@ def notify(
     the product mail account.
     `retry`: whether `run_jobs` sends a failed email again later (z_notification/retry.py). None (the default)
     follows the template's policy there; never for one-time codes, anything redacted or `fallback=False` mail.
+    `row`: a `queued` log row the caller wrote earlier as its claim (e.g. the app invite writes it in the request and
+    sends from a queue, so a second request sees it at once); it is used instead of writing a new row. Its channel,
+    recipient, template and ref are the caller's to match.
 
     Returns the `Notification` row (status sent/failed), or None if even the
     log row could not be written.
@@ -117,7 +121,7 @@ def notify(
     notification: Notification | None = None
     can_retry = False
     try:
-        notification = Notification.objects.create(
+        notification = row if row is not None else Notification.objects.create(
             channel=channel,
             recipient=recipient,
             template=template,

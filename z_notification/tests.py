@@ -55,6 +55,17 @@ class NotifyTests(TestCase):
         self.assertIn("smtp down", notification.error)
         self.assertIsNone(notification.sent_at)
 
+    def test_a_claim_row_is_used_instead_of_a_new_one(self) -> None:
+        # Wave 17 (app invite): the caller writes a `queued` claim in the request and sends it later on that row.
+        claim = Notification.objects.create(channel="email", recipient="asha@acme.in",
+                                            template="early_access_confirmation", ref_type="z_x.y", ref_id="3")
+        notification = notify("email", "asha@acme.in", "early_access_confirmation", CONTEXT, row=claim)
+        self.assertEqual(notification.pk, claim.pk)
+        self.assertEqual(Notification.objects.count(), 1)
+        claim.refresh_from_db()
+        self.assertEqual((claim.status, claim.ref_id, claim.subject), ("sent", "3", "We'll call you to set up Zinwe"))
+        self.assertEqual(len(mail.outbox), 1)
+
     def test_unknown_channel_is_logged_not_raised(self) -> None:
         with self.assertLogs("zinwe.notification", "ERROR"):
             notification = notify("carrier-pigeon", "x@y.z", "early_access_confirmation", CONTEXT)
