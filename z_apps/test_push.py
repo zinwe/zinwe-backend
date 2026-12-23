@@ -701,7 +701,7 @@ class DueReminderTests(_Case):
 
     def test_old_keys_are_removed_and_off_means_nothing(self) -> None:
         old = PushSent.objects.create(key="due-day-1-2026-11-01")
-        PushSent.objects.filter(pk=old.pk).update(sent_at=timezone.now() - timedelta(days=8))
+        PushSent.objects.filter(pk=old.pk).update(sent_at=local(9, 11) - timedelta(days=8))
         self.task("Today", local(9, 23, 59))
         with self.settings(ZINWE_FCM_SENDER="off"):
             result = self.run_jobs(local(9, 11))
