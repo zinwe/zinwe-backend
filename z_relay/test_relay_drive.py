@@ -302,7 +302,8 @@ class RelayDriveTests(unittest.IsolatedAsyncioTestCase):
             held.append(call)
         extra = await self.get(relay, ticket)
         self.assertEqual((extra.status, extra.headers.get("retry-after")), (429, "30"))
-        self.assertEqual(extra.json(), {"detail": "Too many downloads at once. Try again in a minute."})
+        self.assertEqual(extra.json(), {"code": "relay_busy",
+                                        "detail": "Too many downloads at once. Try again in a minute."})
         self.assertEqual(len(fake.opens), 4)  # no broker call, no Google call for the refused one
         other = await self.get(relay, drive_ticket(inline_type="application/pdf"))  # another receiver's ticket
         self.assertEqual(other.status, 200)

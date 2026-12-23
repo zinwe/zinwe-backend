@@ -20,7 +20,8 @@ Endpoints (all under /relay/):
                                       (loopback broker) for a token, then streams Google's bytes in 256 KiB chunks with
                                       backpressure: 200 / 206 / 416, 410 (gone from Drive, or no longer shared), 403
                                       (Google blocked it as harmful), 409 (Drive not reachable), 502 (Google failed),
-                                      429 (too many downloads at once on one ticket, or for one company).
+                                      429 `relay_busy` + Retry-After 30 (too many downloads at once on one ticket, or
+                                      for one company; core C50).
                                       A drive ticket opens nothing else, and a get ticket doesn't open this route.
 - PUT  push/<job>?t=<serve ticket>    streams the body to the waiting receiver. 200 {"ok": true, "sent": n} when the
                                       receiver has it all; 410 when the receiver went away (stop sending); 404 when
@@ -69,6 +70,7 @@ GONE_FROM_DRIVE = "This file isn't in Google Drive any more."
 HARMFUL = "Google Drive blocked this file as harmful."
 GOOGLE_DOWN = "We couldn't reach Google Drive. Try again in a minute."
 TOO_MANY = "Too many downloads at once. Try again in a minute."
+RELAY_BUSY = "relay_busy"  # core C50: the 429 code beside the words, so clients branch on it
 
 _FILE_ID = re.compile(r"^[0-9a-fA-F-]{32,36}$")
 _JOB_ID = re.compile(r"^[0-9a-f]{32}$")
@@ -470,7 +472,7 @@ class Relay:
             return
         # One ticket is one receiver: a few parallel Range reads (a video player), never hundreds of slow streams.
         if self.drive_by_ticket.get(ticket, 0) >= self.drive_per_ticket:
-            await _json(send, 429, {"detail": TOO_MANY}, [(b"retry-after", b"30")])
+            await _json(send, 429, {"code": RELAY_BUSY, "detail": TOO_MANY}, [(b"retry-after", b"30")])
             return
         self.drive_active += 1
         self.drive_by_ticket[ticket] = self.drive_by_ticket.get(ticket, 0) + 1
@@ -534,7 +536,7 @@ class Relay:
             owner_id = opened.body.get("owner_id")
             if not company and isinstance(owner_id, int) and not isinstance(owner_id, bool):
                 if self.drive_by_company.get(owner_id, 0) >= self.drive_per_company:
-                    return media, (429, {"detail": TOO_MANY})
+                    return media, (429, {"code": RELAY_BUSY, "detail": TOO_MANY})
                 self.drive_by_company[owner_id] = self.drive_by_company.get(owner_id, 0) + 1
                 company.append(owner_id)
             media = await client.media(access, drive_file_id, range_header)

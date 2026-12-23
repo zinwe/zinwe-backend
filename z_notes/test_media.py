@@ -481,10 +481,10 @@ class MediaRouteTests(MediaCase):
 
 
 class NoteFilesPlanGateTests(MediaCase):
-    """Review findings 1 / 11, OPEN for the lead: today a note's FILES ride on the chat file rules, so they need the
-    plan's team chat module and the owner's "allow files" switch (registration, PC download routes), while notes
-    themselves are on every plan (v19 §2). Every plan has team chat today (z_auth 0022), so this only bites when staff
-    take the module off a plan. Pinned as it is, so the lead's choice (own gate, or a documented 403) is visible."""
+    """Review findings 1 / 11, decided by the lead (L82 be-notes (1), option b; core C50): a note's FILES ride on the
+    chat file rules, so they need the plan's team chat module and the owner's "allow files" switch (registration, the
+    download routes, and since BD5b the notes files route itself), while notes themselves are on every plan (v19 §2).
+    The member routes and the notes files route are pinned in z_drive.test_core_c50."""
 
     def drop_team_chat(self) -> None:
         from django.core.cache import cache
