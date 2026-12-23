@@ -7,7 +7,7 @@ v1.9 VOICE-03 (BD8, specs/v19.md §8.3, §14 S9 / S10, §15 "be z_voice"): `POST
   date, weekday and first names by index, S9; no ids, emails, group names, roles or the owner's name), structured
   outputs, the refusal fallback,
   refusal / cut-off / timeout / bad answers falling back to the rules draft at 0 s;
-- S10: nothing is written but the AI minutes rows (every table's row count is compared, review finding 13); the minutes (flat 10 s per AI read, rules free, refused at the
+- S10: nothing is written but the AI minutes rows (every table's row count is compared, review finding 13); the minutes (v2.0 V11: 3-60 s per AI read, rules free, refused at the
   limit), the AI voice switches, validation, the PC-without-member answer and the version gate.
 """
 from __future__ import annotations
@@ -485,10 +485,12 @@ class CommandAiTests(_Case):
                         return_value=datetime(2026, 12, 22, 6, 0, tzinfo=dt_tz.utc)):
             body = self.ok(self.say(self.as_owner(), self.LOW_TEXT))
         self.assertEqual(self.counts(), before)  # S10
-        self.assertEqual((body["used_ai"], body["seconds_charged"]), (True, command.AI_READ_SECONDS))
+        charged = command.ai_read_seconds(self.LOW_TEXT)  # V11: 38 characters -> the 3 s floor
+        self.assertEqual(charged, 3)
+        self.assertEqual((body["used_ai"], body["seconds_charged"]), (True, charged))
         self.assertEqual(body["task"]["who"]["member_ids"], [self.karan.pk])
         self.assertEqual(body["task"]["title"], "Send the invoice")
-        self.assertEqual(body["left_s"], 3000 * 60 - 10)
+        self.assertEqual(body["left_s"], 3000 * 60 - 3)
         self.assertEqual(len(fake.calls), 1)
         call = fake.calls[0]
         self.assertEqual(call["model"], "claude-opus-5-5")
@@ -508,8 +510,8 @@ class CommandAiTests(_Case):
         self.assertNotIn(f'"{self.karan.pk}"', whole)
         event = AiUsageEvent.objects.get()
         self.assertEqual((event.kind, event.status, event.seconds, event.provider, event.actor_kind),
-                         ("command", "ok", 10, "anthropic", "owner"))
-        self.assertEqual(AiUsageMonth.objects.get().used_s, 10)
+                         ("command", "ok", 3, "anthropic", "owner"))
+        self.assertEqual(AiUsageMonth.objects.get().used_s, 3)
 
     def test_a_clear_command_never_calls_the_ai(self) -> None:
         fake = self.fake(answer=ai_answer())
@@ -607,3 +609,50 @@ class CommandAiTests(_Case):
         for record in records:
             self.assertNotIn("482913", record.getMessage())
         self.assertFalse(AiUsageEvent.objects.filter(error__contains="482913").exists())
+
+
+@AI_ON
+class CommandCountingRuleV11Tests(_Case):
+    """v2.0 PLAN-02 (specs/v20.md V11, which owns the counting rule): an AI read counts min(60, max(3, the client's
+    seconds, ceil(characters / 15))); the client's duration only raises it; rules-only reads stay free."""
+
+    LOW = "Karan ko invoice Friday tak bhejna hai"
+
+    def test_the_formula(self) -> None:
+        self.assertEqual(command.ai_read_seconds("x"), 3)                        # the floor
+        self.assertEqual(command.ai_read_seconds("x", 0), 3)                     # duration 0 still counts
+        self.assertEqual(command.ai_read_seconds("x" * 46), 4)                   # ceil(46 / 15)
+        self.assertEqual(command.ai_read_seconds("x" * 46, 9100), 10)            # the client said 9.1 s
+        self.assertEqual(command.ai_read_seconds("x" * 46, 1000), 4)             # a short claim never lowers it
+        self.assertEqual(command.ai_read_seconds("x" * 1000), 60)                # the cap
+        self.assertEqual(command.ai_read_seconds("x", 600_000), 60)
+
+    def charged(self, **extra: Any) -> dict[str, Any]:
+        AiUsageEvent.objects.all().delete()
+        AiUsageMonth.objects.all().delete()
+        self.fake(answer=ai_answer(title="Send the invoice", confidence=0.9))
+        return self.ok(self.say(self.as_owner(), self.LOW, **extra))
+
+    def test_a_zero_duration_counts_the_floor_and_a_long_one_counts_more(self) -> None:
+        body = self.charged(duration_ms=0)
+        self.assertEqual((body["used_ai"], body["seconds_charged"]), (True, 3))
+        self.assertEqual(AiUsageMonth.objects.get().used_s, 3)
+        body = self.charged(duration_ms=12_400)
+        self.assertEqual(body["seconds_charged"], 13)
+        self.assertEqual(AiUsageEvent.objects.get().seconds, 13)
+        body = self.charged(duration_ms=200_000)
+        self.assertEqual(body["seconds_charged"], 60)
+
+    def test_a_bad_duration_is_400_and_nothing_is_charged(self) -> None:
+        for bad in (-1, "9", 1.5, True, 600_001):
+            with self.subTest(bad=bad):
+                r = self.say(self.as_owner(), self.LOW, duration_ms=bad)
+                self.assertEqual(r.status_code, 400, r.content)
+                self.assertIn("duration_ms", r.json())
+        self.assertFalse(AiUsageEvent.objects.exists())
+
+    def test_a_rules_read_is_free_whatever_the_duration(self) -> None:
+        self.fake(answer=ai_answer())
+        body = self.ok(self.say(self.as_owner(), "Add a task for Karan, send the invoice by Friday", duration_ms=9000))
+        self.assertEqual((body["used_ai"], body["seconds_charged"]), (False, 0))
+        self.assertFalse(AiUsageEvent.objects.exists())

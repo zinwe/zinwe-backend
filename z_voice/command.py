@@ -11,9 +11,11 @@ Order:
    in, plus "admin" for their owner; a member's task is always their own (L39).
 2. Confidence >= `reader.THRESHOLD` -> the answer, `used_ai: false`, 0 s.
 3. Else, when AI voice is on for this caller (`ai_on`: the master switch, a key on the server, the owner's switch for
-   members, a plan with minutes) a flat `AI_READ_SECONDS` (Q18: 10 s) is held on the month under its lock
-   (`ledger.reserve`) and `ai.read` asks the model; ok -> charged 10 s, failed (refusal, cut off, timeout, bad
-   answer) -> 0 s and the rules draft. No minutes left -> a `refused` row and the rules draft. A rules draft that
+   members, a plan with minutes) `ai_read_seconds` is held on the month under its lock (`ledger.reserve`) and
+   `ai.read` asks the model; ok -> charged that, failed (refusal, cut off, timeout, bad answer) -> 0 s and the rules
+   draft. v2.0 counting rule (specs/v20.md V11, which owns it; replaces v1.9 Q18's flat 10 s): the client can't be
+   trusted to report its own use, so an AI read counts min(60, max(3, the client's `duration_ms` in seconds,
+   ceil(characters / 15))) seconds; `duration_ms: 0` or none still counts at least 3 s. No minutes left -> a `refused` row and the rules draft. A rules draft that
    didn't reach the threshold always comes back with low confidence and "Fill in the rest" (never a blocking error).
 
 Message targets: `group` -> the group's conversation id; `direct` (member) -> the other member's id; `admin` -> the
@@ -24,6 +26,7 @@ portal and Windows lanes).
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from typing import Any
 
@@ -36,9 +39,19 @@ from z_apps.actor import Actor
 from . import ai, ledger, reader
 from .models import AiUsageEvent
 
-AI_READ_SECONDS = 10   # Q18: a flat 10 s per AI read; rules-only reads are free
+# v2.0 V11: what one AI read counts (rules-only reads are free).
+AI_READ_MIN_SECONDS = 3
+AI_READ_MAX_SECONDS = 60
+CHARS_PER_SECOND = 15
 MAX_PEOPLE = 500       # what the rules (and the model) look through; a company has far fewer members
 MAX_GROUPS = 200
+
+
+def ai_read_seconds(text: str, duration_ms: int | None = None) -> int:
+    """V11: min(60, max(3, client seconds, ceil(characters / 15))). The client's duration only ever raises it."""
+    claimed = math.ceil(max(0, duration_ms or 0) / 1000)
+    by_text = math.ceil(len(text) / CHARS_PER_SECOND)
+    return min(AI_READ_MAX_SECONDS, max(AI_READ_MIN_SECONDS, claimed, by_text))
 
 
 def ai_on(who: Actor, b: ledger.Budget) -> bool:
@@ -108,7 +121,8 @@ def _actor_kind(who: Actor) -> str:
 
 
 @sensitive_variables("text")
-def run(who: Actor, text: str, conversation_id: int | None = None, now: datetime | None = None) -> dict[str, Any]:
+def run(who: Actor, text: str, conversation_id: int | None = None, now: datetime | None = None,
+        duration_ms: int | None = None) -> dict[str, Any]:
     """The 200 body (§8.3): `intent, confidence, used_ai, seconds_charged, left_s, task, note, message, unresolved,
     candidates, warning`."""
     owner = who.owner
@@ -122,8 +136,9 @@ def run(who: Actor, text: str, conversation_id: int | None = None, now: datetime
         if ai_on(who, b):
             kind = _actor_kind(who)
             member_id = who.member_id if who.kind != "owner" else None
+            seconds = ai_read_seconds(text, duration_ms)
             try:
-                held = ledger.reserve(owner, AI_READ_SECONDS, actor_kind=kind, member_id=member_id,
+                held = ledger.reserve(owner, seconds, actor_kind=kind, member_id=member_id,
                                       kind=AiUsageEvent.Kind.COMMAND, now=now)
             except ledger.MinutesUsed:
                 ledger.log_refused(owner, actor_kind=kind, member_id=member_id, kind=AiUsageEvent.Kind.COMMAND,
@@ -137,9 +152,9 @@ def run(who: Actor, text: str, conversation_id: int | None = None, now: datetime
                                          error=exc.code)
                     draft = reader.low(draft) if draft.intent != "unknown" else draft
                 else:
-                    left = ledger.settle(held, AI_READ_SECONDS, provider=ai.PROVIDER, status=AiUsageEvent.Status.OK)
+                    left = ledger.settle(held, seconds, provider=ai.PROVIDER, status=AiUsageEvent.Status.OK)
                     draft = reader.from_ai(answer.data, today=today, pick=pick, rules=draft)
-                    used_ai, charged = True, AI_READ_SECONDS
+                    used_ai, charged = True, seconds
         elif draft.intent != "unknown":
             draft = reader.low(draft)
     body = draft.body()

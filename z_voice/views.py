@@ -18,6 +18,7 @@ v1.9 voice routes (specs/v19.md §8.2, §8.5; BE-09, VOICE-02).
 - `GET /api/voice/usage/` (T·D·M): the owner's month (`used_s`, `limit_s`, `extra_s`, `left_s`, `resets_at`,
   `by_person`), a member's / PC's `{left_s, resets_at, enabled}`.
 - `GET` / `PATCH /api/voice/settings/` (the owner's Token only): `{"members_enabled": bool}`.
+- v2.0 V16: `GET /api/auth/usage/` (the owner's Token only, routed in `config/urls.py`): the plan usage readout.
 
 Every view branches on `z_apps.actor.actor(request).kind` with one arm per kind (member-api 2.2). The `X-Zinwe-App`
 gate (core §6) covers `/api/voice/` through `z_apps.middleware.AppVersionGate` like every `/api/` route.
@@ -35,6 +36,7 @@ from rest_framework.authentication import TokenAuthentication
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from z_apps.actor import Actor, actor
@@ -266,12 +268,14 @@ class UsageView(_VoiceView):
 
 
 COMMAND_TEXT_MAX = 1000
+COMMAND_DURATION_MAX_MS = 600_000  # v2.0 V11: anything longer is a bad value (an AI read counts at most 60 s anyway)
 
 
 class CommandView(_VoiceView):
     """
     `POST /api/voice/command/` (T·D·M, throttle `voice`, VOICE-03, specs/v19.md §8.3): `{"text", "lang"?, "context"?:
-    {"screen"?, "conversation_id"?}}` -> a draft (`z_voice/command.py`). Writes nothing but the AI minutes rows
+    {"screen"?, "conversation_id"?}, "duration_ms"?}` -> a draft (`z_voice/command.py`). `duration_ms` (v2.0 V11,
+    optional, how long the spoken command was) only ever raises what an AI read counts, never lowers it. Writes nothing but the AI minutes rows
     (S10). The text never reaches a log, a table or an error body.
     """
 
@@ -313,7 +317,14 @@ class CommandView(_VoiceView):
                     return _no_store(Response({"context": ["The conversation_id is a chat's number."]},
                                               status=status.HTTP_400_BAD_REQUEST))
                 conversation_id = raw_id
-        return _no_store(Response(command.run(who, text, conversation_id)))
+        raw_ms = data.get("duration_ms")
+        duration_ms = None
+        if raw_ms is not None:
+            if not isinstance(raw_ms, int) or isinstance(raw_ms, bool) or not 0 <= raw_ms <= COMMAND_DURATION_MAX_MS:
+                return _no_store(Response({"duration_ms": ["Send how long the command was, in milliseconds."]},
+                                          status=status.HTTP_400_BAD_REQUEST))
+            duration_ms = raw_ms
+        return _no_store(Response(command.run(who, text, conversation_id, duration_ms=duration_ms)))
 
 
 class SettingsSerializer(serializers.Serializer):
@@ -338,3 +349,19 @@ class SettingsView(APIView):
         enabled = ledger.set_members_enabled(request.user, data.validated_data["members_enabled"])
         track("voice.members_enabled", {"enabled": enabled}, actor_email=request.user.email)
         return Response({"members_enabled": enabled})
+
+
+class OwnerUsageView(APIView):
+    """`GET /api/auth/usage/` (v2.0 PLAN-02 / PLAN-04, specs/v20.md V16): what the owner's plan holds and this month's
+    AI voice use (`z_voice/usage.py`). The owner's `Token` only: never a cookie, a PC, a member session or a staff
+    account (`/api/auth/*` never takes a `Member` token, member-api §3). No price, no code."""
+
+    authentication_classes = [TokenAuthentication]
+    permission_classes = [IsOwner, IsNotStaff]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "voice_usage"
+
+    def get(self, request: Request) -> Response:
+        from . import usage
+
+        return _no_store(Response(usage.readout(request.user)))

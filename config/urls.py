@@ -4,10 +4,13 @@ from django.urls import include, path
 
 from z_apps.views_unread import UnreadView
 from z_apps.views_versions import AppVersionView
+from z_voice.views import OwnerUsageView
 
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/", include("z_main.urls")),
+    # v2.0 PLAN-02 / PLAN-04 (specs/v20.md V16): the plan usage readout, owner Token only (z_voice/usage.py).
+    path("api/auth/usage/", OwnerUsageView.as_view(), name="auth-usage"),
     path("api/auth/", include("z_auth.urls")),
     path("api/payments/", include("z_payments.urls")),
     path("api/analytics/", include("z_analytics.urls")),

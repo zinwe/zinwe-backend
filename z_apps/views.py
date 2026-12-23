@@ -219,6 +219,12 @@ class LogoutView(MemberView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+def member_ai_voice_state(session: MemberSession) -> str:
+    from z_voice.usage import member_state
+
+    return member_state(session)
+
+
 class MeView(MemberView):
     """S5 `GET /api/member/me/` (core §4.3, open while consent is pending)."""
 
@@ -232,6 +238,8 @@ class MeView(MemberView):
             "company": services.company_json(owner),
             "session": services.session_json(session, session),
             "features": sorted(entitlements.entitlements_for(owner).modules),
+            # v2.0 V16 (LN4): ok / near / used_up / off, never the company's numbers (z_voice.usage.member_state).
+            "ai_voice": {"state": member_ai_voice_state(session)},
             # Phone push (BE-04, core §5.1): false until Firebase is configured on this server.
             "push": {"enabled": push.enabled()},
             "consent": consent.consent_json(session),

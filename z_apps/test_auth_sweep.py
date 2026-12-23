@@ -281,7 +281,9 @@ TOKEN_ONLY_PREFIXES = ("api/drive/", "api/storage/", "api/owner/")
 # v18 §3.13 "T" routes that sit under a prefix shared with cookie routes: the owner's Drive file search and the
 # browser's move jobs (wave-12 review: neither may take a cookie or a staff token). v1.9 (INT-19 sweep): the owner's
 # AI voice switch (specs/v19.md §8.5, owner Token only) sits under the T·D·M `api/voice/` prefix.
-TOKEN_ONLY_PATHS: set[str] = {"api/chat/files/search/", "api/chat/files/drive-jobs/", "api/voice/settings/"}
+# v2.0 (specs/v20.md §2.17, "O" = the owner's Token only): the plan usage readout (V16).
+TOKEN_ONLY_PATHS: set[str] = {"api/chat/files/search/", "api/chat/files/drive-jobs/", "api/voice/settings/",
+                              "api/auth/usage/"}
 # v1.8 (spec v18 §3.7.3, §3.13 "internal key only"): the relay's loopback broker reads no credential at all (its
 # own key header, constant time; nginx 404s `/api/internal/` publicly). Every `api/internal/` route must be here.
 PUBLIC_PATHS: set[str] = {"api/drive/callback/", "api/internal/drive/open/"}

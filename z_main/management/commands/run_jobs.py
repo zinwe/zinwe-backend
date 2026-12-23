@@ -37,6 +37,7 @@ from z_live.services import prune as prune_live_events
 from z_apps.push import send_due_reminders as send_task_due_pushes
 from z_notes.jobs import run as run_notes_jobs
 from z_voice.ledger import prune as prune_ai_voice_usage
+from z_voice.usage import send_nudges as send_ai_minutes_nudges
 from z_drive.tokens import run_jobs as drive_jobs
 from z_drive.uploads import reconcile as drive_uploads
 
@@ -66,6 +67,8 @@ JOBS = (
     # v1.9 BD3b: Secret cards past their auto-delete wiped; note / removal tombstones past 90 days, reveal rows past 1 year.
     ("notes clean-up", run_notes_jobs),
     ("AI voice usage clean-up", prune_ai_voice_usage),  # v1.9 BE-09: per-call rows past 13 months (specs/v19.md §12)
+    # v2.0 PLAN-02 (specs/v20.md V16): one email to the owner per month at 80 % and at 100 % of the AI minutes.
+    ("AI minutes emails", send_ai_minutes_nudges),
     # v1.8 BE-05 (spec v18 §3.15): unfinished Drive grants revoked + old ones deleted; idle connections probed weekly.
     ("google drive", drive_jobs),
     # v1.8 FILE-04 (v18 §3.1): Drive uploads stuck past 24 h settled; unsent holder-less files trashed + deleted.

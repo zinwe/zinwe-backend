@@ -24,6 +24,8 @@ ADDED = (
     "api/chat/files/search/", "api/chat/files/drive-jobs/", "api/devices/chat/files/search/",
     "api/notes/", "api/notes/<int:note_id>/ink/", "api/notes/<int:note_id>/files/", "api/voice/transcribe/",
     "api/voice/command/", "api/voice/usage/", "api/voice/settings/", "api/unread/", "api/admin/ai-voice/",
+    # v2.0 be-v20b (specs/v20.md §2.17): usage readout (V16).
+    "api/auth/usage/",
 )
 
 

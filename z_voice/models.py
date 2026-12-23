@@ -84,3 +84,27 @@ class AiVoiceSettings(models.Model):
 
     def __str__(self) -> str:
         return f"{self.owner_id} · members {'on' if self.members_enabled else 'off'}"
+
+
+class UsageNotice(models.Model):
+    """
+    v2.0 PLAN-02 (specs/v20.md V16): one "AI minutes" email to the owner per calendar month (`period` "2026-12", the
+    company's work time zone) and level (`near` from 80 %, `used_up` at 100 %), sent by the hourly `run_jobs`. The row
+    is written in the same transaction that queues the email, so the unique key makes a second send impossible. Kept
+    next to the ledger (the v1.9 build moved the spec's `z_auth.AiVoiceUse` into z_voice too).
+    """
+
+    class Level(models.TextChoices):
+        NEAR = "near", "80 % used"
+        USED_UP = "used_up", "All used"
+
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="ai_usage_notices")
+    period = models.CharField(max_length=7)
+    level = models.CharField(max_length=8, choices=Level.choices)
+    sent_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["owner", "period", "level"], name="z_voice_one_notice")]
+
+    def __str__(self) -> str:
+        return f"{self.owner_id} · {self.period} · {self.level}"

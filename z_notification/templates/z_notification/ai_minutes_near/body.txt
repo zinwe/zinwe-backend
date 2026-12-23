@@ -1,0 +1,12 @@
+{% autoescape off %}Hi {{ first_name }},
+
+Your team has used {{ used_minutes }} of the {{ limit_minutes }} AI voice minutes on your {{ plan_name }} plan this month ({{ percent }}%).
+
+The minutes come back on {{ resets_on }}. Voice to text on each device keeps working and costs no minutes.
+{% if next_plan_name %}
+The {{ next_plan_name }} plan has {{ next_plan_minutes }} AI voice minutes a month. You can see your plan here:
+{{ plan_url }}
+{% endif %}
+The Zinwe team
+SKYTECHNO, New Delhi
+{% endautoescape %}

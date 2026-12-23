@@ -102,14 +102,29 @@ class MinutesUsed(Exception):
         self.budget = budget
 
 
+def resets_on(owner: User, month: date) -> date:
+    """The day the minutes come back: the next month's 1st (v2.0 V11 `resets_on`)."""
+    return resets_at(owner, month).date()
+
+
 def minutes_used_body(owner: User, b: Budget, for_owner: bool) -> dict[str, Any]:
+    """The 403 at the limit. v1.9 (§8.4) shape, plus the v2.0 V11 fields (specs/v20.md, additive): `resets_on` for
+    everyone, and for the owner only `upgrade_plan` / `upgrade_plan_name` (the next plan by `sort_order`, null at the
+    top). Members never see the plan (the company's plan is the owner's business). The wire `code` stays
+    `ai_minutes_used`, which v1.9 clients already read."""
     body: dict[str, Any] = {
         "code": "ai_minutes_used",
         "detail": "Your team used this month's AI voice minutes. Voice on this device still works.",
         "used_s": b.used_s, "limit_s": b.limit_s, "resets_at": resets_at(owner, b.month).isoformat(),
+        "resets_on": resets_on(owner, b.month).isoformat(),
     }
     if for_owner:
+        from z_auth.entitlements import next_plan
+
         body["upgrade_url"] = UPGRADE_URL
+        up = next_plan(entitlements_for(owner).plan)
+        body["upgrade_plan"] = up.code if up is not None else None
+        body["upgrade_plan_name"] = up.name if up is not None else None
     return body
 
 

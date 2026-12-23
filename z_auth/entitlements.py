@@ -224,6 +224,17 @@ def devices_used(user: User) -> int:
     return Device.objects.filter(owner=user, is_revoked=False).count()
 
 
+def next_plan(plan: Plan | None) -> Plan | None:
+    """v2.0 PLAN-02 (specs/v20.md V11, V16): the next active plan after `plan` by `sort_order` (then code), or None
+    when `plan` is the biggest. With no plan row at all: the first active one. Used for "the next plan's minutes"
+    and the owner's upgrade hint; it never carries a price."""
+    active = Plan.objects.filter(is_active=True).order_by("sort_order", "code")
+    if plan is None:
+        return active.first()
+    return (active.exclude(pk=plan.pk)
+            .filter(Q(sort_order__gt=plan.sort_order) | Q(sort_order=plan.sort_order, code__gt=plan.code)).first())
+
+
 def cheapest_plan_with(module: str) -> Plan | None:
     """The lowest-priced active plan that includes `module` (for "upgrade to …")."""
     for plan in Plan.objects.filter(is_active=True).order_by("price_inr_monthly", "sort_order"):

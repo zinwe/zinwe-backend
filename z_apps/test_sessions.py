@@ -58,7 +58,7 @@ class MeTests(_Case):
         self.assertEqual(response.status_code, 200, response.content)
         body = response.json()
         self.assertEqual(set(body), {"member", "company", "session", "features", "push", "consent", "files_send",
-                                     "work_tab"})
+                                     "work_tab", "ai_voice"})  # ai_voice: v2.0 V16
         self.assertEqual(body["member"]["id"], self.c.member.pk)
         self.assertEqual(body["company"], {"name": services.company_name(self.c.owner), "owner_first_name": "Ananya"})
         self.assertEqual(body["session"]["id"], str(self.phone.pk))
