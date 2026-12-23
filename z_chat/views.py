@@ -22,10 +22,9 @@ from z_apps.authentication import IsMemberActor, MemberScopedThrottle, MemberTok
 from z_apps.consent import ConsentGate
 from z_apps.views import MemberView
 from z_auth import entitlements as plan
-from z_devices.authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsDevice, IsOwner
+from z_devices.authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsDevice, IsNotStaff, IsOwner
 from z_drive import status as drive_status
 from z_drive.config import DriveRefused
-from z_drive.views import IsNotStaff
 from z_relay import tickets
 
 from . import files, preview, services

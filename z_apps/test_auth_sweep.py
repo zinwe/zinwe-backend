@@ -976,7 +976,7 @@ class SweepConsentAndClassTests(_SweepCase):
         from rest_framework.permissions import AllowAny, IsAuthenticated
         from rest_framework.response import Response as R
 
-        from z_drive.views import IsNotStaff
+        from z_devices.authentication import IsNotStaff
 
         def view(auth: list, perms: list) -> Any:
             return type("V", (APIView,), {"authentication_classes": auth, "permission_classes": perms,
@@ -1099,8 +1099,7 @@ class TokenOnlyPathTests(_SweepCase):
         from django.urls import path
         from rest_framework.authentication import TokenAuthentication
 
-        from z_devices.authentication import IsOwner
-        from z_drive.views import IsNotStaff
+        from z_devices.authentication import IsNotStaff, IsOwner
 
         def view(auth: list, perms: list) -> Any:
             from rest_framework.response import Response as R

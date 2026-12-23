@@ -40,8 +40,7 @@ from rest_framework.views import APIView
 from z_apps.actor import Actor, actor
 from z_apps.authentication import IsMemberActor, MemberScopedThrottle, MemberTokenAuthentication
 from z_apps.consent import ConsentGate
-from z_devices.authentication import DeviceTokenAuthentication, IsOwner
-from z_drive.views import IsNotStaff
+from z_devices.authentication import DeviceTokenAuthentication, IsNotStaff, IsOwner
 
 from . import ledger, providers
 from .models import AiUsageEvent

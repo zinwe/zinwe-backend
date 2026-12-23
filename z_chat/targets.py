@@ -139,7 +139,7 @@ def _note(raw: dict[str, Any], actor: Any) -> Resolved:
     """v1.9 BD5b (specs/v19.md §6): a note the caller may add files to: in its audience, alive, not a Secret card, and
     editable by the caller (the same checks as `POST /api/notes/<id>/files/`); anything else 404. `private` = the
     owner is not in the note's audience (DECISIONS L69(a), DR7): such a note's new files never go to Google Drive."""
-    from z_notes.access import audience, may_edit, owner_subject
+    from z_notes.access import may_edit, owner_reads
     from z_notes.models import Note
     from z_notes.services import get_note
     from z_notes.viewer import Viewer
@@ -154,5 +154,5 @@ def _note(raw: dict[str, Any], actor: Any) -> Resolved:
     note = get_note(viewer, note_id)
     if note is None or note.kind == Note.Kind.SECRET or not may_edit(viewer, note):
         raise _gone()
-    private = owner_subject(note.owner_id) not in audience(note)
+    private = not owner_reads(note)
     return Resolved(Target("note", note.pk, private=private), {"target_kind": "note", "target_id": note.pk})

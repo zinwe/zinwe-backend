@@ -824,7 +824,9 @@ def soft_delete(note: Note, reason: str) -> None:
     file_ids = list(NoteFile.objects.filter(note=note).values_list("file_id", flat=True))
     file_ids += list(NoteInk.objects.filter(note=note, png_file__isnull=False).values_list("png_file_id", flat=True))
     if file_ids:
-        ChatFile.objects.filter(pk__in=file_ids, stopped_at__isnull=True).update(stopped_at=now, thumb=None)
+        # Wave 14 finding 2: the v1.8 fields too (G3 newer-state-wins, FileJSON `stopped_by`), as tasks' `_stop_files`.
+        ChatFile.objects.filter(pk__in=file_ids, stopped_at__isnull=True).update(
+            stopped_at=now, thumb=None, state_at=now, stopped_by="sender")
     NoteItem.objects.filter(note=note).delete()
     NoteInk.objects.filter(note=note).delete()
     Note.objects.filter(pk=note.pk).update(

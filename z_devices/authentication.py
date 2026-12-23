@@ -70,6 +70,14 @@ class IsOwner(permissions.IsAuthenticated):
         )
 
 
+class IsNotStaff(permissions.BasePermission):
+    """v18 §3.13: staff get "—" on the owner Drive, Storage, file search and voice settings routes (a staff account
+    has no company). Shared here beside `IsOwner` (wave 14 finding 9), so no feature app imports another's views."""
+
+    def has_permission(self, request: Request, view) -> bool:  # type: ignore[no-untyped-def]
+        return not getattr(request.user, "is_staff", False)
+
+
 
 class DeviceScopedThrottle(ScopedRateThrottle):
     """

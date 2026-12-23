@@ -781,16 +781,18 @@ def patch(f: ChatFile, sha256: str | None = None, gone: bool = False) -> ChatFil
 
 
 @transaction.atomic
-def stop(f: ChatFile, by: str = STOPPED_BY_SENDER) -> ChatFile:
+def stop(f: ChatFile, by: str = STOPPED_BY_SENDER, *, copies: bool = True) -> ChatFile:
     """Stop sharing: nobody can download it any more, and its preview goes. `by` (v1.8 `stopped_by`): "sender" when
     who shared it stopped it, "owner" when the owner stopped someone else's file.
 
     v1.8 (v18 §3.8 "Stopping copies"): when the sender stops an ORIGINAL (`reuse_of` null), every copy made from it
     with `file_ref` stops too (each copy's line gets its own G3). The poster of a copy stopping it stops only that copy.
-    The owner's Storage stop is `stop_family` (the original and every copy, `stopped_by = "owner"`)."""
+    The owner's Storage stop is `stop_family` (the original and every copy, `stopped_by = "owner"`).
+    `copies=False`: this row only, never its copies (wave 14 finding 1: a note editor who isn't the sender removes a
+    file from the note; the copies others made of it elsewhere stay shared)."""
     if f.stopped_at is None:
         _stop_one(f, by)
-    if by == STOPPED_BY_SENDER and getattr(f, "reuse_of_id", None) is None:
+    if copies and by == STOPPED_BY_SENDER and getattr(f, "reuse_of_id", None) is None:
         for copy in _live_copies(f):
             _stop_one(copy, STOPPED_BY_SENDER)
     return f

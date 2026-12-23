@@ -113,6 +113,12 @@ def in_audience(note: Note, subject: str) -> bool:
     return subject in audience(note)
 
 
+def owner_reads(note: Note) -> bool:
+    """The owner is in the note's audience. False = DR7 for notes (DECISIONS L69(a)): its new files never go to Google
+    Drive (registration `private_note`, and the attach check of wave 14 finding 5)."""
+    return owner_subject(note.owner_id) in audience(note)
+
+
 def note_for_task(viewer: Viewer, note_id: Any) -> Note | None:
     """For the task `source.kind = note` check (§3.4, BD9): the note when the caller is in its audience."""
     try:

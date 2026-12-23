@@ -15,13 +15,13 @@ from typing import Any
 from django.http import HttpResponseRedirect
 from django.shortcuts import get_object_or_404
 from rest_framework.authentication import TokenAuthentication
-from rest_framework.permissions import AllowAny, BasePermission, IsAdminUser
+from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from z_devices.authentication import IsOwner
+from z_devices.authentication import IsNotStaff, IsOwner
 
 from . import oauth, rules, status
 from .config import DriveRefused, require_enabled
@@ -29,13 +29,6 @@ from .config import DriveRefused, require_enabled
 
 def refused(exc: DriveRefused) -> Response:
     return Response(exc.body(), status=exc.status)
-
-
-class IsNotStaff(BasePermission):
-    """v18 §3.13: staff get "—" on the owner Drive routes (a staff account has no company to connect)."""
-
-    def has_permission(self, request: Request, view: Any) -> bool:
-        return not getattr(request.user, "is_staff", False)
 
 
 class _OwnerDriveView(APIView):

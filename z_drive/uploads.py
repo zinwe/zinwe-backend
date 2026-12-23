@@ -129,6 +129,19 @@ def google_down() -> DriveRefused:
 # --- session / done / failed -----------------------------------------------------------------------------------------
 
 
+def _note_went_private(f: Any) -> bool:
+    """Wave 14 finding 5: a file registered for a note that the owner could read, whose note has since gone private
+    (or dropped the owner): no new upload session, so no further bytes go to Drive (DECISIONS L69(a)). The attach
+    refuses it too (`z_notes.media`, 400 `wrong_target`)."""
+    if getattr(f, "target_kind", "") != "note" or not f.target_id:
+        return False
+    from z_notes.access import owner_reads
+    from z_notes.models import Note
+
+    note = Note.objects.filter(pk=f.target_id, owner_id=f.owner_id, deleted_at__isnull=True).first()
+    return note is not None and not owner_reads(note)
+
+
 def new_session(f: Any, request: Any) -> dict[str, Any]:
     """Another session for a file that isn't in Drive yet (a broken upload, or the holder's move job)."""
     from z_chat import files
@@ -142,6 +155,8 @@ def new_session(f: Any, request: Any) -> dict[str, Any]:
     if f.drive_state not in SESSION_STATES:
         # Only a Drive upload (registered for Drive) or a move job the owner asked for: a file kept on a PC never
         # goes to Drive on its own (DR7: a direct chat's or a private task's file must never get there).
+        raise _refused(409, "not_movable", STAYS_ON_PC)
+    if _note_went_private(f):
         raise _refused(409, "not_movable", STAYS_ON_PC)
     access = access_token(f.owner_id)  # outside any transaction; 409 drive_not_connected / drive_broken, 503
     taken = type(f).objects.filter(pk=f.pk, drive_sessions__lt=MAX_SESSIONS, drive_state__in=SESSION_STATES).update(

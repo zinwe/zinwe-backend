@@ -132,6 +132,35 @@ def _claim(viewer: Viewer, file_id: Any, field: str = "file_id", *, note: Note |
     return f
 
 
+def _still_drive_ok(note: Note, f: Any) -> None:
+    """Wave 14 finding 5 (L69(a) timing): registration decided Drive while the owner could read the note; if the note
+    went private (or dropped the owner) before the attach, a new Drive upload must not land on it. 400 `wrong_target`
+    ("Attach it again."): registering again now answers `files_need_pc` / `private_note`, so the client sends it from
+    a PC. A `file_ref` copy is not checked here: that is the allowed way onto a private note (L69(a))."""
+    from z_chat import files
+
+    from .access import owner_reads
+
+    if f.store == files.STORE_DRIVE and not owner_reads(note):
+        raise files.FileBindError(files.WRONG_TARGET, field="file_id", code="wrong_target", status=400)
+
+
+def stop_unlinked(viewer: Viewer, f: Any) -> None:
+    """A file that just left a note (removed, or a drawing's PNG replaced) stops being shared. Wave 14 finding 1: since
+    BD5b a note's file can be a Drive original that others copied elsewhere with `file_ref`. Only its sender's stop
+    reaches those copies (`files.stop`, v18 §3.8); another editor stops this row only, `stopped_by` "owner" for the
+    owner (as a task's file removal) and "sender" for a member editor (the only other wire value, v18 §3.7.4)."""
+    from z_chat import files
+
+    member = viewer.member if viewer.kind == "member" else None
+    if files.is_sender(f, viewer.owner, member):
+        files.stop(f)
+    elif viewer.is_owner:
+        files.stop(f, by=files.STOPPED_BY_OWNER)
+    else:
+        files.stop(f, by=files.STOPPED_BY_SENDER, copies=False)
+
+
 def _copy_ref(viewer: Viewer, note: Note, file_ref: Any) -> Any:
     """BD5b (v18 §3.8, the From Drive picker): a copy row of a ready Drive file the caller may already open, made
     for this note, then claimed like an upload. Refusals as on a chat line: 400 on `file_ref` (unknown, not openable,
@@ -280,6 +309,7 @@ def put_ink(viewer: Viewer, note_id: Any, data: Any) -> Note | None:
                 if not _may_hold_files(viewer):
                     raise files_need_pc(viewer)
                 png = _claim(viewer, wanted, "png_file_id", note=note)
+                _still_drive_ok(note, png)
                 if files.is_risky(png.name) or files.extension(png.name) != "png" or png.kind != "image":
                     raise NoteRefused(PNG_ONLY, field="png_file_id")
                 files.attach_to_note(png)
@@ -290,7 +320,7 @@ def put_ink(viewer: Viewer, note_id: Any, data: Any) -> Note | None:
             strokes["w"], strokes["h"], strokes, thumb, png, now)
         ink.save()
         if old_png is not None and (png is None or png.pk != old_png.pk):
-            files.stop(old_png)  # unlinked first, so no note event comes from the stop itself
+            stop_unlinked(viewer, old_png)  # unlinked first, so no note event comes from the stop itself
         note = _bump(note, now)
         events.note_upsert(note, "ink", viewer)
         return note
@@ -365,6 +395,7 @@ def add_file(viewer: Viewer, note_id: Any, data: Any) -> Note | None:
             f = _copy_ref(viewer, note, _file_uuid(data.get("file_ref"), "file_ref"))
         else:
             f = _claim(viewer, _file_uuid(data.get("file_id")), note=note)
+            _still_drive_ok(note, f)
         if files.is_risky(f.name):
             raise NoteRefused(RISKY, field=field)
         now = timezone.now()
@@ -380,8 +411,8 @@ def add_file(viewer: Viewer, note_id: Any, data: Any) -> Note | None:
 
 def remove_file(viewer: Viewer, note_id: Any, file_id: Any) -> Note | None:
     """`DELETE /api/notes/<id>/files/<file_id>/` (§6): anyone who may edit the note. The file leaves the note and
-    stops being shared (`files.stop`). None (404) when the note or that file of it isn't there for the caller."""
-    from z_chat import files
+    stops being shared (`stop_unlinked`: its copies elsewhere only when the sender removes it). None (404) when the
+    note or that file of it isn't there for the caller."""
     from z_chat.models import ChatFile
 
     with transaction.atomic():
@@ -401,7 +432,7 @@ def remove_file(viewer: Viewer, note_id: Any, file_id: Any) -> Note | None:
         link.delete()
         f = ChatFile.objects.select_for_update().filter(pk=pk).first()
         if f is not None:
-            files.stop(f)  # unlinked first: the stop sends no second note event
+            stop_unlinked(viewer, f)  # unlinked first: the stop sends no second note event
         note = _bump(note, timezone.now())
         events.note_upsert(note, "file_removed", viewer)
         return note

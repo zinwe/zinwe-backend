@@ -49,9 +49,11 @@ class EveryRouteGateTests(TestCase):
         self.routes = [r for r in walk(get_resolver().url_patterns) if r.path.startswith("api/") and r.cls]
 
     def test_the_added_routes_are_all_in_the_table(self) -> None:
+        # Exact route strings (wave 14 finding 4): a prefix match let a renamed route (say `api/drive/rules/`) pass
+        # as long as anything else lived under `api/drive/`.
         paths = {r.path for r in self.routes}
         for path in ADDED:
-            self.assertTrue(any(p == path or p.startswith(path) for p in paths), path)
+            self.assertIn(path, paths)
 
     def test_an_old_app_gets_426_on_every_gated_route_and_never_on_an_exempt_one(self) -> None:
         client = APIClient()
@@ -70,5 +72,20 @@ class EveryRouteGateTests(TestCase):
         self.assertGreater(checked, 300)
 
     def test_a_pc_is_never_gated(self) -> None:
-        r = APIClient().get("/api/notes/", HTTP_X_ZINWE_APP=OLD_PHONE, HTTP_AUTHORIZATION="Device nope")
-        self.assertNotEqual(r.status_code, 426)
+        """Every route a PC may call (its `authentication_classes` take a Device token), every method: a PC call is
+        never answered 426, whatever its X-Zinwe-App says (the Windows app keeps `AgentRelease.required`)."""
+        from z_devices.authentication import DeviceTokenAuthentication
+
+        client = APIClient()
+        pc_routes = [r for r in self.routes
+                     if DeviceTokenAuthentication in (getattr(r.cls, "authentication_classes", None) or ())]
+        checked = 0
+        for route in pc_routes:
+            path = _url(route.path)
+            for method in route.methods:
+                r = getattr(client, method)(path, {}, format="json", HTTP_X_ZINWE_APP=OLD_PHONE,
+                                            HTTP_AUTHORIZATION="Device nope")
+                self.assertNotEqual(r.status_code, 426, (method, path))
+                checked += 1
+        self.assertIn("api/notes/", {r.path for r in pc_routes})
+        self.assertGreater(checked, 80)  # 84 at the v1.8 + v1.9 join
