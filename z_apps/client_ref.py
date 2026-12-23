@@ -1,8 +1,11 @@
 """
 core C49 (DECISIONS L77(4), L78(1)): every chat line POST with a `client_ref` -- team chat (owner groups, a PC, a
-member session) and admin chat (the owner, a PC, a member session) -- is de-duplicated per sender for 10 minutes. A
-repeat with the same `client_ref` answers 200 with the line already made (the same JSON as the first 201) and makes
-nothing new: no second line, no second live event, push or email.
+member session) and admin chat (the owner, a PC, a member session) -- is de-duplicated per sender AND chat for 10
+minutes (sender = `o<owner>` / `m<member>`, so a member's PC, phone and web are one sender; chat = `c<conversation>`
+/ `a<member>`). The same `client_ref` in another chat is a new line (wave 18 asks the lead to write "per sender and
+chat" into C49 and to mark specs/v20.md V8's own `client_ref` design as replaced by this one, keeping only `via`).
+A repeat with the same `client_ref` answers 200 with the line already made (the same JSON as the first 201) and
+makes nothing new: no second line, no second live event, push or email.
 
 How: `once()` inserts a `ChatClientRef` row (unique `sender, scope, client_ref`) before the line is made, inside one
 transaction with it. A racing repeat blocks on that unique key until the first commits (PostgreSQL) or waits for the

@@ -814,14 +814,21 @@ def _last_json(line: ChatMessage | None, conv: Conversation, viewer_member: Memb
 
 
 def _last_by_kind(line: ChatMessage, viewer_member: Member | None) -> str:
-    """L-1 (2.12 journeys, proposed member-api amendment): who wrote the last line, as the reader sees it, so lists
-    can write "You:". `you` = the reader wrote it (the owner reading a group: an owner line); `owner` = the company
-    owner (a member reading); `member` = another member; `system` = a system line (`by` is "")."""
+    """L-1 (2.12 journeys, proposed member-api amendment; wave 18 fix): who wrote the last line, so lists can write
+    "You:". Exactly four values (`BY_KINDS`):
+    `owner` = the company owner wrote it, for EVERY reader (on the owner's own lists -- `/api/chat/groups/`, the owner
+    subject's `chat.conversation.upsert` -- that is the reader, so the owner web / Business app write "You:" for it;
+    the owner web at web-mchat 3bce5c8 `authorOf` already does);
+    `you` = a member reading its own line (only on the member and PC lists; the owner never gets `you`);
+    `member` = any other member; `system` = a system line (`by` is ""). Unknown values: no prefix."""
     if line.system:
         return "system"
     if line.sender_member_id is None:
-        return "you" if viewer_member is None else "owner"
+        return "owner"
     return "you" if viewer_member is not None and line.sender_member_id == viewer_member.pk else "member"
+
+
+BY_KINDS = ("you", "owner", "member", "system")
 
 
 def _people_json(conv: Conversation, request: Any = None) -> list[dict[str, Any]]:

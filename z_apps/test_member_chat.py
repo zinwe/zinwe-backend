@@ -33,6 +33,7 @@ PC_CHAT = "/api/devices/chat/"
 ADMIN = "/api/member/admin-chat/"
 PC_ADMIN = "/api/devices/messages/"
 FILES = "/api/member/chat/files/"
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 PC_FILES = "/api/devices/chat/files/"
 
 
@@ -421,7 +422,9 @@ class LastByKindTests(_Case):
         self.as_owner()
         self.assertEqual(self.last("/api/chat/groups/", self.group.pk)["by_kind"], "system")  # "You made the group"
         chat.post(self.group, "from the owner", None)
-        self.assertEqual(self.last("/api/chat/groups/", self.group.pk)["by_kind"], "you")
+        # Wave 18 finding 1: the owner's own line is `owner` on the owner's list too (never `you`), the value the owner
+        # web's `authorOf` (web-mchat 3bce5c8, src/lib/api/chat.ts) turns into "You:" on Home > Recent chats.
+        self.assertEqual(self.last("/api/chat/groups/", self.group.pk)["by_kind"], "owner")
         self.as_pc()
         self.assertEqual(self.last(PC_CHAT, self.group.pk)["by_kind"], "owner")
         self.as_member()
@@ -446,6 +449,36 @@ class LastByKindTests(_Case):
         rows = self.by_subject("chat.conversation.upsert")
         self.assertEqual({s: d["conversation"]["last"]["by_kind"] for s, d in rows.items()},
                          {self.o: "member", self.k: "you", self.p: "member"})
+        chat.post(self.group, "from the owner", None)
+        self.clear()
+        with transaction.atomic():
+            events.chat_conversation_upsert(self.group)
+        rows = self.by_subject("chat.conversation.upsert")
+        self.assertEqual({s: d["conversation"]["last"]["by_kind"] for s, d in rows.items()},
+                         {self.o: "owner", self.k: "owner", self.p: "owner"})
+
+    def test_the_owner_home_prefix_contract(self) -> None:
+        """Cross-lane pin for L-1 (wave 18 findings 1 and 8): the value set is exactly `BY_KINDS`, the owner reader
+        never gets `you` (its own line is `owner`, which the owner web maps to "You:"), and a member gets `you` only
+        for its own line. The owner web (web-mchat `authorOf`) and member web / apps read these exact strings."""
+        self.assertEqual(chat.BY_KINDS, ("you", "owner", "member", "system"))
+        seen: dict[str, set[str]] = {"owner": set(), "karan": set(), "priya": set()}
+        lines = [("system", None), ("owner", None), ("karan", self.karan), ("priya", self.priya)]
+        for who, member in lines:
+            if who == "owner":
+                chat.post(self.group, "o", None)
+            elif member is not None:
+                chat.post(self.group, who, member, chat._row(self.group, member))
+            self.as_owner()
+            seen["owner"].add(self.last("/api/chat/groups/", self.group.pk)["by_kind"])
+            self.as_member()
+            seen["karan"].add(self.last(CHAT, self.group.pk)["by_kind"])
+            self.as_member(self.priya_token)
+            seen["priya"].add(self.last(CHAT, self.group.pk)["by_kind"])
+        self.assertEqual(seen, {"owner": {"system", "owner", "member"}, "karan": {"system", "owner", "you", "member"},
+                                "priya": {"system", "owner", "you", "member"}})
+        for kinds in seen.values():
+            self.assertLessEqual(kinds, set(chat.BY_KINDS))
 
 
 # --- P1–P3, P6 -------------------------------------------------------------------------------------------------------
@@ -477,6 +510,64 @@ class ProfileAndHelpTests(_Case):
         self.assertEqual(Issue.objects.get(pk=r.json()["id"]).page, "Zinwe web")
         r = self.as_member().post("/api/member/issues/", {"kind": "idea", "description": ""}, format="json")
         self.assertEqual((r.status_code, r.json()["description"]), (400, ["Tell us what you need."]))
+
+    def test_p6_a_screenshot_is_kept_on_the_issue(self) -> None:
+        """Wave 18 finding 6: the member route stores a valid PNG on `Issue.screenshot` and never echoes it."""
+        import base64
+        import shutil
+        import tempfile
+
+        media = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, media, True)
+        with override_settings(MEDIA_ROOT=media):
+            r = self.as_member().post("/api/member/issues/", {"description": "The list is empty", "page": "Chat",
+                                                               "screenshot_b64": base64.b64encode(PNG).decode()},
+                                      format="json")
+            self.assertEqual(r.status_code, 201, r.content)
+            self.assertEqual(list(r.json()), ["id"])
+            issue = Issue.objects.get(pk=r.json()["id"])
+            self.assertTrue(issue.screenshot.name.endswith(".png"))
+            self.assertEqual(issue.screenshot.read(), PNG)
+            issue.screenshot.close()
+            self.assertEqual((issue.page, issue.device_id, issue.context["app"]), ("Chat", None, "Zinwe app"))
+            # A data: URL (what a browser canvas gives) is the same image.
+            r = self.as_member().post("/api/member/issues/", {
+                "description": "x", "screenshot_b64": "data:image/png;base64," + base64.b64encode(PNG).decode()},
+                format="json")
+            self.assertEqual(r.status_code, 201, r.content)
+
+    def test_p6_a_bad_or_oversize_screenshot_is_400_and_files_nothing(self) -> None:
+        import base64
+
+        before = Issue.objects.count()
+        for shot in ("not base64!", base64.b64encode(b"GIF89a....").decode(),
+                     base64.b64encode(b"%PDF-1.7 not an image").decode()):
+            r = self.as_member().post("/api/member/issues/", {"description": "x", "screenshot_b64": shot},
+                                      format="json")
+            self.assertEqual(r.status_code, 400, (shot[:12], r.content))
+            self.assertIn("screenshot_b64", r.json())
+        with override_settings(ZINWE_ISSUE_SCREENSHOT_MAX_BYTES=32):
+            r = self.as_member().post("/api/member/issues/", {"description": "x",
+                                                               "screenshot_b64": base64.b64encode(PNG).decode()},
+                                      format="json")
+            self.assertEqual((r.status_code, list(r.json())), (400, ["screenshot_b64"]))
+        self.assertEqual(Issue.objects.count(), before)
+
+    def test_p6_member_and_pc_routes_file_the_same_issue(self) -> None:
+        """Wave 18 findings 4 and 7: one intake helper; only the app facts differ by route."""
+        body = {"kind": "idea", "description": "Dark mode", "page": "Home", "context": {"viewport": "390x844"}}
+        mine = Issue.objects.get(pk=self.as_member().post("/api/member/issues/", body, format="json").json()["id"])
+        pc = Issue.objects.get(pk=self.as_pc().post("/api/devices/issues/", body, format="json").json()["id"])
+        fields = ("owner_id", "member_id", "kind", "source", "description", "page", "contact_ok")
+        self.assertEqual([getattr(mine, f) for f in fields], [getattr(pc, f) for f in fields])
+        self.assertEqual((mine.context["viewport"], pc.context["viewport"]), ("390x844", "390x844"))
+        self.assertEqual((mine.context["app"], pc.context["app"]), ("Zinwe app", "Zinwe window"))
+        self.assertEqual((mine.device_id, pc.device_id is not None), (None, True))
+        # The server's facts win over a client that sends its own.
+        spoof = {"description": "x", "context": {"app": "Fake", "platform": "ios", "app_version": "9.9"}}
+        mine = Issue.objects.get(pk=self.as_member().post("/api/member/issues/", spoof, format="json").json()["id"])
+        self.assertEqual((mine.context["app"], mine.context["platform"], mine.context["app_version"]),
+                         ("Zinwe app", "android", "1.7.0"))
 
     def test_p6_ten_an_hour_per_member(self) -> None:
         codes = [self.as_member().post("/api/member/issues/", {"description": f"n{i}"}, format="json").status_code

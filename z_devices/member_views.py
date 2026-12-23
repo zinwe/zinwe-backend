@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from django.core.files.base import ContentFile
 from rest_framework import serializers, status
 from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.request import Request
@@ -23,8 +22,8 @@ from z_apps.views import MemberView
 from z_auth import entitlements as plan
 
 from . import pictures, services
-from .serializers import MemberIssueSerializer, MemberReplySerializer, MessageSerializer
-from .views import _apply_picture, member_admin_post
+from .serializers import MemberReplySerializer, MessageSerializer
+from .views import _apply_picture, file_member_issue, member_admin_post
 
 # --- A1–A3: admin chat (the member and the owner) ---------------------------------------------------------------------
 
@@ -110,7 +109,8 @@ def app_label(session: Any) -> str:
 class MemberIssueView(MemberView):
     """
     P6 `POST /api/member/issues/` {description, kind?, page?, context?, screenshot_b64?} -> 201 {id}. The PC route's
-    intake (`MemberIssueSerializer`; kind problem | question | idea, v1.6 HOME-01): the Zinwe team's Issues inbox,
+    intake through one shared helper (`views.file_member_issue`, M2: `MemberIssueSerializer`; kind problem | question
+    | idea, v1.6 HOME-01; a PNG/JPG screenshot up to 5 MB): the Zinwe team's Issues inbox,
     filed under the company, never shown to the owner, nobody emails the member. `context.app` / `app_version` /
     `platform` come from the session; no PC (`device` null). 10/hour per member (`member_issues`).
     """
@@ -118,20 +118,7 @@ class MemberIssueView(MemberView):
     throttle_scope = "member_issues"
 
     def post(self, request: Request) -> Response:
-        from z_auth.models import Issue
-
-        serializer = MemberIssueSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        v = serializer.validated_data
         session = self.session
-        label = app_label(session)
-        context = {**v["context"], "app": label, "app_version": session.app_version, "platform": session.platform}
-        issue = Issue(
-            owner=session.owner, source=Issue.Source.MEMBER, kind=v["kind"], member=session.member, device=None,
-            description=v["description"], page=v["page"] or label, context=context, contact_ok=False,
-        )
-        if v.get("screenshot_b64"):
-            raw, ext = v["screenshot_b64"]
-            issue.screenshot.save(f"screenshot{ext}", ContentFile(raw), save=False)
-        issue.save()
-        return Response({"id": issue.pk}, status=status.HTTP_201_CREATED)
+        return file_member_issue(request, owner=session.owner, member=session.member, device=None,
+                                 label=app_label(session),
+                                 facts={"app_version": session.app_version, "platform": session.platform})

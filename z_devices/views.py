@@ -338,28 +338,38 @@ class DeviceIssueView(APIView):
     throttle_scope = "member_issues"
 
     def post(self, request: Request) -> Response:
-        from django.core.files.base import ContentFile
-
-        from z_auth.models import Issue
-
-        from .serializers import MemberIssueSerializer
-
-        serializer = MemberIssueSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        v = serializer.validated_data
         device = request.auth
-        context = {
-            **v["context"], "app": "Zinwe window", "agent_version": device.agent_version, "platform": device.os_version,
-        }
-        issue = Issue(
-            owner=device.owner, source=Issue.Source.MEMBER, kind=v["kind"], member=device.member, device=device,
-            description=v["description"], page=v["page"] or "Zinwe window", context=context, contact_ok=False,
-        )
-        if v.get("screenshot_b64"):
-            raw, ext = v["screenshot_b64"]
-            issue.screenshot.save(f"screenshot{ext}", ContentFile(raw), save=False)
-        issue.save()
-        return Response({"id": issue.pk}, status=status.HTTP_201_CREATED)
+        return file_member_issue(request, owner=device.owner, member=device.member, device=device,
+                                 label="Zinwe window",
+                                 facts={"agent_version": device.agent_version, "platform": device.os_version})
+
+
+def file_member_issue(request: Request, *, owner: Any, member: Any, device: Any, label: str,
+                      facts: dict[str, Any]) -> Response:
+    """The member's Help intake, one code path for every app (a PC: `POST /api/devices/issues/`; a phone or member
+    web: member-api P6, M2). `MemberIssueSerializer` checks the body (kind, description, page, cleaned `context`, a
+    PNG/JPG screenshot up to the size limit); the Issue goes to the Zinwe team's inbox under the company, never to the
+    owner, nobody emails the member. `context` = the client's cleaned context, then `app` = `label` and the caller's
+    `facts` (the server's own values win over the client's). `page` defaults to `label`. 201 {id}."""
+    from django.core.files.base import ContentFile
+
+    from z_auth.models import Issue
+
+    from .serializers import MemberIssueSerializer
+
+    serializer = MemberIssueSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    v = serializer.validated_data
+    issue = Issue(
+        owner=owner, source=Issue.Source.MEMBER, kind=v["kind"], member=member, device=device,
+        description=v["description"], page=v["page"] or label, context={**v["context"], "app": label, **facts},
+        contact_ok=False,
+    )
+    if v.get("screenshot_b64"):
+        raw, ext = v["screenshot_b64"]
+        issue.screenshot.save(f"screenshot{ext}", ContentFile(raw), save=False)
+    issue.save()
+    return Response({"id": issue.pk}, status=status.HTTP_201_CREATED)
 
 
 class DeviceMessagesReadView(APIView):
