@@ -13,7 +13,9 @@ from typing import Any
 from unittest import mock
 
 from django.core.cache import cache
+from django.db import connection
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient
@@ -26,7 +28,7 @@ from z_devices.models import Device, Member, Task, TaskPerson
 from z_live import switch
 from z_notes.models import Note, NoteShare
 
-from . import versions
+from . import share, versions
 from ._testing import make_company, make_session
 from .models import AppVersionRule
 
@@ -313,3 +315,68 @@ class WhoMayCallTests(_Case):
         type(session).objects.filter(pk=session.pk).update(revoked_at=timezone.now() - timedelta(seconds=1),
                                                           revoke_reason="signed_out")
         self.assertEqual(self.member_get(token).status_code, 401)
+
+
+class DirectChatRuleTests(_Case):
+    """Wave 17 findings 6/16: the picker reads the direct-chat switch and the group mates once per call, not twice
+    per direct chat. Its rule must stay `z_chat.can_post`'s for every chat, and the cost must not grow with them."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        o = self.owner
+        self.design = chat.create_group(o, "Design team", "", [self.karan.pk, self.priya.pk])
+        self.dm, _ = chat.start_direct(self.karan, self.priya.pk)
+        side = chat.create_group(o, "Side", "", [self.karan.pk, self.raj.pk])
+        self.raj_dm, _ = chat.start_direct(self.karan, self.raj.pk)
+        ConversationMember.objects.filter(conversation=side, member=self.raj).update(left_at=timezone.now())
+        self.asha = Member.objects.create(owner=o, name="Asha Rao", email="asha@acme.in")
+        chat.create_group(o, "Asha's", "", [self.karan.pk, self.asha.pk])
+        self.asha_dm, _ = chat.start_direct(self.karan, self.asha.pk)
+        Member.objects.filter(pk=self.asha.pk).update(is_active=False)
+
+    def assert_same_as_can_post(self) -> None:
+        member = Member.objects.get(pk=self.karan.pk)
+        pairs = chat.conversations_for_member(member)
+        allow = chat.settings_for(member.owner).allow_member_dm
+        mates = share._group_mates(pairs, member)
+        for conv, row in pairs:
+            self.assertEqual(share._can_post(conv, row, member, allow, mates), chat.can_post(conv, row, member),
+                             conv.name or conv.pk)
+
+    def test_the_rule_matches_can_post_for_every_chat(self) -> None:
+        self.assert_same_as_can_post()
+        keys = self.keys(self.member_get(limit=50))
+        self.assertIn(f"d{self.dm.pk}", keys)
+        self.assertNotIn(f"d{self.raj_dm.pk}", keys)  # no group shared any more
+        self.assertNotIn(f"d{self.asha_dm.pk}", keys)  # the other person left the team
+        ConversationMember.objects.filter(conversation=self.dm, member=self.priya).update(left_at=timezone.now())
+        self.assert_same_as_can_post()
+        chat.update_settings(self.owner, {"allow_member_dm": False})  # the owner turned direct chats off
+        self.assert_same_as_can_post()
+        self.assertFalse([k for k in self.keys(self.member_get(limit=50)) if k.startswith("d")])
+
+    def count(self) -> int:
+        with CaptureQueriesContext(connection) as ctx:
+            self.ok(self.member_get(limit=50, kinds="chat"))
+        return len(ctx.captured_queries)
+
+    def test_the_query_count_does_not_grow_with_direct_chats(self) -> None:
+        before = self.count()
+        team = [Member.objects.create(owner=self.owner, name=f"Mate {i}", email=f"mate{i}@acme.in")
+                for i in range(12)]
+        chat.create_group(self.owner, "Everyone", "", [self.karan.pk] + [m.pk for m in team])
+        for m in team:
+            chat.start_direct(self.karan, m.pk)
+        self.assertEqual(self.count(), before + 0, "each direct chat must not add queries")
+        self.assertLessEqual(before, 9)  # the ceiling today (12 before the fix, with 3 direct chats)
+
+
+class ShareCountTests(_Case):
+    def test_shared_with_counts_people_still_on_the_team(self) -> None:
+        # Wave 17 finding 15: a member who left the team no longer counts, as `access.audience` has it.
+        note = _note(self.owner, "Brief", by=self.karan, share="people", people=[self.priya, self.raj])
+        rows = {r["key"]: r for r in self.ok(self.member_get(limit=50, kinds="note"))["results"]}
+        self.assertEqual(rows[f"n{note.pk}"]["subtitle"], "Shared with 2 people")
+        Member.objects.filter(pk=self.raj.pk).update(is_active=False)
+        rows = {r["key"]: r for r in self.ok(self.member_get(limit=50, kinds="note"))["results"]}
+        self.assertEqual(rows[f"n{note.pk}"]["subtitle"], "Shared with 1 person")

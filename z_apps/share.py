@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
-from django.db.models import Count, Max
+from django.db.models import Count, Max, Q
 
 KINDS = ("chat", "task", "note")
 LIMIT_DEFAULT = 20
@@ -104,16 +104,45 @@ def _matches(title: str, q: str) -> bool:
 # --- chats ---------------------------------------------------------------------------------------------------------
 
 
+def _group_mates(pairs: list[tuple[Any, Any]], member: Any) -> set[int]:
+    """Who shares a live group with `member` (`z_chat.shares_group`), from the conversations already loaded: groups the
+    member is still in, people still in them. No query (the people are prefetched by `conversations_for_member`)."""
+    from z_chat.models import Conversation
+
+    mates: set[int] = set()
+    for conv, row in pairs:
+        if conv.kind == Conversation.Kind.GROUP and row.left_at is None:
+            mates.update(p.member_id for p in conv.people.all() if p.left_at is None and p.member_id != member.pk)
+    return mates
+
+
+def _can_post(conv: Any, row: Any, member: Any, allow_dm: bool, mates: set[int]) -> bool:
+    """`z_chat.services.can_post` with the company's direct-chat switch and the member's group mates read once for
+    the whole list (wave 17 findings 6/16: it read both per direct chat, about 2 queries each). Groups go to
+    `can_post` itself (no query for a group); `test_share` pins that both agree for every chat."""
+    from z_chat.models import Conversation
+    from z_chat.services import _other, can_post
+
+    if conv.kind == Conversation.Kind.GROUP or row is None or row.left_at is not None or not member.is_active:
+        return can_post(conv, row, member)
+    other = _other(conv, member)
+    return bool(other is not None and other.left_at is None and other.member.is_active and allow_dm
+                and other.member_id in mates)
+
+
 def _member_chats(member: Any, query: Query, request: Any) -> list[dict[str, Any]]:
     from z_chat.models import Conversation
-    from z_chat.services import _other, can_post, conversations_for_member
+    from z_chat.services import _other, conversations_for_member, settings_for
     from z_devices.models import Message
 
     from .services import owner_first_name
 
     out: list[dict[str, Any]] = []
-    for conv, row in conversations_for_member(member):
-        if row.left_at is not None or not can_post(conv, row, member):
+    pairs = conversations_for_member(member)
+    allow_dm = settings_for(member.owner).allow_member_dm
+    mates = _group_mates(pairs, member)
+    for conv, row in pairs:
+        if row.left_at is not None or not _can_post(conv, row, member, allow_dm, mates):
             continue
         if conv.kind == Conversation.Kind.GROUP:
             people = sum(1 for p in conv.people.all() if p.left_at is None)
@@ -212,7 +241,9 @@ def _share_text(note: Any) -> str:
 def _notes(viewer: Any, query: Query) -> list[dict[str, Any]]:
     from z_notes import access
 
-    qs = access.visible(viewer).select_related("created_by_member").annotate(n_shares=Count("shares"))
+    # People still on the team only, as `access.audience` counts them (wave 17 finding 15).
+    qs = access.visible(viewer).select_related("created_by_member").annotate(
+        n_shares=Count("shares", filter=Q(shares__member__is_active=True)))
     if query.q:
         qs = qs.filter(title__icontains=query.q)
     out: list[dict[str, Any]] = []
