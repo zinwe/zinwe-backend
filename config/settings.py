@@ -432,6 +432,9 @@ LINKEDIN_REDIRECT_URIS = env_list("LINKEDIN_REDIRECT_URIS", f"{ZINWE_APP_URL}/au
 # Version (date) of the Terms, Privacy, Refund, Cookie, Disclaimer and Acceptable Use policies that
 # owners accept at sign-up and with each payment. Bump it when the Terms change: every owner on an
 # older version is then asked once, in the dashboard, to accept the new one (POST auth/terms/accept/).
+# v2.0 LEGAL-06 (specs/v20.md V14): a code constant, never an env step. It moves to the day the lawyer-approved texts
+# go live (the LG review is still open), in one backend + site commit (zinwe-frontend legal.ts LEGAL_VERSION) merged
+# before R4 step A. z_main/checks.py refuses a value that isn't a YYYY-MM-DD date.
 ZINWE_LEGAL_VERSION = "2026-10-23"
 # Who issues invoices (shown on the printable invoice in Billing). Set the real values in .env.
 ZINWE_INVOICE_SELLER = {
@@ -512,6 +515,8 @@ ZINWE_REVIEW_LOGINS = env_str("ZINWE_REVIEW_LOGINS", "")
 # v1.7 BE-03 (core §4.5, LEGAL-06): the member notice version phones and the member web must accept. Bump it when the
 # notice changes: every member session on an older version is asked again ("We updated our terms") at its next call.
 # The first value is the notice version the Windows app shows today (core §4.5): ConsentNotice.BaseVersion.
+# v2.0 (specs/v20.md V14): the lead sets the new notice date in env at R4; z_main/checks.py refuses a non-date and
+# warns on an empty value (which would turn the member consent gate off).
 ZINWE_MEMBER_CONSENT_VERSION = env_str("ZINWE_MEMBER_CONSENT_VERSION", "2026-10-22")
 # Member sign-in codes are emailed from a background thread, so an eligible member's step 1 answers as fast as any
 # other email (z_apps.services._start_send). Tests set this to send in the request.
