@@ -21,7 +21,7 @@ from z_auth.models import Plan, User
 from z_devices.models import Device
 
 from . import ledger, usage
-from .models import AiUsageMonth, AiVoiceSettings, UsageNotice
+from .models import AiUsageEvent, AiUsageMonth, AiVoiceSettings, UsageNotice
 from .tests import VOICE_ON, _Case
 
 USAGE = "/api/auth/usage/"
@@ -52,6 +52,19 @@ class NextPlanTests(_UsageCase):
         Plan.objects.filter(code="teams").update(is_active=False)
         self.assertEqual(next_plan(plans["startups"]).code, "businesses")  # an inactive plan is skipped
         self.assertEqual(next_plan(None).code, "free")
+
+    def test_a_legacy_plan_gets_the_active_plan_at_its_tier(self) -> None:
+        # Wave 17 finding 11: `pro` (inactive, sort 30) tied with `businesses` (sort 30) and the code tie-break
+        # skipped it, so a legacy pro owner at the limit got no upgrade plan.
+        plans = {p.code: p for p in Plan.objects.all()}
+        self.assertFalse(plans["pro"].is_active or plans["early-access"].is_active)
+        self.assertEqual(next_plan(plans["pro"]).code, "businesses")
+        self.assertEqual(next_plan(plans["early-access"]).code, "startups")
+        # Above every active plan: the first active plan with more AI minutes, else none.
+        Plan.objects.filter(code="pro").update(sort_order=99)
+        self.assertEqual(next_plan(Plan.objects.get(code="pro")).code, "startups")  # 300 > the legacy 30
+        Plan.objects.filter(code="pro").update(ai_voice_minutes=5000)
+        self.assertIsNone(next_plan(Plan.objects.get(code="pro")))
 
 
 class ReadoutTests(_UsageCase):
@@ -169,6 +182,23 @@ class LimitErrorV11Tests(_UsageCase):
         for key in ("upgrade_plan", "upgrade_plan_name", "upgrade_url"):
             self.assertNotIn(key, member)
 
+    def test_members_and_pcs_get_only_code_detail_and_reset_days(self) -> None:
+        # V11 + wave 17 finding 13: no used_s / limit_s (they give the plan size away), no upgrade fields.
+        self.use(LIMIT)
+        month = ledger.month_of(self.c.owner)
+        day = ledger.resets_on(self.c.owner, month)
+        for client in (self.as_member(), self.as_device()):
+            r = self.send(client)
+            self.assertEqual(r.status_code, 403)
+            body = r.json()
+            self.assertEqual(set(body), {"code", "detail", "resets_at", "resets_on"})
+            self.assertEqual((body["code"], body["resets_on"]), ("ai_minutes_used", day.isoformat()))
+            self.assertIn(f"They come back on {day.day} {day:%b}.", body["detail"])
+            self.assertIn("Voice on this device still works", body["detail"])
+        owner = self.send(self.as_owner()).json()
+        self.assertEqual((owner["used_s"], owner["limit_s"]), (LIMIT, LIMIT))  # the owner keeps the v1.9 numbers
+        self.assertEqual(owner["detail"], body["detail"])
+
     def test_the_top_plan_has_no_upgrade_plan(self) -> None:
         Plan.objects.filter(code="startups").update(sort_order=99)
         self.use(LIMIT)
@@ -224,6 +254,61 @@ class NudgeTests(_UsageCase):
         self.assertIn("https://dev.frontend.zinwe.io/app/settings/billing", body)
         for word in ("₹", "INR", "price", "ZINWE2", "coupon", "<"):
             self.assertNotIn(word, body)
+
+    def test_the_email_links_the_same_page_as_the_owners_403(self) -> None:
+        # Wave 17 findings 4/14: one upgrade path for the 403s and the emails, and it is a real portal route.
+        self.assertEqual(ledger.UPGRADE_PATH, "/app/settings/billing")
+        self.use(LIMIT)
+        with VOICE_ON:
+            path = self.send(self.as_owner()).json()["upgrade_url"]
+        self.assertEqual(path, ledger.UPGRADE_PATH)
+        self.run_job()
+        self.assertIn(f"https://dev.frontend.zinwe.io{path}", mail.outbox[0].body)
+
+    def hold(self, seconds: int = ledger.MAX_CLIP_SECONDS) -> AiUsageEvent:
+        """A call still running: its hold is in `used_s` and a `pending` event (as `ledger.reserve` writes them)."""
+        row = AiUsageMonth.objects.get(owner=self.c.owner, month=ledger.month_of(self.c.owner))
+        AiUsageMonth.objects.filter(pk=row.pk).update(used_s=row.used_s + seconds)
+        return AiUsageEvent.objects.create(owner=self.c.owner, month=row.month, actor_kind="owner",
+                                           kind=AiUsageEvent.Kind.TRANSCRIBE, seconds=seconds,
+                                           status=AiUsageEvent.Status.PENDING)
+
+    def settle(self, event: AiUsageEvent, charged: int) -> None:
+        r = ledger.Reservation(self.c.owner.pk, event.month, event.seconds, LIMIT, event.pk)
+        ledger.settle(r, charged, provider="fake", status=AiUsageEvent.Status.OK)
+
+    def test_a_running_calls_hold_never_sends_an_email(self) -> None:
+        # Wave 17 finding 2: a transcription holds 60 s whatever its length. Settled 14380 s (79.9 %) + a hold is
+        # over 80 % for the few seconds the call runs; the job must not spend the month's "near" email on it.
+        self.use(14380)
+        event = self.hold()
+        self.assertGreaterEqual(AiUsageMonth.objects.get().used_s * 100, 80 * LIMIT)
+        self.assertEqual(self.run_job(), 0)
+        self.assertFalse(UsageNotice.objects.exists())
+        self.settle(event, 5)  # the clip was 5 s: still under 80 %
+        self.assertEqual(self.run_job(), 0)
+        self.use(14400)  # the real crossing later still sends
+        self.assertEqual(self.run_job(), 1)
+        self.assertEqual(mail.outbox[0].subject, "Your team has used 80% of this month's AI voice minutes")
+
+    def test_a_hold_over_the_limit_sends_near_not_used_up(self) -> None:
+        self.use(LIMIT - 10)
+        event = self.hold()
+        self.assertEqual(self.run_job(), 1)  # 99.9 % settled: the 80 % email, not "used up"
+        self.assertEqual(list(UsageNotice.objects.values_list("level", flat=True)), ["near"])
+        self.settle(event, 10)  # now really at 100 %
+        self.assertEqual(self.run_job(), 1)
+        self.assertEqual(mail.outbox[1].subject, "Your team has used this month's AI voice minutes")
+
+    def test_settled_budget_leaves_out_only_pending_holds(self) -> None:
+        self.use(1000)
+        self.hold(60)
+        AiUsageEvent.objects.create(owner=self.c.owner, month=ledger.month_of(self.c.owner), actor_kind="owner",
+                                    kind=AiUsageEvent.Kind.COMMAND, seconds=7, status=AiUsageEvent.Status.OK)
+        self.assertEqual((ledger.budget(self.c.owner).used_s, ledger.settled_budget(self.c.owner).used_s),
+                         (1060, 1000))
+        AiUsageMonth.objects.all().delete()
+        self.assertEqual(ledger.settled_budget(self.c.owner).used_s, 0)  # no month row yet: nothing used
 
     def test_straight_to_used_up_sends_only_that_one(self) -> None:
         self.use(18000)

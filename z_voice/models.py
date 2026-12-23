@@ -90,8 +90,9 @@ class UsageNotice(models.Model):
     """
     v2.0 PLAN-02 (specs/v20.md V16): one "AI minutes" email to the owner per calendar month (`period` "2026-12", the
     company's work time zone) and level (`near` from 80 %, `used_up` at 100 %), sent by the hourly `run_jobs`. The row
-    is written in the same transaction that queues the email, so the unique key makes a second send impossible. Kept
-    next to the ledger (the v1.9 build moved the spec's `z_auth.AiVoiceUse` into z_voice too).
+    is the claim: it is committed BEFORE the email is sent (`usage._claim`), so the unique key stops a second run from
+    sending again; a send that fails after the claim is not retried by this job (the `notify` retry policy covers
+    it). Kept next to the ledger (the v1.9 build moved the spec's `z_auth.AiVoiceUse` into z_voice too).
     """
 
     class Level(models.TextChoices):

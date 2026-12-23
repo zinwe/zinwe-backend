@@ -12,7 +12,10 @@ member's numberless AI voice state, and the "AI minutes" emails.
   `off`, so the app can hide the cloud option.
 - `send_nudges()` runs hourly (`run_jobs`): one plain-text email to the owner per month and level (`near`, `used_up`),
   never a push. The `UsageNotice` row is written first under its unique key, so two runs can't both send; an owner
-  who jumps straight to `used_up` gets that email only (`near` is marked as well).
+  who jumps straight to `used_up` gets that email only (`near` is marked as well). The level is read from SETTLED
+  seconds (`ledger.settled_budget`): the hold of a call still running never counts, so a running call can't send an
+  early email that would use up that level for the month. The email links the same page as the owner's 403
+  (`ledger.UPGRADE_PATH`).
 """
 from __future__ import annotations
 
@@ -146,7 +149,7 @@ def _email(owner: User, level: str, b: ledger.Budget) -> None:
         "resets_on": day_text(ledger.resets_on(owner, b.month)),
         "next_plan_name": nxt.name if nxt is not None else "",
         "next_plan_minutes": int(nxt.ai_voice_minutes) if nxt is not None else 0,
-        "plan_url": f"{settings.ZINWE_APP_URL}/app/settings/billing",
+        "plan_url": f"{settings.ZINWE_APP_URL}{ledger.UPGRADE_PATH}",  # the same page as the owner's 403
     }, ref=owner)
 
 
@@ -164,7 +167,9 @@ def send_nudges(now: datetime | None = None) -> NudgeResult:
             continue
         seen.add(row.owner_id)
         owner = row.owner
-        b = ledger.budget(owner, now)
+        # Settled seconds only: a call still running holds a full clip (wave 17 finding 2), and a level once claimed
+        # is used up for the month, so a hold must never send "near" / "used up" early.
+        b = ledger.settled_budget(owner, now)
         level = state_of(b)
         if level not in TEMPLATES:
             continue

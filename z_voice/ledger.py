@@ -39,7 +39,11 @@ OPUS_MAX_BYTES_PER_SECOND = 510_000 // 8
 STALE_PENDING = timedelta(minutes=2)
 ABANDONED = "abandoned"
 EVENT_KEEP_DAYS = 396  # 13 months (§12 run_jobs)
-UPGRADE_URL = "/dashboard/billing"
+# The one upgrade page (portal route `/app/settings/billing`, zinwe-frontend routes.tsx): the owner's 403s
+# (`ai_minutes_used`, `ai_voice_off` for a plan at 0) and the "AI minutes" emails (`usage._email`) all use it. The v1.9
+# value "/dashboard/billing" was not a portal route (the catch-all sent it to the landing page), and v20's `/app/plans`
+# does not exist either (wave 17 findings 4/14; the lead confirms the path, one line here).
+UPGRADE_PATH = "/app/settings/billing"
 
 
 def _zone(owner: User) -> tzinfo:
@@ -94,6 +98,22 @@ def budget(owner: User, now: datetime | None = None) -> Budget:
     return Budget(month, entitlements_for(owner).ai_voice_seconds, extra, used)
 
 
+def settled_budget(owner: User, now: datetime | None = None) -> Budget:
+    """This month's numbers WITHOUT the holds of calls still running (`pending` events). Read under the month row's
+    lock, so a `settle` can't move seconds between the two reads. For the "AI minutes" emails (wave 17 finding 2): a
+    transcription holds a full clip (60 s) whatever its length, so the plain `used_s` can sit over 80 % / 100 % for the
+    few seconds a call runs although the settled month never got there."""
+    month = month_of(owner, now)
+    plan_s = entitlements_for(owner).ai_voice_seconds
+    with transaction.atomic():
+        row = (AiUsageMonth.objects.select_for_update().filter(owner=owner, month=month)
+               .values_list("used_s", "extra_s").first())
+        used, extra = row if row is not None else (0, 0)
+        held = (AiUsageEvent.objects.filter(owner=owner, month=month, status=AiUsageEvent.Status.PENDING)
+                .aggregate(s=Sum("seconds"))["s"]) or 0
+    return Budget(month, plan_s, extra, max(0, used - held))
+
+
 class MinutesUsed(Exception):
     """403 `ai_minutes_used`: the month's limit is reached (§8.4)."""
 
@@ -109,19 +129,28 @@ def resets_on(owner: User, month: date) -> date:
 
 def minutes_used_body(owner: User, b: Budget, for_owner: bool) -> dict[str, Any]:
     """The 403 at the limit. v1.9 (§8.4) shape, plus the v2.0 V11 fields (specs/v20.md, additive): `resets_on` for
-    everyone, and for the owner only `upgrade_plan` / `upgrade_plan_name` (the next plan by `sort_order`, null at the
-    top). Members never see the plan (the company's plan is the owner's business). The wire `code` stays
-    `ai_minutes_used`, which v1.9 clients already read."""
+    everyone, and for the owner only `upgrade_plan` / `upgrade_plan_name` (the next plan, `next_plan`, null at the
+    top). The wire `code` stays `ai_minutes_used`, which v1.9 clients already read (lead to confirm, wave 17 findings
+    3/12).
+
+    Members and their PCs get only `code`, `detail`, `resets_at` and `resets_on` (V11: the company's plan is the
+    owner's business, so no `used_s` / `limit_s`, which give the plan size away; wave 17 finding 13). The owner keeps
+    the v1.9 numbers and the upgrade fields. The detail carries V11's "They come back on <day>" line."""
+    from z_auth.coupons import day_text
+
+    day = resets_on(owner, b.month)
     body: dict[str, Any] = {
         "code": "ai_minutes_used",
-        "detail": "Your team used this month's AI voice minutes. Voice on this device still works.",
-        "used_s": b.used_s, "limit_s": b.limit_s, "resets_at": resets_at(owner, b.month).isoformat(),
-        "resets_on": resets_on(owner, b.month).isoformat(),
+        "detail": (f"Your team has used this month's AI voice minutes. They come back on {day_text(day)}. "
+                   "Voice on this device still works."),
+        "resets_at": resets_at(owner, b.month).isoformat(),
+        "resets_on": day.isoformat(),
     }
     if for_owner:
         from z_auth.entitlements import next_plan
 
-        body["upgrade_url"] = UPGRADE_URL
+        body["used_s"], body["limit_s"] = b.used_s, b.limit_s
+        body["upgrade_url"] = UPGRADE_PATH
         up = next_plan(entitlements_for(owner).plan)
         body["upgrade_plan"] = up.code if up is not None else None
         body["upgrade_plan_name"] = up.name if up is not None else None

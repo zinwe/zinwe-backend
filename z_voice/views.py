@@ -110,7 +110,7 @@ def voice_on(who: Actor, b: ledger.Budget | None = None) -> bool:
 def _off(who: Actor, reason: str) -> Response:
     body: dict[str, Any] = {"code": "ai_voice_off", "detail": OFF}
     if reason == "plan" and who.kind == "owner":
-        body["upgrade_url"] = ledger.UPGRADE_URL  # the owner can change the plan; members can't
+        body["upgrade_url"] = ledger.UPGRADE_PATH  # the owner can change the plan; members can't
     return _no_store(Response(body, status=status.HTTP_403_FORBIDDEN))
 
 

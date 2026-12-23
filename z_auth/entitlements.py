@@ -227,10 +227,17 @@ def devices_used(user: User) -> int:
 def next_plan(plan: Plan | None) -> Plan | None:
     """v2.0 PLAN-02 (specs/v20.md V11, V16): the next active plan after `plan` by `sort_order` (then code), or None
     when `plan` is the biggest. With no plan row at all: the first active one. Used for "the next plan's minutes"
-    and the owner's upgrade hint; it never carries a price."""
+    and the owner's upgrade hint; it never carries a price.
+
+    A legacy (inactive) plan isn't in the active ladder, so the code tie-break would skip a same-tier plan (`pro`,
+    sort 30, after `businesses`, sort 30, gave None; wave 17 finding 11). For it: the first active plan at its tier
+    or above, else the first active plan with more AI voice minutes, else None."""
     active = Plan.objects.filter(is_active=True).order_by("sort_order", "code")
     if plan is None:
         return active.first()
+    if not plan.is_active:
+        return (active.filter(sort_order__gte=plan.sort_order).first()
+                or active.filter(ai_voice_minutes__gt=plan.ai_voice_minutes).first())
     return (active.exclude(pk=plan.pk)
             .filter(Q(sort_order__gt=plan.sort_order) | Q(sort_order=plan.sort_order, code__gt=plan.code)).first())
 

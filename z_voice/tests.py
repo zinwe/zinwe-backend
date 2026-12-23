@@ -336,12 +336,15 @@ class TranscribeTests(_Case):
         self.assertEqual(r.status_code, 403)
         body = r.json()
         self.assertEqual(body["code"], "ai_minutes_used")
-        self.assertEqual((body["used_s"], body["limit_s"], body["upgrade_url"]), (18000, 18000, "/dashboard/billing"))
+        # The one upgrade page (wave 17 findings 4/14: "/dashboard/billing" was not a portal route).
+        self.assertEqual((body["used_s"], body["limit_s"], body["upgrade_url"]),
+                         (18000, 18000, "/app/settings/billing"))
         self.assertTrue(body["resets_at"].endswith("+05:30"))
         self.assertIn("Voice on this device still works", body["detail"])
         member = self.send(self.as_member()).json()
         self.assertEqual(member["code"], "ai_minutes_used")
         self.assertNotIn("upgrade_url", member)  # members get no upgrade link
+        self.assertNotIn("limit_s", member)  # nor the plan size (V11, wave 17 finding 13)
         self.assertEqual(FAKE.calls, 0)
         self.assertEqual(list(AiUsageEvent.objects.values_list("status", "seconds")), [("refused", 0)] * 2)
 
@@ -711,7 +714,7 @@ class TranscribeWave9Tests(_Case):
         Plan.objects.filter(code="startups").update(ai_voice_minutes=0)
         owner = self.send(self.as_owner())
         self.assertEqual((owner.status_code, owner.json()["code"], owner.json()["upgrade_url"]),
-                         (403, "ai_voice_off", "/dashboard/billing"))
+                         (403, "ai_voice_off", "/app/settings/billing"))
         member = self.send(self.as_member()).json()
         self.assertEqual(member["code"], "ai_voice_off")
         self.assertNotIn("upgrade_url", member)
