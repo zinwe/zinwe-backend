@@ -535,12 +535,16 @@ class UndoRaceTests(CommitTestCase):
             t.join(timeout=30)
         codes = sorted(v[0] for v in results.values())
         final = Task.objects.get(pk=task["id"]).status
-        if final == "approved":  # approve first: the undo found the state changed
+        if results["member"][0] == 200:  # undo first: back to a working state. The owner may approve from a
+            # working state too (work_tasks "approve" takes WORKING or REVIEW), so the approve after it may also land.
+            if results["owner"][0] == 200:
+                self.assertEqual(final, "approved", results)
+            else:
+                self.assertEqual(results["owner"][0], 400, results)
+                self.assertIn(final, ("progress", "sent", "seen", "accepted"), results)
+        else:  # approve first: the undo found the state changed
             self.assertEqual(results["member"], (409, "undo_conflict"), results)
-        else:  # undo first: back to progress/sent, and the approve was refused (it needs "review")
-            self.assertIn(final, ("progress", "sent", "seen", "accepted"), results)
-            self.assertEqual(results["member"][0], 200, results)
-            self.assertEqual(results["owner"][0], 400, results)
+            self.assertEqual((results["owner"][0], final), (200, "approved"), results)
         self.assertEqual(len(codes), 2, results)
 
 
