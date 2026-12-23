@@ -446,6 +446,14 @@ class LaunchCodeLengthTests(CouponTestCase):
         self.assertFalse(coupons.CODE_RE.match("ZINW2"))
         self.assertFalse(coupons.CODE_RE.match("ZWSTARTUP150"))
 
+    def test_the_code_rule_is_built_from_the_length_constants(self) -> None:
+        # Wave 17 finding 8: one source for 6 and 11 (`CODE_MIN_LENGTH`, `Coupon.CODE_LENGTH`).
+        from z_auth.models import Coupon
+
+        self.assertEqual(coupons.CODE_RE.pattern,
+                         f"^[A-Z0-9]{{{coupons.CODE_MIN_LENGTH},{Coupon.CODE_LENGTH}}}$")
+        self.assertEqual((coupons.CODE_MIN_LENGTH, Coupon.CODE_LENGTH), (6, 11))
+
     def test_an_eleven_letter_code_is_unchanged(self) -> None:
         self.subscribe()
         make_coupon()
