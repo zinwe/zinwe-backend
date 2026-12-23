@@ -456,7 +456,8 @@ class TaskChatV2View(_TasksView):
         serializer = TaskChatPostSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
-            line = work_tasks.post_task_chat(task, serializer.validated_data["body"], self.caller.member)
+            line = work_tasks.post_task_chat(task, serializer.validated_data["body"], self.caller.member,
+                                             via=serializer.validated_data["via"])
         except TaskRefused as exc:
             return _refused(exc)
         return Response(task_chat_line(line, self.caller.owner.full_name or "Admin"), status=status.HTTP_201_CREATED)

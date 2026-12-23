@@ -56,9 +56,11 @@ EVENT_TYPES = frozenset({
     "note.upsert", "note.removed", "note.state",
     # v1.8 (spec v18 §3.10, core C47): the owner asked a holder to move a file to Drive (z_drive.storage).
     "file.drive_job",
+    # v2.0 (specs/v20.md V5, member-api W1 / §7 item 3): the member's work day changed; a hint, refetch the Work tab.
+    "work.changed",
 }) | CONTROL_TYPES
-# Names reserved for later releases (core §3.7 "Later", R1): no v1.7 code writes them.
-RESERVED_TYPES = frozenset({"todo.upsert", "todo.removed", "work.changed"})
+# Names reserved for later releases (core §3.7 "Later", R1): no code writes them.
+RESERVED_TYPES = frozenset({"todo.upsert", "todo.removed"})
 # Types that stream only when the plan has the team chat module (core §3.14).
 _PLAN_PREFIXES = ("chat.", "admin_chat.", "task.")
 

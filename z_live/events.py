@@ -511,6 +511,20 @@ def feed_changed(owner_id: int, kinds: Iterable[str]) -> int:
     return emit(owner_id, "feed.changed", [owner_subject(owner_id)], lambda _s: dict(data))
 
 
+WORK_REASONS = ("state", "ask", "decision", "leave")
+
+
+def work_changed(owner_id: int, member_id: int | None, reasons: Iterable[str]) -> int:
+    """v2.0 (specs/v20.md V5, core §3.7): `work.changed {"reasons": [...]}` to `m<member>`, a hint with no content (the
+    phone refetches W1). Inside the saving transaction; never on a plain heartbeat. No member (a bare PC) = no row."""
+    if not member_id:
+        return 0
+    picked = sorted({r for r in reasons if r in WORK_REASONS})
+    if not picked:
+        return 0
+    return emit(owner_id, "work.changed", [member_subject(member_id)], lambda _s: {"reasons": list(picked)})
+
+
 # --- control (core §3.7, §4.4): always written, never replayed ------------------------------------------------------
 
 

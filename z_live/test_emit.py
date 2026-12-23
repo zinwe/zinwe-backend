@@ -125,7 +125,7 @@ class EmitTests(LiveCase):
         self.assertEqual((rows[m].fetch, rows[m].data), (True, {"task_id": 3, "rev": 7}))
 
     def test_reserved_names_are_refused(self) -> None:
-        for type in ("todo.upsert", "todo.removed", "work.changed"):
+        for type in ("todo.upsert", "todo.removed"):  # `work.changed` went live in v2.0 (V5)
             with self.assertRaises(LiveRuleBroken):
                 self.emit(self.c.owner.pk, type, [f"m{self.c.member.pk}"], lambda s: {})
 

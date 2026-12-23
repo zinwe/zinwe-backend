@@ -189,7 +189,8 @@ def _no_file_and_ref(attrs: dict) -> None:
 
 
 def _client_ref_field() -> serializers.RegexField:
-    """v1.7 (core §3.7): the id the sender made for its optimistic bubble; echoed, never stored."""
+    """v1.7 (core §3.7): the id the sender made for its optimistic bubble; echoed on the POST answer. v2.0 (core C49):
+    stored, so a repeat within 10 minutes answers the line already made."""
     return serializers.RegexField(r"^[A-Za-z0-9_.:-]{1,64}$", required=False, allow_null=True, default=None)
 
 
@@ -234,6 +235,9 @@ class MessageCreateSerializer(_FileOptional, serializers.Serializer):
     file_id = _file_id_field()
     file_ref = _file_ref_field()  # v1.8 (spec v18 §3.8)
     client_ref = _client_ref_field()
+    # v2.0 WA-01 (specs/v20.md V8): the owner's line came from WhatsApp (a label only).
+    via = serializers.ChoiceField(choices=["", "whatsapp"], required=False, default="",
+                                  error_messages={"invalid_choice": 'Use "whatsapp" or leave it out.'})
 
     def validate(self, attrs: dict) -> dict:
         _no_file_and_ref(attrs)
@@ -290,6 +294,8 @@ class MessageSerializer(serializers.ModelSerializer):
             # v1.7 (DECISIONS L10): when the shown line last changed (card title / note sync, file state); null =
             # never since it was sent. No "edited" label: it serves "which copy wins" against live events only.
             "edited_at",
+            # v2.0 WA-01 (core §3.7 G4): "" or "whatsapp", a label only (old agents ignore unknown keys).
+            "via",
         ]
 
     def get_file(self, obj: Message) -> dict[str, Any] | None:
@@ -471,6 +477,8 @@ class WorkEventSerializer(serializers.Serializer):
     # The break reason/note for a break, the log-out reason/note for a log out; empty otherwise.
     reason = serializers.CharField(max_length=120, required=False, allow_blank=True, allow_null=True, default="")
     note = serializers.CharField(max_length=1000, required=False, allow_blank=True, allow_null=True, default="")
+    # v2.0 W2 (member-api §4.2): this change carried out the phone ask the heartbeat handed over (agent >= 2.0).
+    work_ask_id = serializers.IntegerField(min_value=1, required=False, allow_null=True, default=None)
 
 
 class ConsentSerializer(serializers.Serializer):
@@ -1289,9 +1297,12 @@ class TaskDeviceActionSerializer(serializers.Serializer):
 
 
 class TaskChatPostSerializer(serializers.Serializer):
-    """POST /api/devices/tasks/<id>/chat/ -- {body}."""
+    """POST /api/devices/tasks/<id>/chat/ and /api/tasks/<id>/chat/ -- {body, via?}."""
 
     body = serializers.CharField(max_length=2000, trim_whitespace=True)
+    # v2.0 WA-01 (specs/v20.md V8, core §3.7 G4): "" or "whatsapp", a label only.
+    via = serializers.ChoiceField(choices=["", "whatsapp"], required=False, default="",
+                                  error_messages={"invalid_choice": 'Use "whatsapp" or leave it out.'})
 
 
 class TaskChatQuerySerializer(serializers.Serializer):
@@ -1309,6 +1320,7 @@ def task_chat_line(line: Message, owner_name: str) -> dict[str, Any]:
         else {"kind": "member", "member_id": line.member_id, "name": line.member.name},
         "body": line.body,
         "at": _iso(line.created_at),
+        "via": line.via or "",  # v2.0 V8
     }
 
 

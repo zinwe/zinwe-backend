@@ -84,10 +84,19 @@ class ChatMessage(models.Model):
     edited_at = models.DateTimeField(null=True, blank=True)
     deleted_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
+    # v2.0 WA-01 (specs/v20.md V8, core §3.7 G4): "from WhatsApp" label; only a label, nothing about WhatsApp is kept.
+    via = models.CharField(max_length=12, blank=True, default="", db_default="")
+    # v2.0 (core C49, specs/v20.md V8): the sender's own id for its optimistic bubble, so a retry within 10 minutes
+    # answers the line already made. Never shown to anyone but the sender (echoed on its POST answer only).
+    client_ref = models.CharField(max_length=64, null=True, blank=True)
 
     class Meta:
         ordering = ["created_at", "id"]
-        indexes = [models.Index(fields=["conversation", "created_at"])]
+        indexes = [
+            models.Index(fields=["conversation", "created_at"]),
+            models.Index(fields=["conversation", "client_ref"], name="chatmsg_conv_client_ref",
+                         condition=models.Q(client_ref__isnull=False)),
+        ]
 
     def __str__(self) -> str:
         return f"Line {self.pk} in conversation {self.conversation_id}"

@@ -2,7 +2,7 @@ from django.urls import include, path
 
 from z_apps import views as app_views
 
-from . import views, views_rules
+from . import views, views_rules, views_team
 
 app_name = "z_devices"
 
@@ -107,6 +107,10 @@ urlpatterns = [
     ),
     path("reports/deliveries/", views.ReportDeliveryListView.as_view(), name="report-deliveries"),
     path("work-log/<int:log_id>/decision/", views.BreakDecisionView.as_view(), name="break-decision"),
+    # v2.0 Business app (specs/v20.md V3, V4): owner Token only.
+    path("approvals/", views_team.ApprovalsView.as_view(), name="approvals"),
+    path("members/<int:member_id>/day/", views_team.MemberDayView.as_view(), name="member-day"),
+    path("activity/", views_team.ActivityView.as_view(), name="activity"),
     path("metrics/", views.MetricsFeedView.as_view(), name="metrics"),
     path("metrics/top/", views.MetricsTopView.as_view(), name="metrics-top"),
     path("metrics/upload/", views.MetricUploadView.as_view(), name="metrics-upload"),

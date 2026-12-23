@@ -198,6 +198,9 @@ class PushPrefs(models.Model):
     quiet_start = models.CharField(max_length=5, default="20:00")
     quiet_end = models.CharField(max_length=5, default="08:00")
     preview = models.BooleanField(default=True)
+    # v2.0 (specs/v20.md V10, core LN5): the kinds that still ring inside quiet hours. Null = the actor's default
+    # (owner `["alert"]`, member `["task_high"]`); nullable so the previous release can still insert rows.
+    quiet_ring = models.JSONField(null=True, blank=True)
     updated_at = models.DateTimeField(default=timezone.now)
 
     class Meta:

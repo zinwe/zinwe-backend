@@ -156,7 +156,7 @@ class MemberTodayTests(_Case):
     def test_the_answer_has_the_contract_shape(self) -> None:
         data = self.ok(self.member_get())
         self.assertEqual(list(data), ["date", "server_time", "live_head", "me", "company", "day", "pc", "tasks",
-                                      "chats", "files_send"])
+                                      "chats", "files_send", "work"])
         self.assertEqual(data["me"], {"member_id": self.karan.pk, "name": "Karan Acme", "first_name": "Karan",
                                       "picture": None})
         self.assertEqual(data["company"]["owner_name"], "Ananya Acme")
@@ -172,8 +172,14 @@ class MemberTodayTests(_Case):
         self.assertEqual(day["break_seconds"], 600)
         self.assertIsNotNone(day["started_at"])
         self.assertEqual(data["date"], timezone.localdate(_now(), work_zone()).isoformat())
-        self.assertEqual(data["tasks"], {"open": 0, "due_today": 0, "late": 0, "waiting_ok": 0, "top": []})
+        self.assertEqual(data["tasks"], {"open": 0, "due_today": 0, "late": 0, "waiting_ok": 0, "personal_open": 0,
+                                         "top": []})
         self.assertEqual(data["chats"], {"unread_chats": 0, "unread_lines": 0, "top": []})
+        # v2.0 V1: `work` from the same numbers as `day` (and W1).
+        self.assertEqual(data["work"], {"pc_linked": True, "pc_online": True, "state": "working",
+                                        "since": day["since"], "worked_seconds": data["work"]["worked_seconds"],
+                                        "break_seconds": 600})
+        self.assertGreaterEqual(data["work"]["worked_seconds"], 3000 + 3600 - 5)
 
     def test_golden_body(self) -> None:
         from z_devices import work_rules
@@ -198,15 +204,17 @@ class MemberTodayTests(_Case):
                     "working_today": work_rules._merge([])["days"][today.weekday()] == "1",
                     "holiday_today": None, "leave_today": None},
             "pc": {"name": self.pc.hostname, "online": True, "last_seen_at": "<time>"},
-            "tasks": {"open": 1, "due_today": 0, "late": 0, "waiting_ok": 0, "top": [{
+            "tasks": {"open": 1, "due_today": 0, "late": 0, "waiting_ok": 0, "personal_open": 0, "top": [{
                 "id": task.pk, "rev": task.rev, "kind": "assigned", "visibility": "team",
                 "title": "Update the BluePeak pitch deck cover", "due": {"date": tomorrow.isoformat(), "time": "15:30"},
-                "priority": "normal", "status": "progress", "from": "owner"}]},
+                "priority": "normal", "status": "progress", "from": "owner", "late": False}]},
             "chats": {"unread_chats": 1, "unread_lines": 1, "top": [{
                 "kind": "group", "id": group.pk, "name": "Design", "unread": 1, "last": {
                     "by": {"kind": "member", "member_id": self.priya.pk, "first_name": "Priya"},
                     "text": "Hero v3 is up. Can you check the spacing?", "at": "<time>", "has_file": False}}]},
             "files_send": "none",
+            "work": {"pc_linked": True, "pc_online": True, "state": "working", "since": "<time>",
+                     "worked_seconds": "<n>", "break_seconds": "<n>"},
         })
         self.assertEqual(data["date"], today.isoformat())
 
@@ -259,11 +267,13 @@ class MemberTodayTests(_Case):
         _task(self.owner, self.priya, "Priya's own", kind="personal", status="todo", visibility="private",
               created_by="member", created_by_member=self.priya)
         tasks = self.ok(self.member_get())["tasks"]
-        self.assertEqual((tasks["open"], tasks["late"], tasks["waiting_ok"]), (4, 1, 1))
+        self.assertEqual((tasks["open"], tasks["late"], tasks["waiting_ok"], tasks["personal_open"]), (4, 1, 1, 1))
         self.assertEqual([t["id"] for t in tasks["top"]], [late.pk, tomorrow.pk, mine.pk])
         first = tasks["top"][0]
-        self.assertEqual(list(first), ["id", "rev", "kind", "visibility", "title", "due", "priority", "status", "from"])
+        self.assertEqual(list(first), ["id", "rev", "kind", "visibility", "title", "due", "priority", "status", "from",
+                                       "late"])
         self.assertEqual((first["from"], tasks["top"][2]["from"]), ("owner", "self"))
+        self.assertEqual([t["late"] for t in tasks["top"]], [True, False, False])  # v2.0 V1
         self.assertEqual(tasks["top"][1]["status"], "progress")
         self.assertIsNotNone(first["due"]["date"])
         self.assertNotIn(no_due.pk, [t["id"] for t in tasks["top"]])
@@ -357,7 +367,9 @@ class MemberTodayTests(_Case):
         Plan.objects.filter(code="businesses").update(modules=["usb_alerts"])
         data = self.ok(self.member_get())
         self.assertIsNone(data["day"])
-        self.assertEqual(data["tasks"], {"open": 0, "due_today": 0, "late": 0, "waiting_ok": 0, "top": []})
+        self.assertIsNone(data["work"])  # v2.0 V1: no work hours module
+        self.assertEqual(data["tasks"], {"open": 0, "due_today": 0, "late": 0, "waiting_ok": 0, "personal_open": 0,
+                                         "top": []})
         self.assertEqual([t["kind"] for t in data["chats"]["top"]], ["admin"])  # the admin chat needs no module
         self.assertIsNone(data["live_head"])  # no team chat = nothing to stream (ticket `plan`)
 
@@ -475,7 +487,7 @@ class OwnerTodayTests(_Case):
     def test_the_answer_has_the_contract_shape(self) -> None:
         data = self.ok(self.owner_get())
         self.assertEqual(list(data), ["date", "server_time", "live_head", "offline_after_s", "counts", "needs_you",
-                                      "alerts", "team", "team_more"])
+                                      "alerts", "team", "team_more", "app_adoption"])
         self.assertEqual(data["counts"], {
             "members": 6, "working": 1, "on_break": 1, "not_started": 1, "logged_out": 1, "on_leave": 1,
             "pcs": 6, "pcs_online": 5, "needs_you": 1, "alerts_today": 0, "tasks_to_check": 0, "tasks_late": 0,
@@ -494,7 +506,8 @@ class OwnerTodayTests(_Case):
             ("Sam Out", "logged_out", False), ("Lea Leave", "on_leave", False), ("Neha NoPC", "offline", False),
         ])
         emily = data["team"][0]
-        self.assertEqual(list(emily), ["member", "device", "state", "since", "waiting_ok", "worked_seconds"])
+        self.assertEqual(list(emily), ["member", "device", "state", "since", "waiting_ok", "worked_seconds",
+                                       "on_app"])
         self.assertEqual(emily["device"]["name"], "KC-PM-LAPTOP-01")
         self.assertTrue(emily["device"]["online"])
         self.assertIsNone(data["team"][-1]["device"])
@@ -519,19 +532,20 @@ class OwnerTodayTests(_Case):
             "alerts": [],
             "team": [
                 {"member": person(self.emily), "device": pc(self.pcs["emily"], True), "state": "on_break",
-                 "since": "<time>", "waiting_ok": True, "worked_seconds": "<n>"},
+                 "since": "<time>", "waiting_ok": True, "worked_seconds": "<n>", "on_app": False},
                 {"member": person(self.karan), "device": pc(self.pc, True), "state": "working",
-                 "since": "<time>", "waiting_ok": False, "worked_seconds": "<n>"},
+                 "since": "<time>", "waiting_ok": False, "worked_seconds": "<n>", "on_app": True},
                 {"member": person(self.priya), "device": pc(self.pcs["priya"], True), "state": "not_started",
-                 "since": None, "waiting_ok": False, "worked_seconds": "<n>"},
+                 "since": None, "waiting_ok": False, "worked_seconds": "<n>", "on_app": False},
                 {"member": person(self.sam), "device": pc(self.pcs["sam"], True), "state": "logged_out",
-                 "since": "<time>", "waiting_ok": False, "worked_seconds": "<n>"},
+                 "since": "<time>", "waiting_ok": False, "worked_seconds": "<n>", "on_app": False},
                 {"member": person(self.lea), "device": pc(self.pcs["lea"], False), "state": "on_leave",
-                 "since": None, "waiting_ok": False, "worked_seconds": "<n>"},
+                 "since": None, "waiting_ok": False, "worked_seconds": "<n>", "on_app": False},
                 {"member": person(self.nopc), "device": None, "state": "offline", "since": None, "waiting_ok": False,
-                 "worked_seconds": "<n>"},
+                 "worked_seconds": "<n>", "on_app": False},
             ],
             "team_more": 0,
+            "app_adoption": {"on_app": 1, "members": 6},
         })
 
     def test_unread_chats_never_count_a_line_about_a_private_personal_task(self) -> None:

@@ -96,6 +96,8 @@ class QuietSerializer(serializers.Serializer):
     mode = serializers.ChoiceField(choices=list(push.QUIET_MODES), required=False)
     start = serializers.RegexField(HHMM, required=False, error_messages={"invalid": "Use HH:MM, 24 h."})
     end = serializers.RegexField(HHMM, required=False, error_messages={"invalid": "Use HH:MM, 24 h."})
+    # v2.0 V10: the kinds that still ring inside quiet hours; which values are allowed depends on the actor (the view).
+    ring = serializers.ListField(child=serializers.CharField(max_length=16), required=False, max_length=4)
 
 
 class SettingsSerializer(serializers.Serializer):
@@ -123,6 +125,13 @@ class PushSettingsView(_PushView):
         data = SettingsSerializer(data=request.data if isinstance(request.data, dict) else {})
         data.is_valid(raise_exception=True)
         changes = dict(data.validated_data)
+        ring = (changes.get("quiet") or {}).get("ring")
+        if ring is not None:
+            allowed = push.MEMBER_RING if who.kind == "member" else push.OWNER_RING
+            bad = sorted(set(ring) - set(allowed))
+            if bad:
+                words = " or ".join(f'"{k}"' for k in allowed)
+                return Response({"quiet": {"ring": [f"Use {words}."]}}, status=status.HTTP_400_BAD_REQUEST)
         if who.kind == "member":
             prefs = push.save_member_prefs(who.member, changes)
         else:

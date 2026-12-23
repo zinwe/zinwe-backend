@@ -20,7 +20,7 @@ from z_auth import entitlements as plan
 from z_main.client import get_client_ip
 
 from . import blocklists, member_todos, pictures, services, task_service, web_push, work_tasks
-from .models import AgentRelease, DeviceEvent, Task, WorkLog
+from .models import AgentRelease, DeviceEvent, Message, Task, WorkLog
 from .authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsDevice, IsOwner
 from .serializers import (
     BlockListSitesQuerySerializer,
@@ -58,8 +58,14 @@ from .serializers import (
 
 
 
+def _line_answer(data: Any, message: Any, client_ref: str | None) -> Response:
+    """201 with the new admin chat line, or 200 with the line a repeated `client_ref` already made (core C49)."""
+    code = status.HTTP_200_OK if getattr(message, "repeat", False) else status.HTTP_201_CREATED
+    return Response(_with_client_ref(data, client_ref), status=code)
+
+
 def _with_client_ref(data: Any, client_ref: str | None) -> Any:
-    """v1.7 (core §3.7): a chat POST echoes the sender's `client_ref` (only when it sent one; never stored)."""
+    """v1.7 (core §3.7): a chat POST echoes the sender's `client_ref` (only when it sent one; stored since C49)."""
     if client_ref:
         data = dict(data)
         data["client_ref"] = client_ref
@@ -187,8 +193,15 @@ class DeviceMessagesView(APIView):
         body = serializer.validated_data["body"]
         if (file_id or file_ref) and request.auth.member_id is None:
             return Response({"detail": "This PC isn't linked to a member."}, status=status.HTTP_400_BAD_REQUEST)
+        client_ref = serializer.validated_data.get("client_ref")
         try:
             with transaction.atomic():
+                again = (services.repeated_message(request.auth.owner_id, request.auth.member_id,
+                                                   Message.Sender.MEMBER, client_ref)
+                         if request.auth.member_id else None)
+                if again is not None:  # core C49: the same reply again -> the line already made, nothing new
+                    return _line_answer(MessageSerializer(again, context={"request": request}).data, again,
+                                        client_ref)
                 chat_file = caption = None
                 if file_ref:  # v1.8 (spec v18 §3.8): a copy row of a Drive file this member may already open
                     member = request.auth.member
@@ -206,6 +219,7 @@ class DeviceMessagesView(APIView):
                     about_task_id=serializer.validated_data.get("about_task"),
                     about_todo_id=serializer.validated_data.get("about_todo"),
                     live=False,
+                    client_ref=client_ref,
                 )
                 if message is not None and chat_file is not None:
                     chat_files.attach(chat_file, caption or "", message=message)
@@ -215,8 +229,7 @@ class DeviceMessagesView(APIView):
             return Response(exc.body(), status=exc.http_status())
         if message is None:
             return Response({"detail": "This PC isn't linked to a member."}, status=status.HTTP_400_BAD_REQUEST)
-        return Response(_with_client_ref(MessageSerializer(message, context={"request": request}).data,
-                                         serializer.validated_data.get("client_ref")), status=status.HTTP_201_CREATED)
+        return _line_answer(MessageSerializer(message, context={"request": request}).data, message, client_ref)
 
 
 class OwnerFeedView(APIView):
@@ -627,8 +640,13 @@ class MemberMessageView(APIView):
         body = serializer.validated_data["body"]
         file_id = serializer.validated_data.get("file_id")
         file_ref = serializer.validated_data.get("file_ref")
+        client_ref = serializer.validated_data.get("client_ref")
         try:
             with transaction.atomic():
+                again = services.repeated_message(request.user.pk, member.pk, Message.Sender.OWNER, client_ref)
+                if again is not None:  # core C49: the same line again -> the line already made, nothing new
+                    return _line_answer(MessageSerializer(again, context={"request": request}).data, again,
+                                        client_ref)
                 chat_file = caption = None
                 if file_ref:  # v1.8 (spec v18 §3.8): a copy row of a Drive file the owner may already open
                     owner = request.user
@@ -652,14 +670,15 @@ class MemberMessageView(APIView):
                     about_task=about_task,
                     about_todo=about_todo,
                     live=False,
+                    via=serializer.validated_data["via"],
+                    client_ref=client_ref,
                 )
                 if chat_file is not None:
                     chat_files.attach(chat_file, caption or "", message=message)
-                services.line_posted(message, serializer.validated_data.get("client_ref"))  # v1.7, after the attach
+                services.line_posted(message, client_ref)  # v1.7, after the attach
         except chat_files.FileRefused as exc:  # v1.8: a code (wrong_target, upload_not_done) keeps its own status
             return Response(exc.body(), status=exc.http_status())
-        return Response(_with_client_ref(MessageSerializer(message, context={"request": request}).data,
-                                         serializer.validated_data.get("client_ref")), status=status.HTTP_201_CREATED)
+        return _line_answer(MessageSerializer(message, context={"request": request}).data, message, client_ref)
 
 
 class MemberThreadView(APIView):
@@ -1374,7 +1393,8 @@ class TaskChatView(_TaskView):
         device = _is_device(request)
         try:
             line = work_tasks.post_task_chat(task, serializer.validated_data["body"],
-                                             request.auth.member if device else None)
+                                             request.auth.member if device else None,
+                                             via=serializer.validated_data["via"])
         except work_tasks.TaskRefused as exc:
             return _refused(exc)
         name = request.auth.owner.full_name if device else request.user.full_name

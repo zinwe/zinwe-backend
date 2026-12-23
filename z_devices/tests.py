@@ -1193,7 +1193,7 @@ class MessageTests(DeviceTestCase):
             set(created),
             {"id", "sender", "channel", "title", "body", "severity", "created_at", "read_by_owner", "read_by_member",
              "delivered_at", "read_by_member_at", "kind", "task", "about_task", "about_todo", "file",
-             "edited_at"},  # FR-20 kind + task; v1.3.5 about_*; v1.5 file; v1.7 edited_at (DECISIONS L10)
+             "edited_at", "via"},  # FR-20 kind + task; v1.3.5 about_*; v1.5 file; v1.7 edited_at (L10); v2.0 via
         )
         self.assertIsNone(created["delivered_at"])  # not on the PC yet
         self.assertEqual(created["sender"], "owner")

@@ -309,6 +309,11 @@ REST_FRAMEWORK = {
         "drive_session": env_str("ZINWE_THROTTLE_DRIVE_SESSION", "120/hour"),
         # v1.8 BE-06 (specs/v18.md §3.14): the Home summaries, per member / per owner account.
         "summary": env_str("ZINWE_THROTTLE_SUMMARY", "60/min"),
+        # v2.0 APP-06 (specs/v20.md V5, V6, member-api §2.3): the Work tab read and the phone's break / log-out ask,
+        # per member; the owner's team views (V3, V4), per owner account.
+        "member_work": env_str("ZINWE_THROTTLE_MEMBER_WORK", "60/min"),
+        "member_work_ask": env_str("ZINWE_THROTTLE_MEMBER_WORK_ASK", "20/hour"),
+        "owner_team": env_str("ZINWE_THROTTLE_OWNER_TEAM", "120/min"),
         # v1.9 NOTE-03 (specs/v19.md §4.5): Secret card reveals per person (owner, member: PC and phones together),
         # both limits at once.
         "secret_reveal": env_str("ZINWE_THROTTLE_SECRET_REVEAL", "60/hour"),

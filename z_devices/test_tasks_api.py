@@ -256,7 +256,7 @@ class MemberSessionApiTests(ApiCase):
         own = self.personal()
         self.as_member()
         line = self.ok(self.call("post", url(task.pk, "chat/"), {"body": "On it."}), 201)
-        self.assertEqual(set(line), {"id", "by", "body", "at"})
+        self.assertEqual(set(line), {"id", "by", "body", "at", "via"})  # v2.0 V8 `via`
         self.assertEqual((line["by"]["kind"], line["by"]["member_id"]), ("member", self.member.pk))
         self.assertEqual([x["id"] for x in self.ok(self.call("get", url(task.pk, "chat/")))], [line["id"]])
         self.assertEqual(self.ok(self.call("post", url(task.pk, "chat/read/"))), {"ok": True})

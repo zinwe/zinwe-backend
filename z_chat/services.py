@@ -32,6 +32,10 @@ def _live() -> Any:
     return events
 
 EDIT_WINDOW = timedelta(minutes=15)
+# v2.0 (core C49, specs/v20.md V8): a POST repeating a sender's `client_ref` inside this window answers the line it
+# already made (200, nothing new: no event, no push). After it the same ref makes a new line.
+CLIENT_REF_WINDOW = timedelta(minutes=10)
+VIA_VALUES = ("", "whatsapp")  # WA-01 G4: a label only
 # A removed member (or the teammate of one) keeps a read-only chat this long.
 KEEP_READ_ONLY = timedelta(days=30)
 PAGE = 50
@@ -600,20 +604,45 @@ def _clean_body(body: str) -> str:
     return body
 
 
+def repeated_line(conv: Conversation, member: Member | None, client_ref: str | None) -> ChatMessage | None:
+    """core C49: the line this sender already made with `client_ref` in the last 10 minutes, or None. Call inside the
+    posting transaction: the conversation row is locked first, so two POSTs racing with one ref make one line (the
+    second waits, then finds the first)."""
+    if not client_ref:
+        return None
+    Conversation.objects.select_for_update().filter(pk=conv.pk).values_list("pk", flat=True).first()
+    rows = ChatMessage.objects.filter(conversation=conv, client_ref=client_ref,
+                                      created_at__gte=timezone.now() - CLIENT_REF_WINDOW, system=False)
+    rows = rows.filter(sender_member__isnull=True) if member is None else rows.filter(sender_member=member)
+    line = rows.select_related("sender_member", "reply_to").order_by("-created_at", "-id").first()
+    if line is not None:
+        line.repeat = True  # the view answers 200 (not 201) with this line
+    return line
+
+
 @transaction.atomic
 def post(conv: Conversation, body: str, member: Member | None, row: ConversationMember | None = None,
          reply_to_id: int | None = None, task: Any = None, file_id: Any = None,
-         client_ref: str | None = None, file_ref: Any = None) -> ChatMessage:
+         client_ref: str | None = None, file_ref: Any = None, via: str = "") -> ChatMessage:
     """A line by a member (row = theirs) or by the owner (member None, groups only). v1.5: with `file_id` (the
     sender's own upload) the line carries that file; `body` is then its caption and may be blank, and the stored body
     is the fallback text old clients show. v1.8 (spec v18 §3.8): with `file_ref` (a ready Drive file the sender may
-    already open) the line carries a new COPY row of it (`files.copy_ref`), made in this transaction."""
+    already open) the line carries a new COPY row of it (`files.copy_ref`), made in this transaction.
+
+    v2.0 (core C49, specs/v20.md V8): `client_ref` is stored; the same sender repeating it within 10 minutes gets the
+    line already made back (`line.repeat` is True: answer 200, nothing new, no event, no push). `via` ("" or
+    "whatsapp") is the WA-01 label."""
     if member is None and conv.kind != GROUP:
         raise ChatRefused("Not found.", forbidden=True)
     if not can_post(conv, row, member):
         if member is not None and conv.kind == GROUP and conv.announce and row is not None and row.left_at is None:
             raise ChatRefused("Only the admin can post in this group.", forbidden=True)
         raise ChatRefused("You can't post in this chat.", forbidden=True)
+    if via not in VIA_VALUES:
+        raise ChatRefused('Use "whatsapp" or leave it out.', field="via")
+    again = repeated_line(conv, member, client_ref)
+    if again is not None:
+        return again
     chat_file = caption = None
     if file_ref and not file_id:
         kind = "group" if conv.kind == GROUP else "direct"
@@ -650,6 +679,7 @@ def post(conv: Conversation, body: str, member: Member | None, row: Conversation
     now = timezone.now()
     line = ChatMessage.objects.create(
         conversation=conv, sender_member=member, body=body, reply_to=reply_to, task=task, created_at=now,
+        via=via, client_ref=client_ref or None,
     )
     if chat_file is not None:
         try:
@@ -662,7 +692,7 @@ def post(conv: Conversation, body: str, member: Member | None, row: Conversation
         Conversation.objects.filter(pk=conv.pk).update(owner_last_read_at=now)
     elif row is not None:
         ConversationMember.objects.filter(pk=row.pk).update(last_read_at=now)
-    _live().chat_line_new(line, client_ref)  # v1.7: `client_ref` is echoed, never stored (core §3.7)
+    _live().chat_line_new(line, client_ref)  # `client_ref` in the event too (core §3.7); stored since v2.0 (C49)
     return line
 
 
@@ -844,6 +874,7 @@ def line_json(line: ChatMessage, conv: Conversation, viewer_member: Member | Non
         "system": line.system, "edited": line.edited_at is not None,
         "edited_at": _iso(line.edited_at),  # v1.7 (DECISIONS L10): "which copy wins" against live events
         "deleted": deleted, "at": _iso(line.created_at), "seen_by": seen_by,
+        "via": line.via or "",  # v2.0 WA-01 (core §3.7 G4): "" or "whatsapp", a label only
         "file": None if deleted else files.file_json(files.file_of(line), request, device=viewer_member is not None,
                                                      viewer_member_id=viewer_member.pk if viewer_member else None),
     }

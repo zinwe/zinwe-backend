@@ -285,9 +285,14 @@ def ask_leave(member: Member, day: date, half: bool, note: str) -> Leave:
 def decide_leave(leave: Leave, decision: str) -> Leave:
     if decision not in ("approve", "decline"):
         raise RulesRefused("Approve or decline.", "decision")
-    leave.status = Leave.Status.APPROVED if decision == "approve" else Leave.Status.DECLINED
-    leave.decided_at = timezone.now()
-    leave.save(update_fields=["status", "decided_at"])
+    from z_live import events
+
+    with transaction.atomic():
+        leave.status = Leave.Status.APPROVED if decision == "approve" else Leave.Status.DECLINED
+        leave.decided_at = timezone.now()
+        leave.save(update_fields=["status", "decided_at"])
+        # v2.0 V5 (member-api E12): the member's Work tab (phone, Windows) hears the answer; no push (DECISIONS L11).
+        events.work_changed(leave.owner_id, leave.member_id, ["leave"])
     return leave
 
 

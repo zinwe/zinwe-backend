@@ -211,6 +211,26 @@ def line_posted(message: Message, client_ref: str | None = None) -> None:
         events.task_chat_line(message)
 
 
+# v2.0 (core C49, specs/v20.md V8): a repeated `client_ref` from the same side of one admin chat inside this window
+# answers the line already made (200), and makes nothing new.
+CLIENT_REF_WINDOW = timedelta(minutes=10)
+
+
+def repeated_message(owner_id: int, member_id: int, sender: str, client_ref: str | None) -> Message | None:
+    """core C49: the admin chat line this side (owner or member) already made with `client_ref` in the last 10
+    minutes, or None. Call inside the posting transaction: the member's row is locked first, so two POSTs racing with
+    one ref make one line (the second waits for the first, then finds it)."""
+    if not client_ref:
+        return None
+    Member.objects.select_for_update().filter(pk=member_id).values_list("pk", flat=True).first()
+    message = (Message.objects.filter(owner_id=owner_id, member_id=member_id, sender=sender, client_ref=client_ref,
+                                      created_at__gte=timezone.now() - CLIENT_REF_WINDOW)
+               .order_by("-created_at", "-id").first())
+    if message is not None:
+        message.repeat = True  # the view answers 200 (not 201) with this line
+    return message
+
+
 @transaction.atomic
 def send_message(
     owner: User,
@@ -223,6 +243,8 @@ def send_message(
     about_task: Task | None = None,
     about_todo: MemberTodo | None = None,
     live: bool = True,
+    via: str = "",
+    client_ref: str | None = None,
 ) -> Message:
     """
     Send `member` a short note: on their widget (`chat`), on the widget and by email
@@ -251,6 +273,7 @@ def send_message(
         title=title, body=body, severity=severity,
         read_by_owner=True,  # the admin wrote it
         about_task=about_task, about_todo=about_todo,
+        via=via, client_ref=client_ref or None,  # v2.0 V8 / core C49
     )
     if about_task is not None:
         from .work_tasks import chat_changed
@@ -379,7 +402,7 @@ def email_member_about_event(owner: User, event: DeviceEvent, meta: dict[str, st
 @transaction.atomic
 def reply_from_member(
     device: Device, body: str, about_task_id: int | None = None, about_todo_id: int | None = None,
-    live: bool = True,
+    live: bool = True, via: str = "", client_ref: str | None = None,
 ) -> Message | None:
     """
     A member replies from their widget (Device auth). One line in the thread,
@@ -411,6 +434,7 @@ def reply_from_member(
         title="", body=body, severity=Message.Severity.INFO,
         read_by_member=True,  # the member wrote it
         about_task=about_task, about_todo=about_todo,
+        via=via, client_ref=client_ref or None,  # v2.0 V8 / core C49
     )
     if about_task is not None:
         from .work_tasks import chat_changed
@@ -855,7 +879,16 @@ def _log_work_change(device: Device, data: dict[str, Any], now: Any) -> WorkLog 
     )
     if approval:
         web_push.announce(device.owner_id, "approval", [log.pk])
+    _work_changed(device, ["state"])  # v2.0 V5: a row was added (never on a plain heartbeat)
     return log
+
+
+def _work_changed(device: Device, reasons: list[str]) -> None:
+    """v2.0 V5: `work.changed` to the PC's member, inside the heartbeat's transaction."""
+    if device.member_id:
+        from z_live import events
+
+        events.work_changed(device.owner_id, device.member_id, reasons)
 
 
 WORK_EVENT_MAX_AGE = timedelta(days=7)
@@ -876,6 +909,7 @@ def _log_work_events(device: Device, events: list[dict[str, Any]], now: Any) -> 
     added = 0
     tz = work_zone(device.owner)
     waiting: list[int] = []  # rows that wait for the owner's OK
+    asked: list[tuple[int, WorkLog]] = []  # v2.0 W2: rows the PC made for a phone ask (`work_ask_id`)
     for event in sorted(events, key=lambda e: e["at"]):
         at, state = event["at"], event["state"]
         if at > now + WORK_EVENT_MAX_SKEW or at < now - WORK_EVENT_MAX_AGE:
@@ -907,7 +941,15 @@ def _log_work_events(device: Device, events: list[dict[str, Any]], now: Any) -> 
         added += 1
         if log.approval:
             waiting.append(log.pk)
+        if event.get("work_ask_id"):
+            asked.append((event["work_ask_id"], log))
     web_push.announce(device.owner_id, "approval", waiting)
+    if asked:
+        from .work_phone import apply_asks
+
+        apply_asks(device, asked, now)
+    if added:
+        _work_changed(device, ["state"])  # v2.0 V5: one hint per heartbeat that added rows
     return added
 
 
@@ -1059,6 +1101,7 @@ class NotABreak(Exception):
     """Only breaks and log-outs can be approved or denied."""
 
 
+@transaction.atomic
 def decide_break(owner: User, log: WorkLog, decision: str, note: str = "") -> WorkLog:
     """
     Approve or deny a break or a log-out (FR-16) after the fact: the member isn't blocked. The member is told
@@ -1078,6 +1121,12 @@ def decide_break(owner: User, log: WorkLog, decision: str, note: str = "") -> Wo
     _same_request(log.owner_id, log.member_id, log.device_id, log.state, log.at).exclude(pk=log.pk).filter(
         approval__in=[WorkLog.Approval.PENDING, ""]
     ).update(approval=decision, decision_note=log.decision_note, decided_at=log.decided_at)
+    # v2.0 V3 / V5 (core F5a): every owner device drops the request, the member's Work tab refetches; both rows are
+    # written in this transaction (a rollback drops them).
+    from z_live import events as live_events
+
+    live_events.feed_changed(log.owner_id, ["approval"])
+    live_events.work_changed(log.owner_id, log.member_id, ["decision"])
     if log.member_id and log.member and log.member.is_active:
         is_break = log.state == WorkLog.State.ON_BREAK
         what = (f"{log.reason} break" if log.reason else "break") if is_break else "log-out"
@@ -1233,6 +1282,12 @@ def record_heartbeat(device: Device, data: dict[str, Any], ip: str | None) -> di
     }
     # The day moved (keys omitted otherwise, like "update"). Sent on every heartbeat of that day, so a lost response
     # costs nothing: the old PC hears where the day went, the new PC what to carry on from (it takes each one once).
+    # v2.0 W2 (member-api §4.2): a phone ask for this PC while it is pending (old agents ignore the key).
+    from .work_phone import heartbeat_ask
+
+    work_ask = heartbeat_ask(device, now) if ent.has(plan.WORK_TIME) else None
+    if work_ask is not None:
+        response["work_ask"] = work_ask
     if device.work_moved_to_id:
         response["day_moved"] = {"to_hostname": device.work_moved_to.hostname, "at": device.work_moved_at}
     elif device.work_carry:

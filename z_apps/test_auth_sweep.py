@@ -141,6 +141,12 @@ ROUTE_KINDS: dict[str, str] = {
     "api/member/chat/files/<uuid:file_id>/drive/failed/": "M",
     # v1.8 CHAT-05 (member-api A6 F9, spec v18 §3.8): Drive file search.
     "api/member/chat/files/search/": "M",
+    # v2.0 (specs/v20.md V5, V6, V7; member-api W1, W2, P4, P5, C11): a member session only.
+    "api/member/work/today/": "M",
+    "api/member/work/ask/": "M",
+    "api/member/me/hours/": "M",
+    "api/member/feedback/": "M",
+    "api/member/chat/<int:conversation_id>/report/": "M",
 }
 # core §3.2: on these T·D·M routes a PC without a member is answered 200 `{"enabled": false, "reason": "no_member"}`
 # (it keeps polling) instead of 401/403, and never gets a ticket.
@@ -187,6 +193,17 @@ def _file_of(company: Company) -> dict[str, Any]:
     return {"file_id": f.pk}
 
 
+def _group_of(company: Company) -> dict[str, Any]:
+    """A group of company A with company A's member in it (company B's member must get 404 on it)."""
+    from z_chat import services as chat
+    from z_chat.models import Conversation
+
+    conv = Conversation.objects.filter(owner=company.owner, name="Sweep group").first()
+    if conv is None:
+        conv = chat.create_group(company.owner, "Sweep group", "", [company.member.pk])
+    return {"conversation_id": conv.pk}
+
+
 # Path kwargs for a member route with ids: filled from company A, so company B's member must get 404 (T-AUTH).
 ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
     "api/member/sessions/<uuid:session_id>/": lambda c: {
@@ -216,6 +233,7 @@ ROUTE_IDS: dict[str, Callable[[Company], dict[str, Any]]] = {
     "api/member/chat/files/<uuid:file_id>/drive/session/": _file_of,
     "api/member/chat/files/<uuid:file_id>/drive/done/": _file_of,
     "api/member/chat/files/<uuid:file_id>/drive/failed/": _file_of,
+    "api/member/chat/<int:conversation_id>/report/": _group_of,
 }
 # core §4.5: the member routes that stay open while a session hasn't accepted the current notice (path -> methods).
 CONSENT_EXEMPT: dict[str, set[str]] = {
@@ -281,7 +299,10 @@ TOKEN_ONLY_PREFIXES = ("api/drive/", "api/storage/", "api/owner/")
 # v18 §3.13 "T" routes that sit under a prefix shared with cookie routes: the owner's Drive file search and the
 # browser's move jobs (wave-12 review: neither may take a cookie or a staff token). v1.9 (INT-19 sweep): the owner's
 # AI voice switch (specs/v19.md §8.5, owner Token only) sits under the T·D·M `api/voice/` prefix.
-TOKEN_ONLY_PATHS: set[str] = {"api/chat/files/search/", "api/chat/files/drive-jobs/", "api/voice/settings/"}
+TOKEN_ONLY_PATHS: set[str] = {"api/chat/files/search/", "api/chat/files/drive-jobs/", "api/voice/settings/",
+                               # v2.0 (specs/v20.md V3, V4): the Business app's approvals, member day and activity.
+                               "api/devices/approvals/", "api/devices/members/<int:member_id>/day/",
+                               "api/devices/activity/"}
 # v1.8 (spec v18 §3.7.3, §3.13 "internal key only"): the relay's loopback broker reads no credential at all (its
 # own key header, constant time; nginx 404s `/api/internal/` publicly). Every `api/internal/` route must be here.
 PUBLIC_PATHS: set[str] = {"api/drive/callback/", "api/internal/drive/open/"}

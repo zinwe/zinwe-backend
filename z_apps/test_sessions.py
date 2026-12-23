@@ -65,7 +65,8 @@ class MeTests(_Case):
         self.assertTrue(body["session"]["current"])
         self.assertIn("team_chat", body["features"])
         self.assertEqual(body["files_send"], "none")  # core §4.3: always "none" in v1.7 (R4)
-        self.assertEqual(body["work_tab"], {"enabled": False, "alerts": False, "ask": False})
+        # v2.0 V5 / V6: the Work tab is on with the work hours module (the businesses plan has it).
+        self.assertEqual(body["work_tab"], {"enabled": True, "alerts": True, "ask": True})
         self.assertEqual(body["push"], {"enabled": False})
         self.assertFalse(body["consent"]["needs_acceptance"])
 

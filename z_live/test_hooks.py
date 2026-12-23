@@ -67,7 +67,7 @@ class TeamChatHookTests(_Case):
         self.assertTrue(new[self.o]["line"]["system"])
         self.assertTrue(new[self.k]["line"]["body"].startswith("Ananya made the group"))  # the member wording
 
-    def test_an_owner_post_echoes_client_ref_in_the_answer_and_the_event_and_never_stores_it(self) -> None:
+    def test_an_owner_post_echoes_client_ref_in_the_answer_and_the_event(self) -> None:
         self.clear()
         self.as_owner()
         r = self.api.post(f"/api/chat/groups/{self.group.pk}/messages/", {"body": "hello", "client_ref": "c-17"},
@@ -78,7 +78,8 @@ class TeamChatHookTests(_Case):
         self.assertEqual(set(rows), {self.o, self.k, self.p})
         for data in rows.values():
             self.assertEqual((data["client_ref"], data["kind"], data["line"]["id"]), ("c-17", "group", r.json()["id"]))
-        self.assertNotIn("client_ref", {f.name for f in ChatMessage._meta.get_fields()})
+        # v2.0 (core C49): now stored, so a repeat within 10 minutes answers the same line (z_chat test_v20_via).
+        self.assertEqual(ChatMessage.objects.get(pk=r.json()["id"]).client_ref, "c-17")
         # Without one, the answer has no key (older clients) and the event says null.
         self.clear()
         r = self.api.post(f"/api/chat/groups/{self.group.pk}/messages/", {"body": "again"}, format="json")
@@ -348,7 +349,8 @@ class AdminChatHookTests(_Case):
             self.assertEqual((data["member_id"], data["client_ref"], data["message"]["id"]),
                              (self.c.member.pk, "n-9", r.json()["id"]))
         self.assertEqual(len(self.rows()), 2)  # one row per subject, nothing else
-        self.assertNotIn("client_ref", {f.name for f in Message._meta.get_fields()})
+        # v2.0 (core C49): now stored, so a repeat within 10 minutes answers the same line (z_chat test_v20_via).
+        self.assertEqual(Message.objects.get(pk=r.json()["id"]).client_ref, "n-9")
 
     def test_an_email_only_note_stays_with_the_owner(self) -> None:
         r = self.send(body="By mail", channel="email")

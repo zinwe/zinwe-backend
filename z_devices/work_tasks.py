@@ -1106,7 +1106,7 @@ def chat_lines(task: Task, after_id: int | None = None, limit: int = 200) -> lis
 
 
 @transaction.atomic
-def post_task_chat(task: Task, body: str, member: Member | None) -> Message:
+def post_task_chat(task: Task, body: str, member: Member | None, via: str = "") -> Message:
     """A line in the task's chat: by a member (member=them, sender=member) or the owner (member=first person)."""
     body = (body or "").strip()[:CHAT_LINE_MAX]
     if not body:
@@ -1116,7 +1116,7 @@ def post_task_chat(task: Task, body: str, member: Member | None) -> Message:
         owner_id=task.owner_id, member=member if mine else task.member,
         sender=Message.Sender.MEMBER if mine else Message.Sender.OWNER, channel=Message.Channel.CHAT,
         kind=Message.Kind.CHAT, body=body, severity=Message.Severity.INFO,
-        read_by_owner=not mine, read_by_member=mine, about_task=task,
+        read_by_owner=not mine, read_by_member=mine, about_task=task, via=via,
     )
     chat_changed(task.pk)
     # v1.7 (D7, DECISIONS L7): the line goes out live as a task thread line AND an admin chat line, in this transaction.

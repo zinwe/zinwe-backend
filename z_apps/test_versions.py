@@ -180,7 +180,8 @@ class PublicVersionTests(TestCase):
         r = self.ask("?app=zinwe&platform=android&version=1.0.0")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json(), {"app": "zinwe", "platform": "android", "min_version": "", "latest_version": "",
-                                    "update": "none", "store_url": "", "message": "", "tasks_lww": True})
+                                    "update": "none", "store_url": "", "message": "", "tasks_lww": True,
+                                    "chat_client_ref_dedupe": True})
         self.assertEqual(r["Cache-Control"], "public, max-age=60")
 
     def test_required_suggested_none_and_unreadable(self) -> None:

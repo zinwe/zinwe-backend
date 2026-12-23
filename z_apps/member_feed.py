@@ -149,7 +149,8 @@ def task_changed(task: Any, reason: str, actor: Any, added: Iterable[int] | None
     given = reason in OWNER_TASK_REASONS
     rings = given and getattr(task, "priority", "") == "high"
     to_members(task.owner_id, ids, Item("task", f"taskev-{task.pk}-{getattr(task, 'rev', 0)}", title,
-                                        short(task.title), f"/tasks/{task.pk}", f"task-{task.pk}", rings=rings))
+                                        short(task.title), f"/tasks/{task.pk}", f"task-{task.pk}", rings=rings,
+                                        ring_kind="task_high" if rings else ""))
 
 
 def _added(task: Any, reason: str) -> list[int]:
@@ -198,15 +199,17 @@ def alert_items(owner_id: int, event_ids: Iterable[int]) -> Iterator[tuple[int, 
     if owner is None:
         return
     rows = (DeviceEvent.objects.filter(pk__in=list(event_ids), device__owner_id=owner_id, severity="critical",
-                                       device__member__isnull=False)
+                                       device__member__isnull=False, device__is_revoked=False)
             .exclude(_locked_kinds("type", entitlements_for(owner))).exclude(confirmation_q())
             .select_related("device").order_by("received_at"))
     for event in rows:
-        # Quiet inside quiet hours: the member's ring default is `["task_high"]` (V10 makes `alert` an opt-in).
+        if event.device.consent_state == event.device.CONSENT_DECLINED:
+            continue  # nothing is collected on a PC whose member declined (as W1 `alerts`)
+        # Inside quiet hours it rings only when the member put `alert` in `quiet.ring` (V10; default `["task_high"]`).
         yield event.device.member_id, Item(
             "alert", f"alert-{event.pk}", f"Critical alert on {event.device.hostname}",
             short(build_title(event.type, event.data, event.device.hostname)), "/work/alerts",
-            f"alert-{event.pk}")
+            f"alert-{event.pk}", ring_kind="alert")
 
 
 # --- due reminders (core §5.6) ------------------------------------------------------------------------------------------

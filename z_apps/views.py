@@ -227,6 +227,7 @@ class MeView(MemberView):
     def get(self, request: Request) -> Response:
         session = self.session
         owner = session.owner
+        work = entitlements.entitlements_for(owner).has(entitlements.WORK_TIME)
         return Response({
             "member": services.member_json(session.member, request),
             "company": services.company_json(owner),
@@ -237,7 +238,9 @@ class MeView(MemberView):
             "consent": consent.consent_json(session),
             # core §4.3 (R4: no member-token files before Drive, "drive" once it is connected, C47 A2; W1 is v2.0).
             "files_send": services.files_send(owner),
-            "work_tab": {"enabled": False, "alerts": False, "ask": False},
+            # v2.0 V5 / V6 (APP-06): the Work tab (W1, critical alerts of their own PC per L40, the W2 ask) is on
+            # when the plan has work hours.
+            "work_tab": {"enabled": work, "alerts": work, "ask": work},
         })
 
 

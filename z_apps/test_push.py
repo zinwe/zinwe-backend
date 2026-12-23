@@ -114,7 +114,8 @@ class RegisterTests(_Case):
                           "1.7.0", "en-IN"))
         self.assertEqual(body["settings"], {"enabled": True,
                                             "kinds": {"chat": True, "task": True, "approval": True, "alert": True},
-                                            "quiet": {"mode": "work_hours", "start": "20:00", "end": "08:00"},
+                                            "quiet": {"mode": "work_hours", "start": "20:00", "end": "08:00",
+                                                      "ring": ["task_high"]},
                                             "preview": True})
 
     def test_an_owner_phone_is_bound_to_the_owner(self) -> None:
@@ -196,7 +197,8 @@ class SettingsTests(_Case):
         self.assertEqual(r.status_code, 200, r.content)
         self.assertEqual(r.json(), {"enabled": True,
                                     "kinds": {"chat": False, "task": True, "approval": True, "alert": False},
-                                    "quiet": {"mode": "custom", "start": "22:00", "end": "07:00"}, "preview": False})
+                                    "quiet": {"mode": "custom", "start": "22:00", "end": "07:00",
+                                              "ring": ["task_high"]}, "preview": False})
         self.assertEqual(api.get(SETTINGS).json(), r.json())
         row = PushPrefs.objects.get()
         self.assertEqual((row.member, row.owner), (self.karan, None))
@@ -214,7 +216,7 @@ class SettingsTests(_Case):
         api = self.api(f"Token {self.c.owner_token}", BIZ)
         self.assertEqual(api.get(SETTINGS).json(), {
             "enabled": True, "kinds": {"chat": True, "task": True, "approval": True, "alert": True},
-            "quiet": {"mode": "off", "start": "20:00", "end": "08:00"}, "preview": True})
+            "quiet": {"mode": "off", "start": "20:00", "end": "08:00", "ring": ["alert"]}, "preview": True})
         r = api.patch(SETTINGS, {"kinds": {"chat": False, "alert": False}, "quiet": {"mode": "work_hours"}},
                       format="json")
         self.assertEqual((r.json()["kinds"]["chat"], r.json()["kinds"]["alert"], r.json()["quiet"]["mode"]),

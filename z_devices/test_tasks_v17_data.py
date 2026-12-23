@@ -65,6 +65,17 @@ class MigrationCTests(CommitTestCase):
         executor.loader.build_graph()
         executor.migrate(targets)
 
+    def model(self, name: str, targets: list[tuple[str, str]] | None = None) -> Any:
+        """The z_devices model as the schema is at `targets` (default C; 0034 has the same schema). Later migrations
+        add columns to Task / Message (v2.0 0037: `via`, `client_ref`, `source_app`), so those rows are written and
+        read here with the historical models, never today's (which would name columns 0034 doesn't have)."""
+        executor = MigrationExecutor(connection)
+        executor.loader.build_graph()
+        return executor.loader.project_state(targets or self.C).apps.get_model("z_devices", name)
+
+    def personal(self) -> Any:
+        return self.model("Task").objects.filter(kind="personal")
+
     def tearDown(self) -> None:
         executor = MigrationExecutor(connection)
         executor.loader.build_graph()
@@ -73,7 +84,8 @@ class MigrationCTests(CommitTestCase):
 
     def test_forward_moves_every_todo_and_back_removes_them(self) -> None:
         self.migrate(self.START)
-        # 0035 changes no schema, so rows are written with today's models; the migration reads them historically.
+        # 0035 changes no schema: rows of tables no later migration changes are written with today's models; Task
+        # and Message (v2.0 columns) go through the historical models (`model`).
         owner = User.objects.create_user("owner@acme.in", "pw-12345678")
         asha = Member.objects.create(owner=owner, name="Asha Rao", email="asha@acme.in")
         ben = Member.objects.create(owner=owner, name="Ben", email="ben@acme.in")
@@ -85,17 +97,18 @@ class MigrationCTests(CommitTestCase):
         gone_at = made + timedelta(hours=3)
         gone = row(ben, "cccccccc33333333", "", gone_at, deleted_at=gone_at)
         MemberTodo.objects.filter(pk=live.pk).update(created_at=made)
-        line = Message.objects.create(owner=owner, member=asha, sender="owner", title="About: Call Karan",
-                                      about_todo=live)
+        HMessage, HTask = self.model("Message"), self.model("Task")
+        line = HMessage.objects.create(owner_id=owner.pk, member_id=asha.pk, sender="owner",
+                                       title="About: Call Karan", about_todo_id=live.pk)
         # Part 1: a task an older process wrote with due_at only.
-        old = Task.objects.create(owner=owner, member=asha, title="Old task", status="sent")
+        old = HTask.objects.create(owner_id=owner.pk, member_id=asha.pk, title="Old task", status="sent")
         due = timezone.make_aware(datetime(2026, 12, 10, 16, 30), task_due._zone())
-        Task.objects.filter(pk=old.pk).update(due_at=due, due_date=None, due_time=None)
+        HTask.objects.filter(pk=old.pk).update(due_at=due, due_date=None, due_time=None)
 
         self.migrate(self.C)
 
-        self.assertEqual(personal().count(), 3)
-        moved = {r.client_id: r.moved_to for r in MemberTodo.objects.select_related("moved_to")}
+        self.assertEqual(self.personal().count(), 3)
+        moved = {r.client_id: r.moved_to for r in self.model("MemberTodo").objects.select_related("moved_to")}
         call, invoice, deleted = moved["aaaaaaaa11111111"], moved["bbbbbbbb22222222"], moved["cccccccc33333333"]
         for task in (call, invoice, deleted):
             self.assertEqual((task.kind, task.visibility, task.created_by, task.created_via),
@@ -118,14 +131,14 @@ class MigrationCTests(CommitTestCase):
 
         self.migrate(self.START)  # reverse: the personal tasks it made go, the links are cleared
 
-        self.assertEqual(personal().count(), 0)
+        self.assertEqual(self.personal().count(), 0)
         self.assertFalse(MemberTodo.objects.filter(moved_to__isnull=False).exists())
         line.refresh_from_db()
         self.assertEqual((line.about_task_id, line.about_todo_id), (None, live.pk))
-        self.assertTrue(Task.objects.filter(pk=old.pk).exists())
+        self.assertTrue(HTask.objects.filter(pk=old.pk).exists())
 
         self.migrate(self.C)  # and forward again: the same three
-        self.assertEqual(personal().count(), 3)
+        self.assertEqual(self.personal().count(), 3)
         del done, gone
 
     def test_forward_merges_into_a_task_with_the_same_client_id(self) -> None:
@@ -133,13 +146,13 @@ class MigrationCTests(CommitTestCase):
         self.migrate(self.START)
         owner = User.objects.create_user("owner@acme.in", "pw-12345678")
         asha = Member.objects.create(owner=owner, name="Asha Rao", email="asha@acme.in")
-        mine = Task.objects.create(owner=owner, member=asha, title="Made on the new process", status="todo",
-                                   kind="personal", visibility="private", created_by="member", client_id=CLIENT_ID,
-                                   client_updated_at=stamp(-60))
-        TaskPerson.objects.create(task=mine, member=asha)
+        mine = self.model("Task").objects.create(
+            owner_id=owner.pk, member_id=asha.pk, title="Made on the new process", status="todo", kind="personal",
+            visibility="private", created_by="member", client_id=CLIENT_ID, client_updated_at=stamp(-60))
+        TaskPerson.objects.create(task_id=mine.pk, member=asha)
         todo = row(asha, CLIENT_ID, "Newer from the old process", stamp(-5))
         self.migrate(self.C)
-        self.assertEqual(personal().count(), 1)
+        self.assertEqual(self.personal().count(), 1)
         mine.refresh_from_db()
         self.assertEqual((mine.title, mine.visibility, mine.client_updated_at),
                          ("Newer from the old process", "private", todo.updated_at))
@@ -153,14 +166,15 @@ class MigrationCTests(CommitTestCase):
         asha = Member.objects.create(owner=owner, name="Asha Rao", email="asha@acme.in")
         row(asha, "aaaaaaaa11111111", "Call Karan", stamp(-30))
         self.migrate(self.C)
-        task = personal().get()
-        Task.objects.filter(pk=task.pk).update(title="Edited on the phone", client_updated_at=stamp(-1))
+        task = self.personal().get()
+        self.model("Task").objects.filter(pk=task.pk).update(title="Edited on the phone",
+                                                             client_updated_at=stamp(-1))
         with self.assertRaises(FrozenUnmoveRefused):  # 0035 runs its frozen copy (L61)
             self.migrate(self.START)
-        self.assertEqual(personal().get().title, "Edited on the phone")  # nothing deleted
+        self.assertEqual(self.personal().get().title, "Edited on the phone")  # nothing deleted
         with mock.patch.dict(os.environ, {"ZINWE_UNMOVE_FORCE": "1"}):
             self.migrate(self.START)
-        self.assertEqual(personal().count(), 0)
+        self.assertEqual(self.personal().count(), 0)
 
 
 # --- move_todos(): the post-switch run and its idempotency ---------------------------------------------------------

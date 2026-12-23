@@ -63,6 +63,7 @@ ORDERS = ("newest", "due", "updated")
 SCOPES = ("all", "assigned", "personal")
 STATUSES = ("open", "done", "all")
 SOURCE_KINDS = ("chat_line", "admin_line", "page", "voice", "share", "note")  # `note`: v1.9 BD9
+SHARE_APPS = ("", "whatsapp", "gallery", "files", "other")  # v2.0 V8: `source.app` of a share ("" = not said)
 # Done for the viewer (contract 6.1 rule 1). A member also counts their own `done_at` on a team task.
 OWNER_DONE = (S.APPROVED, S.CANCELLED, S.DONE)
 MEMBER_DONE = (S.REVIEW, S.APPROVED, S.CANCELLED, S.DONE)
@@ -538,7 +539,14 @@ def _check_source(actor: Actor, source: Any) -> dict[str, Any]:
             raise TaskRefused("That note wasn't found.", field="source")
     elif kind == "page" and not url:
         raise TaskRefused("Give the page's link.", field="source")
-    return {"source_kind": kind, "source_id": line_id if isinstance(line_id, int) else None, "source_url": url}
+    app = ""
+    if kind == "share":
+        # v2.0 WA-01 (specs/v20.md V8, tasks §6.5): which app shared it, a label only (never the sender or the chat).
+        app = str(source.get("app") or "")
+        if app not in SHARE_APPS:
+            raise TaskRefused("Pick whatsapp, gallery, files or other.", field="source")
+    return {"source_kind": kind, "source_id": line_id if isinstance(line_id, int) else None, "source_url": url,
+            "source_app": app}
 
 
 def _can_see_note(actor: Actor, note_id: int) -> bool:
@@ -1287,6 +1295,12 @@ def _attach(actor: Actor, task: Task, file_id: Any, *, new: bool = False, ref: b
     if files.is_risky(f.name) or f.kind not in FILE_KINDS:
         raise TaskRefused(FILE_TYPE_REFUSED, field=field)
     locked = Task.objects.select_for_update().get(pk=task.pk)
+    if not ref and not new and f.store == files.STORE_DRIVE and locked.kind == K.PERSONAL \
+            and locked.visibility == V.PRIVATE:
+        # DECISIONS L85(4) (as z_notes.media._still_drive_ok): registration chose Drive while the owner could read the
+        # task; it went private before the attach, so a new Drive upload must not land on it. Registering again now
+        # answers `files_need_pc`; a `file_ref` copy is the allowed way onto a private task (L69(a)).
+        raise files.FileBindError(files.WRONG_TARGET, field="file_id", code="wrong_target", status=400)
     from z_chat.models import ChatFile
 
     now = timezone.now()
@@ -1730,7 +1744,10 @@ def due_json(task: Task) -> dict[str, str | None] | None:
 def source_json(task: Task) -> dict[str, Any] | None:
     if not task.source_kind:
         return None
-    return {"kind": task.source_kind, "id": task.source_id, "url": task.source_url}
+    out = {"kind": task.source_kind, "id": task.source_id, "url": task.source_url}
+    if task.source_kind == "share":
+        out["app"] = task.source_app or ""  # v2.0 V8 (additive, share only)
+    return out
 
 
 

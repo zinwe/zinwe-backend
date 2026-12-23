@@ -24,9 +24,10 @@ an inactive company account; an inactive member. Pacing: per recipient and conve
 per 10 s, per process.
 
 Quiet hours (§5.3, L40): delivered at once on the silent `quiet` channel, never held back. Only "Needs you" rings
-inside quiet hours, at the v2.0 `quiet.ring` defaults (specs/v20.md V10): critical PC alerts for owners (`["alert"]`)
-and, for members, a high-priority task the owner gives them (`["task_high"]`: created, reassigned or people added to
-it). A member's critical alert and a due reminder are quiet inside quiet hours until V10 adds the switch.
+inside quiet hours, by `quiet.ring` (specs/v20.md V10): the kinds that still ring. Owners: `alert` (critical PC
+alerts, always on and read-only) and optional `approval`; default `["alert"]`. Members: `task_high` (a high-priority
+task the owner gives them: created, reassigned or people added to it) and optional `alert` (a critical alert on their
+own PC); default `["task_high"]`. A due reminder is always quiet inside quiet hours.
 `preview: false` blanks the text, the title too where it carries a task name or a message subject (§5.4); "Show the
 message" is on by default (L40). `data.cursor` = the newest live event id when the push is sent, so the app can catch
 up on open (§5.4).
@@ -63,6 +64,12 @@ MAX_AT_ONCE = 5                      # owner items from one batch, then one summ
 MAX_OWNER_DEVICES = 10
 BLANK = {"chat": "New message", "task": "Task updated", "approval": "New request", "alert": "New alert"}
 BLANK_MEMBER_APPROVAL = "Your request was answered"
+# v2.0 V10: what may ring inside quiet hours, per actor, and the defaults (null `PushPrefs.quiet_ring`).
+OWNER_RING = ("alert", "approval")
+MEMBER_RING = ("task_high", "alert")
+OWNER_RING_DEFAULT = ["alert"]
+OWNER_RING_FIXED = "alert"  # core §5.3: critical owner alerts always ring; read-only in the list
+MEMBER_RING_DEFAULT = ["task_high"]
 
 sends = SendQueue("phone-push", workers=MAX_THREADS, maxsize=MAX_WAITING, logger="zinwe.apps.push")
 _pace_lock = threading.Lock()
@@ -86,7 +93,8 @@ class Item:
     body: str
     link: str
     tag: str                         # one notification per conversation / task (collapse key, pacing key)
-    rings: bool = False              # rings inside quiet hours ("Needs you", L40)
+    rings: bool = False              # rings inside quiet hours ("Needs you", L40) when no `ring` list is given
+    ring_kind: str = ""              # v2.0 V10: the `quiet.ring` value that lets this item ring ("" = never)
     approval: dict[str, Any] | None = None  # owner approval: data-only with actions (core §5.5)
     blank: str = ""                  # the body when `preview` is off (default: BLANK[kind])
     blank_title: str = ""            # the title when `preview` is off (default: the title, which then carries no text)
@@ -97,10 +105,18 @@ def short(text: str, limit: int = 140) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def rings_now(item: Item, ring: Iterable[str] | None) -> bool:
+    """Does this item ring inside quiet hours? By the recipient's `quiet.ring` list (V10); without one, `item.rings`."""
+    if ring is None or not item.ring_kind:
+        return item.rings
+    return item.ring_kind in set(ring)
+
+
 def fcm_message(token: str, subject: str, item: Item, *, quiet: bool, preview: bool,
-                cursor: str = "0") -> dict[str, Any]:
-    """The FCM HTTP v1 `message` (core §5.4, §5.5). `cursor` = the live event id the app catches up to on open."""
-    channel = "quiet" if quiet and not item.rings else item.kind
+                cursor: str = "0", ring: Iterable[str] | None = None) -> dict[str, Any]:
+    """The FCM HTTP v1 `message` (core §5.4, §5.5). `cursor` = the live event id the app catches up to on open;
+    `ring` = the recipient's `quiet.ring` kinds (V10)."""
+    channel = "quiet" if quiet and not rings_now(item, ring) else item.kind
     body = item.body if preview else (item.blank or BLANK.get(item.kind, "Open Zinwe"))
     title = item.title if preview else (item.blank_title or item.title)
     priority = "normal" if channel == "quiet" else "high"
@@ -130,10 +146,22 @@ class Prefs:
     quiet_start: str
     quiet_end: str
     preview: bool
+    ring: list[str] = field(default_factory=list)
 
 
 def _member_defaults() -> Prefs:
-    return Prefs({k: True for k in MEMBER_KINDS}, "work_hours", "20:00", "08:00", True)
+    return Prefs({k: True for k in MEMBER_KINDS}, "work_hours", "20:00", "08:00", True, list(MEMBER_RING_DEFAULT))
+
+
+def member_ring(stored: Any) -> list[str]:
+    if stored is None:
+        return list(MEMBER_RING_DEFAULT)
+    return [k for k in MEMBER_RING if k in set(stored or [])]
+
+
+def owner_ring(stored: Any) -> list[str]:
+    kinds = set(OWNER_RING_DEFAULT if stored is None else (stored or [])) | {OWNER_RING_FIXED}
+    return [k for k in OWNER_RING if k in kinds]
 
 
 def member_prefs(member_id: int) -> Prefs:
@@ -145,6 +173,7 @@ def member_prefs(member_id: int) -> Prefs:
         out.kinds.update({k: bool(v) for k, v in (row.kinds or {}).items() if k in MEMBER_KINDS})
         out.quiet_mode, out.quiet_start, out.quiet_end, out.preview = (row.quiet_mode, row.quiet_start, row.quiet_end,
                                                                        row.preview)
+        out.ring = member_ring(row.quiet_ring)
     return out
 
 
@@ -160,15 +189,16 @@ def owner_prefs(owner: Any) -> Prefs:
              "alert": feed.alerts != NotificationPrefs.AlertLevel.OFF}
     row = PushPrefs.objects.filter(owner=owner, member__isnull=True).first()
     if row is None:
-        return Prefs(kinds, "off", "20:00", "08:00", True)
-    return Prefs(kinds, row.quiet_mode, row.quiet_start, row.quiet_end, row.preview)
+        return Prefs(kinds, "off", "20:00", "08:00", True, owner_ring(None))
+    return Prefs(kinds, row.quiet_mode, row.quiet_start, row.quiet_end, row.preview, owner_ring(row.quiet_ring))
 
 
 def settings_json(prefs: Prefs) -> dict[str, Any]:
     return {
         "enabled": enabled(),
         "kinds": {k: bool(prefs.kinds.get(k, False)) for k in KINDS},
-        "quiet": {"mode": prefs.quiet_mode, "start": prefs.quiet_start, "end": prefs.quiet_end},
+        "quiet": {"mode": prefs.quiet_mode, "start": prefs.quiet_start, "end": prefs.quiet_end,
+                  "ring": list(prefs.ring)},
         "preview": prefs.preview,
     }
 
@@ -179,6 +209,8 @@ def save_member_prefs(member: Any, changes: dict[str, Any]) -> Prefs:
     with transaction.atomic():
         row, _ = PushPrefs.objects.select_for_update().get_or_create(member=member, defaults={"owner": None})
         _apply(row, changes)
+        if "ring" in (changes.get("quiet") or {}):
+            row.quiet_ring = member_ring(changes["quiet"]["ring"])
         if "kinds" in changes:
             row.kinds = {**(row.kinds or {}), **{k: bool(v) for k, v in changes["kinds"].items()}}
         row.updated_at = timezone.now()
@@ -208,6 +240,8 @@ def save_owner_prefs(owner: Any, changes: dict[str, Any]) -> Prefs:
             row, _ = PushPrefs.objects.select_for_update().get_or_create(
                 owner=owner, member__isnull=True, defaults={"quiet_mode": "off"})
             _apply(row, changes)
+            if "ring" in (changes.get("quiet") or {}):
+                row.quiet_ring = owner_ring(changes["quiet"]["ring"])
             row.updated_at = timezone.now()
             row.save()
     return owner_prefs(owner)
@@ -500,7 +534,7 @@ def _send_members(owner_id: int, member_ids: list[int], item: Item) -> int:
         quiet = is_quiet(prefs, owner, member)
         for device in devices:
             message = fcm_message(device.fcm_token, f"m{member.pk}", item, quiet=quiet, preview=prefs.preview,
-                                  cursor=cursor)
+                                  cursor=cursor, ring=prefs.ring)
             sent += _deliver(device, message)
     return sent
 
@@ -537,7 +571,7 @@ def _send_owner(owner_id: int, kind: str, ids: list[int]) -> int:
             continue
         for device in devices:
             sent += _deliver(device, fcm_message(device.fcm_token, subject, item, quiet=quiet, preview=prefs.preview,
-                                                 cursor=cursor))
+                                                 cursor=cursor, ring=prefs.ring))
     return sent
 
 
@@ -546,18 +580,21 @@ def owner_item(row: dict[str, Any]) -> Item:
     from z_devices.models import WorkLog
 
     kind, item_id = row["kind"], row["id"]
-    tag, approval, rings = item_id, None, False
+    tag, approval, rings, ring_kind = item_id, None, False, ""
     if kind == "chat":
         member = row.get("link", "").partition("member=")[2]
         tag = f"chat-admin-{member}" if member else item_id
     elif kind == "alert":
         rings = row.get("severity") == "critical"  # core §5.3: critical owner alerts ignore quiet hours
+        ring_kind = "alert" if rings else ""
     elif kind == "approval":
         log_id = int(item_id.split("-", 1)[1])
         state = WorkLog.objects.filter(pk=log_id).values_list("state", flat=True).first()
         approval = {"type": "logout" if state == WorkLog.State.ENDED else "break", "id": log_id,
                     "actions": ["approve", "decline"]}
-    return Item(kind, item_id, row["title"], row["body"], row["link"], tag, rings=rings, approval=approval)
+        ring_kind = "approval"  # V10: rings inside quiet hours when the owner chose "Requests are urgent"
+    return Item(kind, item_id, row["title"], row["body"], row["link"], tag, rings=rings, approval=approval,
+                ring_kind=ring_kind)
 
 
 def _paced_alerts(owner_id: int, items: list[dict[str, Any]]) -> list[dict[str, Any]]:

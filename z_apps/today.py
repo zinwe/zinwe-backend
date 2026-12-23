@@ -188,7 +188,21 @@ def member_today(session: Any, request: Any = None) -> dict[str, Any]:
         "tasks": _member_tasks(member, ent, now, today),
         "chats": _member_chats(member, owner, ent, now),
         "files_send": services.files_send(owner, one["drive_state"]),
+        "work": _member_work(device, ent, now, start),
     }
+
+
+def _member_work(device: Device | None, ent: Entitlements, now: datetime, start: datetime) -> dict[str, Any] | None:
+    """v2.0 V1 `work` (specs/v20.md §2 V1): the Work tab's headline from the same numbers as W1 (`live_work_seconds`
+    on the PC that owns today, never a revoked one); null without the work hours module. No query of its own."""
+    if not ent.has(plan.WORK_TIME):
+        return None
+    if device is None:
+        return {"pc_linked": False, "pc_online": None, "state": None, "since": None, "worked_seconds": None,
+                "break_seconds": None}
+    state, since, worked, on_break = _pc_work(device, start, now)
+    return {"pc_linked": True, "pc_online": device.is_online, "state": state, "since": _iso(since),
+            "worked_seconds": worked, "break_seconds": on_break}
 
 
 def _company_name(owner: User, name: str | None) -> str:
@@ -258,7 +272,7 @@ def _member_tasks(member: Member, ent: Entitlements, now: datetime, today: date)
     from z_devices import task_service
     from z_devices.task_due import due_of
 
-    empty = {"open": 0, "due_today": 0, "late": 0, "waiting_ok": 0, "top": []}
+    empty = {"open": 0, "due_today": 0, "late": 0, "waiting_ok": 0, "personal_open": 0, "top": []}
     if not ent.has(plan.TEAM_CHAT):  # member-api §2.5: no team tasks on the plan -> nothing to list
         return empty
     actor = task_service.Actor.for_member(member)
@@ -275,12 +289,16 @@ def _member_tasks(member: Member, ent: Entitlements, now: datetime, today: date)
     for r, due in list(zip(open_rows, dues))[:TOP_TASKS]:
         top.append({"id": r["pk"], "rev": r["rev"], "kind": r["kind"], "visibility": r["visibility"],
                     "title": r["title"], "due": due, "priority": r["priority"], "status": r["status"],
-                    "from": "owner" if r["kind"] == Task.Kind.ASSIGNED else "self"})
+                    "from": "owner" if r["kind"] == Task.Kind.ASSIGNED else "self",
+                    # v2.0 V1: open with its due time before now (the `late` count's rule).
+                    "late": r["due_at"] is not None and r["due_at"] < now})
     return {
         "open": len(open_rows),
         "due_today": sum(1 for due in dues if due is not None and due["date"] == today.isoformat()),
         "late": sum(1 for r in open_rows if r["due_at"] is not None and r["due_at"] < now),
         "waiting_ok": sum(1 for r in rows if r["kind"] == Task.Kind.ASSIGNED and r["status"] == Task.Status.REVIEW),
+        # v2.0 V1: their own personal tasks that are open.
+        "personal_open": sum(1 for r in open_rows if r["kind"] == Task.Kind.PERSONAL),
         "top": top,
     }
 
@@ -391,7 +409,14 @@ def owner_today(owner: User, request: Any = None) -> dict[str, Any]:
     work = ent.has(plan.WORK_TIME)
     team_chat = ent.has(plan.TEAM_CHAT)
 
-    members_qs = Member.objects.filter(owner=owner, is_active=True).order_by("name", "id")
+    from .models import IDLE_DAYS, MemberAppAccess, MemberSession
+
+    # v2.0 V2 (`on_app`, `app_adoption`): a live Android session (not revoked, not idle) and the owner's app access
+    # switch, read with the members (no query of their own).
+    members_qs = Member.objects.filter(owner=owner, is_active=True).order_by("name", "id").annotate(
+        on_app=Exists(MemberSession.objects.filter(member=OuterRef("pk"), revoked_at__isnull=True, platform="android",
+                                                   last_used_at__gte=now - timedelta(days=IDLE_DAYS))),
+        app_off=Exists(MemberAppAccess.objects.filter(member=OuterRef("pk"), enabled=False)))
     if work:  # a full day's approved leave today, read with the member (one query)
         members_qs = members_qs.annotate(on_leave=Exists(Leave.objects.filter(
             member=OuterRef("pk"), date=today, status=Leave.Status.APPROVED, half=False)))
@@ -427,6 +452,7 @@ def owner_today(owner: User, request: Any = None) -> dict[str, Any]:
             "since": _iso(since) if work and shown in ("working", "on_break", "logged_out") else None,
             "waiting_ok": (m.pk in waiting) if work else None,
             "worked_seconds": worked if work else None,
+            "on_app": bool(m.on_app) and not m.app_off,  # v2.0 V2
         }
         team.append(((0 if m.pk in waiting else 1, STATE_ORDER[shown], m.name.lower(), m.pk), row))
     team.sort(key=lambda t: t[0])
@@ -453,6 +479,9 @@ def owner_today(owner: User, request: Any = None) -> dict[str, Any]:
         "alerts": alerts,
         "team": [row for _key, row in team[:TEAM_MAX]],
         "team_more": max(0, len(team) - TEAM_MAX),
+        # v2.0 V2 (PLAN-04 "4 of 9 members are on the app"): members with app access on, and how many are on the app.
+        "app_adoption": {"on_app": sum(1 for m in members if m.on_app and not m.app_off),
+                         "members": sum(1 for m in members if not m.app_off)},
     }
 
 

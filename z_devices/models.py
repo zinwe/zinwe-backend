@@ -382,10 +382,19 @@ class Message(models.Model):
     # v1.7 (DECISIONS L10, core 3.7): when the line's text was last edited (null = never), so a client can tell which
     # copy of a line is newer (REST vs live event). Set by the edit paths (be-core K5).
     edited_at = models.DateTimeField(null=True, blank=True)
+    # v2.0 WA-01 (specs/v20.md V8, core §3.7 G4): "from WhatsApp" label; only a label, nothing about WhatsApp is kept.
+    via = models.CharField(max_length=12, blank=True, default="", db_default="")
+    # v2.0 (core C49, specs/v20.md V8): the sender's own id for its optimistic bubble, so a retry within 10 minutes
+    # answers the line already made. Never shown to anyone but the sender (echoed on its POST answer only).
+    client_ref = models.CharField(max_length=64, null=True, blank=True)
 
     class Meta:
         ordering = ["-created_at", "-id"]
-        indexes = [models.Index(fields=["member", "-created_at"])]
+        indexes = [
+            models.Index(fields=["member", "-created_at"]),
+            models.Index(fields=["member", "client_ref"], name="msg_member_client_ref",
+                         condition=models.Q(client_ref__isnull=False)),
+        ]
 
     def __str__(self) -> str:
         return f"{self.title} -> {self.member} ({self.severity})"
@@ -530,6 +539,8 @@ class Task(models.Model):
     )
     source_id = models.BigIntegerField(null=True, blank=True)
     source_url = models.URLField(max_length=2000, blank=True, default="", db_default="")
+    # v2.0 (specs/v20.md V8, tasks §6.5 LN6): `source.app` of a task made from a share ("whatsapp", "gallery", ...).
+    source_app = models.CharField(max_length=12, blank=True, default="", db_default="")
     # Create idempotency (same client_id from the same creator = the same task); personal tasks keep the Windows to-do
     # id here. Unique per (member, client_id) when set.
     client_id = models.CharField(max_length=64, null=True, blank=True)
@@ -899,6 +910,45 @@ class WorkLog(models.Model):
 
     def __str__(self) -> str:
         return f"{self.member or self.device}: {self.state} @ {self.at:%Y-%m-%d %H:%M}"
+
+
+class WorkAsk(models.Model):
+    """
+    v2.0 APP-06 (member-api W2, §4.2, Q-M3 A): a member asked from the phone for a break or a log-out. The ask goes to
+    the PC that owns the day, which switches state on its next heartbeat (or at once over the live channel) and logs
+    the `WorkLog` as today, so approvals and totals never learn about phones. A pending ask older than 10 minutes is
+    `expired` (agents older than 2.0 ignore `work_ask`).
+    """
+
+    class Kind(models.TextChoices):
+        BREAK = "break", "Break"
+        LOGOUT = "logout", "Log out"
+
+    class State(models.TextChoices):
+        PENDING = "pending", "Waiting for the PC"
+        APPLIED = "applied", "Done on the PC"
+        EXPIRED = "expired", "The PC didn't switch"
+        REFUSED = "refused", "Refused"
+
+    owner = models.ForeignKey("z_auth.User", on_delete=models.CASCADE, related_name="work_asks")
+    member = models.ForeignKey(Member, on_delete=models.CASCADE, related_name="work_asks")
+    # The phone / browser session that asked (z_apps.MemberSession id; no FK, so the two apps stay apart).
+    session_id = models.UUIDField(null=True, blank=True)
+    kind = models.CharField(max_length=8, choices=Kind.choices)
+    reason = models.CharField(max_length=120, blank=True, default="")
+    note = models.CharField(max_length=1000, blank=True, default="")
+    state = models.CharField(max_length=8, choices=State.choices, default=State.PENDING)
+    device = models.ForeignKey(Device, null=True, blank=True, on_delete=models.SET_NULL, related_name="work_asks")
+    created_at = models.DateTimeField(default=timezone.now)
+    applied_at = models.DateTimeField(null=True, blank=True)
+    work_log = models.ForeignKey(WorkLog, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        indexes = [models.Index(fields=["member", "state"])]
+
+    def __str__(self) -> str:
+        return f"{self.kind} ask by member {self.member_id} ({self.state})"
 
 
 def agent_release_upload_to(instance: "AgentRelease", filename: str) -> str:

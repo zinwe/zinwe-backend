@@ -61,6 +61,9 @@ class AppVersionView(APIView):
             # add / remove and DELETE (`?client_updated_at=`) on the same clock (wave 9 findings 1/8/10), so the
             # Windows app may drop its legacy to-do PUT and go PATCH-only.
             "tasks_lww": True,
+            # core C49 (v2.0 V8): a chat POST's `client_ref` is kept, and the same ref from the same sender within 10
+            # minutes answers 200 with the line already made, so a phone may resend an unsent bubble safely.
+            "chat_client_ref_dedupe": True,
         })
         response["Cache-Control"] = "public, max-age=60"
         return response

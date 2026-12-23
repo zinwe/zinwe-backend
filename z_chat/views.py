@@ -82,8 +82,8 @@ def no_file_and_ref(attrs: dict[str, Any]) -> dict[str, Any]:
 
 
 def client_ref_field() -> serializers.RegexField:
-    """v1.7 (core §3.7): the id the sender made for its optimistic bubble; echoed in the 201 answer and the live event,
-    never stored."""
+    """v1.7 (core §3.7): the id the sender made for its optimistic bubble; echoed in the POST answer and the live event.
+    v2.0 (core C49): stored, so the same ref from the same sender within 10 minutes answers the line already made."""
     return serializers.RegexField(r"^[A-Za-z0-9_.:-]{1,64}$", required=False, allow_null=True, default=None)
 
 
@@ -92,6 +92,18 @@ def with_client_ref(data: dict[str, Any], client_ref: str | None) -> dict[str, A
     if client_ref:
         data["client_ref"] = client_ref
     return data
+
+
+def via_field() -> serializers.ChoiceField:
+    """v2.0 WA-01 (specs/v20.md V8): the "from WhatsApp" label; old clients send nothing."""
+    return serializers.ChoiceField(choices=list(services.VIA_VALUES), required=False, default="",
+                                   error_messages={"invalid_choice": 'Use "whatsapp" or leave it out.'})
+
+
+def line_answer(data: dict[str, Any], line: Any, client_ref: str | None) -> Response:
+    """201 with the new line, or 200 with the line a repeated `client_ref` already made (core C49)."""
+    code = status.HTTP_200_OK if getattr(line, "repeat", False) else status.HTTP_201_CREATED
+    return Response(with_client_ref(data, client_ref), status=code)
 
 
 class LineInSerializer(FileOptionalMixin, serializers.Serializer):
@@ -108,6 +120,12 @@ class LineInSerializer(FileOptionalMixin, serializers.Serializer):
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         return no_file_and_ref(attrs)
 
+
+
+class OwnerLineInSerializer(LineInSerializer):
+    """The owner's group line (v2.0 V8): + `via`."""
+
+    via = via_field()
 
 class LineEditSerializer(serializers.Serializer):
     body = serializers.CharField(max_length=services.BODY_MAX, trim_whitespace=True)
@@ -187,18 +205,18 @@ class GroupMessagesView(_OwnerView):
 
     def post(self, request: Request, group_id: int) -> Response:
         group = self.group(request, group_id)
-        data = LineInSerializer(data=request.data)
+        data = OwnerLineInSerializer(data=request.data)
         data.is_valid(raise_exception=True)
         try:
             line = services.post(group, data.validated_data["body"], None, None, data.validated_data["reply_to"],
                                  file_id=data.validated_data["file_id"], client_ref=data.validated_data["client_ref"],
-                                 file_ref=data.validated_data["file_ref"])
+                                 file_ref=data.validated_data["file_ref"], via=data.validated_data["via"])
         except services.ChatRefused as exc:
             return _refused(exc)
         except files.FileRefused as exc:  # v1.8 attach rules: wrong_target / upload_not_done (files.bind)
             return _file_refused(exc)
-        return Response(with_client_ref(services.line_json(line, group, None, services.readers(group), request),
-                                        data.validated_data["client_ref"]), status=status.HTTP_201_CREATED)
+        return line_answer(services.line_json(line, group, None, services.readers(group), request), line,
+                           data.validated_data["client_ref"])
 
 
 def _line(group: Any, line_id: int) -> ChatMessage:
@@ -757,7 +775,7 @@ class DeviceMessagesView(_DeviceView):
 
     def post(self, request: Request, conversation_id: int) -> Response:
         member, conv, row = self.conv(request, conversation_id)
-        data = LineInSerializer(data=request.data)
+        data = LineInSerializer(data=request.data)  # the Windows routes take no `via` (specs/v20.md V8)
         data.is_valid(raise_exception=True)
         try:
             line = services.post(conv, data.validated_data["body"], member, row, data.validated_data["reply_to"],
@@ -767,8 +785,8 @@ class DeviceMessagesView(_DeviceView):
             return _refused(exc)
         except files.FileRefused as exc:  # v1.8 attach rules: wrong_target / upload_not_done (files.bind)
             return _file_refused(exc)
-        return Response(with_client_ref(services.line_json(line, conv, member, services.readers(conv), request),
-                                        data.validated_data["client_ref"]), status=status.HTTP_201_CREATED)
+        return line_answer(services.line_json(line, conv, member, services.readers(conv), request), line,
+                           data.validated_data["client_ref"])
 
 
 class DeviceMessageView(_DeviceView):
