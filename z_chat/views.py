@@ -409,6 +409,8 @@ def _register(request: Request, owner: Any, member: Any, device: Any, session: b
     kind = ChatFile.Kind.AUDIO if v["voice_note"] else files.kind_for(name, (v.get("mime") or "")[:100])
     if resolved.is_task and (files.is_risky(name) or kind not in FILE_KINDS):
         return Response({"name": [FILE_TYPE_REFUSED]}, status=status.HTTP_400_BAD_REQUEST)
+    if resolved.is_note and files.is_risky(name):  # v1.9 BD5b: the note route's own refusal, asked up front
+        return Response({"name": [targets.NOTE_RISKY]}, status=status.HTTP_400_BAD_REQUEST)
     decision = drive_rules.decide(owner, kind, v["size"], resolved.target, can_hold, bool(v["voice_note"]))
     if decision.refused:
         return Response(decision.refusal(), status=status.HTTP_403_FORBIDDEN)
@@ -884,11 +886,18 @@ class _MemberFilesView(MemberView):
     def member(self) -> Any:
         return self.session.member
 
-    def file(self, file_id: Any) -> Any:
-        """F3–F6: chats the member can see, their admin chat, their tasks and their own files; anything else 404."""
+    def file(self, file_id: Any, *, sender_ok: bool = False) -> Any:
+        """F3–F6: chats the member can see, their admin chat, their tasks and their own files; anything else 404.
+        `sender_ok` (F6 stop): the member's own file is reachable even when the read rules say no, e.g. a note
+        re-shared away from them (v1.9 BD5a review finding 9, same as the PC and owner routes). Downloads stay
+        audience-only."""
         self.require()
         row = files.find(file_id)
-        if row is None or not files.member_may_get(self.member, row):
+        if row is None:
+            raise Http404
+        if sender_ok and files.is_sender(row, None, self.member):
+            return row
+        if not files.member_may_get(self.member, row):
             raise Http404
         return row
 
@@ -936,7 +945,7 @@ class MemberFileStopView(_MemberFilesView):
     """F6 `POST /api/member/chat/files/<uuid>/stop/`: the member who shared it (from any of their devices)."""
 
     def post(self, request: Request, file_id: Any) -> Response:
-        row = self.file(file_id)
+        row = self.file(file_id, sender_ok=True)
         if not files.is_sender(row, None, self.member):
             raise Http404
         return Response(_json(request, files.stop(row), self.member, None, session=True))

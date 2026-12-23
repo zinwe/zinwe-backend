@@ -461,8 +461,10 @@ class ImportTests(_StorageCase):
                         format="json")
         self.assertEqual(r.status_code, 404)  # the owner never reaches a direct chat
         self.assertEqual(self.o.post(IMPORT, {"drive_file_ids": [good]}, format="json").status_code, 400)
-        r = self.o.post(IMPORT, {"drive_file_ids": [good], "target": {"kind": "note", "id": 1}}, format="json")
+        r = self.o.post(IMPORT, {"drive_file_ids": [good], "target": {"kind": "note"}}, format="json")
         self.assertEqual((r.status_code, list(r.json())), (400, ["target"]))
+        r = self.o.post(IMPORT, {"drive_file_ids": [good], "target": {"kind": "note", "id": 1}}, format="json")
+        self.assertEqual(r.status_code, 404)  # v1.9 BD5b: a real target; no such note for this owner
         task = Task.objects.create(owner=self.owner, member=self.c.member, kind="assigned", title="Fix")
         video = self.picked("clip.mp4", "video/mp4")
         r = self.o.post(IMPORT, {"drive_file_ids": [video], "target": {"kind": "task", "id": task.pk}},

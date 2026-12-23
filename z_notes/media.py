@@ -9,6 +9,14 @@ Files (§6): no new storage. A note's file is one of the caller's own unattached
 marked attached with `files.attach_to_note` (no line) and linked by `NoteFile` here. Holders are a PC (`d<id>`) or the
 owner's browser tab (`b<owner>.<browser>`); a member session, the extension and phones attach only when the company's
 upload path is Google Drive (`files_send = "drive"`, v1.8; BD5b) — else 403 `files_need_pc` (member-api R4).
+BD5b (the v1.8 Drive path): such a caller registers with `target {"kind": "note", "id"}` on its own file prefix
+(member F2 / owner `POST /api/chat/files/`), uploads to Drive (F8 session / done), then attaches the `file_id` here;
+`files.bind` checks the target and that a holder-less file is ready in Drive (400 `wrong_target`, 409
+`upload_not_done`). Or it sends `file_ref`: a ready Drive file it may already open becomes a copy row on this note
+(`files.copy_ref`, the From Drive picker; the only way onto a note the owner can't read, DR7 / L69(a)). A file ready in
+Drive has no 30-day end (DR10).
+Files need the team chat module and the owner's "allow files" switch, like every chat file (core C50, L82 be-notes
+(1)): 403 `plan_feature` / the sharing-off 403 here, at registration and on the download routes.
 Who may download a note's file is `audience(note)` only (`z_chat.files.owner_may_get` / `member_may_get` ask
 `access.file_access`). Removing a file unlinks it and stops sharing it; deleting a note stops all its files.
 
@@ -93,14 +101,57 @@ def _file_uuid(raw: Any, field: str = "file_id") -> uuid.UUID:
         raise NoteRefused("That file wasn't found. Attach it again.", field=field) from None
 
 
-def _claim(viewer: Viewer, file_id: Any, field: str = "file_id") -> Any:
-    """The caller's own unattached registration, locked (z_chat.files.claim), as a 400 on `field` when missing."""
+def _files_gate(viewer: Viewer) -> None:
+    """Core C50 (L82 be-notes (1)): note files follow the team-chat files rule. No team chat on the plan -> 403
+    `plan_feature`; the owner's "allow files" off -> the sharing-off 403 (the same answers as registering)."""
+    from rest_framework.exceptions import PermissionDenied
+
+    from z_auth import entitlements as plan
+    from z_chat import files
+    from z_chat.services import settings_for
+
+    if not plan.entitlements_for(viewer.owner).has(plan.TEAM_CHAT):
+        raise plan.FeatureLocked(plan.TEAM_CHAT)
+    if not settings_for(viewer.owner).allow_files:
+        raise PermissionDenied(files.SHARING_OFF)
+
+
+def _claim(viewer: Viewer, file_id: Any, field: str = "file_id", *, note: Note | None = None) -> Any:
+    """The caller's own unattached registration, locked (z_chat.files.claim), as a 400 on `field` when missing.
+    With `note` (v1.8 attach rules, BD5b): a file registered with a `target` must name this note (400
+    `wrong_target`), and a holder-less one must be ready in Drive (409 `upload_not_done`); `files.FileBindError`
+    goes up to the view with its code."""
     from z_chat import files
 
     try:
-        return files.claim(viewer.owner_id, viewer.member_id if viewer.kind == "member" else None, file_id)
+        f = files.claim(viewer.owner_id, viewer.member_id if viewer.kind == "member" else None, file_id)
     except files.FileRefused as exc:
         raise NoteRefused(exc.message, field=field) from None
+    if note is not None:
+        files.bind(f, "note", note.pk)
+    return f
+
+
+def _copy_ref(viewer: Viewer, note: Note, file_ref: Any) -> Any:
+    """BD5b (v18 §3.8, the From Drive picker): a copy row of a ready Drive file the caller may already open, made
+    for this note, then claimed like an upload. Refusals as on a chat line: 400 on `file_ref` (unknown, not openable,
+    not shared any more), 400 `file_ref_not_drive`, 409 `drive_disconnected`."""
+    from z_chat import files
+
+    if viewer.kind == "owner":
+        def may_open(f: Any) -> bool:
+            return files.owner_may_get(viewer.owner, f)
+    else:
+        def may_open(f: Any) -> bool:
+            return files.member_may_get(viewer.member, f)
+    try:
+        copy = files.copy_ref(file_ref, owner_id=viewer.owner_id, by_member=viewer.member_id, may_open=may_open,
+                              target_kind="note", target_id=note.pk)
+    except files.FileRefused as exc:
+        if exc.code:
+            raise
+        raise NoteRefused(exc.message, field="file_ref") from None
+    return _claim(viewer, copy.pk, "file_ref", note=note)
 
 
 # --- ink (BD4, §5) --------------------------------------------------------------------------------------------------
@@ -225,9 +276,10 @@ def put_ink(viewer: Viewer, note_id: Any, data: Any) -> Note | None:
             if old_png is not None and old_png.pk == wanted:
                 png = old_png
             else:
+                _files_gate(viewer)
                 if not _may_hold_files(viewer):
                     raise files_need_pc(viewer)
-                png = _claim(viewer, wanted, "png_file_id")
+                png = _claim(viewer, wanted, "png_file_id", note=note)
                 if files.is_risky(png.name) or files.extension(png.name) != "png" or png.kind != "image":
                     raise NoteRefused(PNG_ONLY, field="png_file_id")
                 files.attach_to_note(png)
@@ -287,8 +339,10 @@ def _make_room(note: Note, now: Any) -> int:
 
 
 def add_file(viewer: Viewer, note_id: Any, data: Any) -> Note | None:
-    """`POST /api/notes/<id>/files/ {"file_id"}` (§6): claim the caller's own registration (< 1 hour, unattached),
-    mark it attached to the note, link it. 403 `files_need_pc` for a caller without a file holder (R4)."""
+    """`POST /api/notes/<id>/files/ {"file_id"} | {"file_ref"}` (§6): claim the caller's own registration (< 1 hour
+    unattached; 24 hours for a Drive upload), mark it attached to the note, link it; or (BD5b) a copy of a ready
+    Drive file the caller may open (`file_ref`). Exactly one of the two. 403 `files_need_pc` for a caller without a
+    file holder while Drive is off (R4)."""
     from z_chat import files
 
     with transaction.atomic():
@@ -298,16 +352,24 @@ def add_file(viewer: Viewer, note_id: Any, data: Any) -> Note | None:
         if not isinstance(data, dict):
             raise NoteRefused("Send the file as an object.")
         _editable(viewer, note, NO_SECRET_FILES)
+        _files_gate(viewer)
         if not _may_hold_files(viewer):
             raise files_need_pc(viewer)
-        if data.get("file_id") in (None, ""):
+        has_id, has_ref = data.get("file_id") not in (None, ""), data.get("file_ref") not in (None, "")
+        if has_id and has_ref:
+            raise NoteRefused("Send file_id or file_ref, not both.", field="file_ref")
+        if not has_id and not has_ref:
             raise NoteRefused("Pick a file to add.", field="file_id")
-        f = _claim(viewer, _file_uuid(data.get("file_id")))
+        field = "file_ref" if has_ref else "file_id"
+        if has_ref:
+            f = _copy_ref(viewer, note, _file_uuid(data.get("file_ref"), "file_ref"))
+        else:
+            f = _claim(viewer, _file_uuid(data.get("file_id")), note=note)
         if files.is_risky(f.name):
-            raise NoteRefused(RISKY, field="file_id")
+            raise NoteRefused(RISKY, field=field)
         now = timezone.now()
         if _make_room(note, now) >= FILES_PER_NOTE:
-            raise NoteRefused(f"A note holds at most {FILES_PER_NOTE} files.", field="file_id")
+            raise NoteRefused(f"A note holds at most {FILES_PER_NOTE} files.", field=field)
         files.attach_to_note(f)
         NoteFile.objects.create(note=note, file=f, added_by_kind=viewer.kind,
                                 added_by_member=viewer.member if viewer.kind == "member" else None, added_at=now)

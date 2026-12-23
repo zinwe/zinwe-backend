@@ -28,6 +28,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from z_apps.actor import actor
+from z_chat.files import FileRefused
 from z_apps.authentication import IsMemberActor, MemberScopedThrottle, MemberTokenAuthentication
 from z_apps.consent import ConsentGate
 from z_devices.authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsOwner
@@ -56,11 +57,13 @@ def _error(exc: Exception, viewer: Viewer | None = None) -> Response:
         return Response(SECRET_EXPIRED, status=status.HTTP_410_GONE)
     if isinstance(exc, (secrets.SecretsOffError, crypto.SecretsOff, crypto.SecretCryptoError)):
         return Response(SECRETS_OFF, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    if isinstance(exc, FileRefused):  # v1.8 attach rules / file_ref (BD5b): `{code, detail}` with the file's status
+        return Response(exc.body(), status=exc.http_status())
     raise exc
 
 
 HANDLED = (services.NoteRefused, services.NoteForbidden, services.NoteConflict, services.NoteGone,
-           secrets.SecretsOffError, crypto.SecretsOff, crypto.SecretCryptoError)
+           secrets.SecretsOffError, crypto.SecretsOff, crypto.SecretCryptoError, FileRefused)
 
 
 class _NotesView(APIView):
@@ -306,7 +309,8 @@ class NoteInkThumbView(_NotesView):
 
 
 class NoteFilesView(_NotesView):
-    """POST /api/notes/<id>/files/ {"file_id"} -> NoteJSON (the caller's own registration, under 1 hour old)."""
+    """POST /api/notes/<id>/files/ {"file_id"} | {"file_ref"} -> NoteJSON: the caller's own registration (under 1 hour
+    old; a Drive upload 24 hours, ready first), or a copy of a ready Drive file the caller may open (BD5b)."""
 
     def post(self, request: Request, note_id: int) -> Response:
         try:

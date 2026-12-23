@@ -449,9 +449,10 @@ def attach_to_note(f: ChatFile) -> ChatFile:
     """v1.9 BD5a (specs/v19.md §6): tie a claimed registration to a note (a file in a note, or a drawing's PNG). Like
     `attach()` but with no line: the link lives in z_notes (`NoteFile`, `NoteInk.png_file`), so z_chat needs no
     migration. Sets `attached_at` (the hourly prune no longer deletes it as unsent) and `expires_at` (30 days, the chat
-    rule, Q29). Inside the caller's transaction, right after `claim()`."""
+    rule, Q29; none for a file that is ready in Drive, v1.9 BD5b: "Drive files follow v1.8", DR10). Inside the
+    caller's transaction, right after `claim()` (and `bind()` for a file registered with a `note` target)."""
     now = timezone.now()
-    values = {"attached_at": now, "expires_at": f.expires_at or f.created_at + timedelta(days=FILE_KEEP_DAYS)}
+    values = {"attached_at": now, "expires_at": keep_until(f)}
     # Conditional, as attach(): a second attach of the same registration (a race on SQLite) changes nothing.
     if ChatFile.objects.filter(pk=f.pk, attached_at__isnull=True).update(**values) != 1:
         raise FileRefused(NOT_FOUND, field="file_id")

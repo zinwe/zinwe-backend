@@ -9,7 +9,9 @@ A register call (`POST {P}` on the owner, PC and member file prefixes) may name 
   with the owner)
 - `{"kind": "task", "id": <task id>}`
 - `{"kind": "new_task", "personal": true|false}`: files picked on the add-task sheet before the task exists
-- `note` is reserved for v1.9 (400 now).
+- `{"kind": "note", "id": <note id>}` (v1.9 BD5b, specs/v19.md §6): a note the caller may edit (not a Secret card).
+  A note the owner can't read (a member's private note, or one shared with named people but not the owner) is the
+  DR7 case of notes (DECISIONS L69(a)): its new files stay on the sender's PC, as for a private task.
 
 The caller must be able to post there (the same checks as the line, attach or create call), else 404 (nothing about
 the place leaks). The answer is a `z_drive.rules.Target` for `decide()` (DR7: a direct chat, a `private` personal task
@@ -23,8 +25,8 @@ from typing import Any
 
 from z_drive.rules import Target
 
-NOTE_LATER = "Files on notes come in a later version."
-BAD_TARGET = "Send target as {kind, id}: group, direct, admin, task or new_task."
+BAD_TARGET = "Send target as {kind, id}: group, direct, admin, task, new_task or note."
+NOTE_RISKY = "This type of file can't go in a note."
 BAD_PERSONAL = "Say whether the new task is personal (true or false)."
 NOT_FOUND = "Not found."
 
@@ -50,6 +52,10 @@ class Resolved:
     def is_task(self) -> bool:
         return self.target.kind in ("task", "new_task")
 
+    @property
+    def is_note(self) -> bool:
+        return self.target.kind == "note"
+
 
 def _id(raw: dict[str, Any]) -> int:
     value = raw.get("id")
@@ -72,7 +78,7 @@ def resolve(raw: Any, actor: Any) -> Resolved:
     owner = actor.owner
     member = actor.member
     if kind == "note":
-        raise TargetRefused(400, NOTE_LATER)
+        return _note(raw, actor)
     if kind in ("group", "direct"):
         conv_id = _id(raw)
         if actor.is_owner:
@@ -127,3 +133,26 @@ def resolve(raw: Any, actor: Any) -> Resolved:
         return Resolved(Target("new_task", None, personal=personal),
                         {"target_kind": "new_task", "target_id": None, "target_personal": personal})
     raise TargetRefused(400, BAD_TARGET)
+
+
+def _note(raw: dict[str, Any], actor: Any) -> Resolved:
+    """v1.9 BD5b (specs/v19.md §6): a note the caller may add files to: in its audience, alive, not a Secret card, and
+    editable by the caller (the same checks as `POST /api/notes/<id>/files/`); anything else 404. `private` = the
+    owner is not in the note's audience (DECISIONS L69(a), DR7): such a note's new files never go to Google Drive."""
+    from z_notes.access import audience, may_edit, owner_subject
+    from z_notes.models import Note
+    from z_notes.services import get_note
+    from z_notes.viewer import Viewer
+
+    note_id = _id(raw)
+    if actor.is_owner:
+        viewer = Viewer("owner", actor.owner)
+    elif actor.member is None:
+        raise _gone()
+    else:
+        viewer = Viewer("member", actor.owner, actor.member, "device" if actor.device is not None else "member")
+    note = get_note(viewer, note_id)
+    if note is None or note.kind == Note.Kind.SECRET or not may_edit(viewer, note):
+        raise _gone()
+    private = owner_subject(note.owner_id) not in audience(note)
+    return Resolved(Target("note", note.pk, private=private), {"target_kind": "note", "target_id": note.pk})

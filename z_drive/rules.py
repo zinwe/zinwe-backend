@@ -8,7 +8,8 @@ wins, else the mode. Defaults: mode `drive`, videos over 100 MB stay on the PC (
 `decide()` is the server's answer for one file (clients keep a copy for the ask sheet; the server wins):
 1. Drive not connected -> `pc` (reason `no_drive`).
 2. DR7, privacy: a direct chat, a `private` personal task, or a new personal task (D3: new ones are private) -> `pc`
-   (reasons `direct_chat`, `private_task`). These never reach Drive, whatever the rules say.
+   (reasons `direct_chat`, `private_task`); v1.9 (DECISIONS L69(a)): a note the owner can't read (reason
+   `private_note`). These never reach Drive, whatever the rules say.
 3. The first row whose kinds hold the file's kind (or are empty) and whose `over_mb` is null or below the size
    (`size > over_mb * 1048576`: exactly 100 MB stays on the mode's side) -> its `then`; no match -> `mode`
    (reason `rule_pc` when that is `pc`).
@@ -28,20 +29,22 @@ from .models import KINDS, MAX_RULES, MODES, DriveRules, default_rules
 MB = 1048576
 OVER_MB_MAX = 100000
 DEFAULT_MODE = "drive"
-TARGET_KINDS = ("group", "direct", "admin", "task", "new_task")
-NEVER_DRIVE = ["direct", "private_task"]
+TARGET_KINDS = ("group", "direct", "admin", "task", "new_task", "note")  # note: v1.9 BD5b
+NEVER_DRIVE = ["direct", "private_task", "private_note"]  # private_note: v1.9 BD5b (L69(a))
 
 # 403 files_need_pc reasons (v18 §3.6) and their words.
 REASON_NO_DRIVE = "no_drive"
 REASON_RULE_PC = "rule_pc"
 REASON_DIRECT = "direct_chat"
 REASON_PRIVATE = "private_task"
+REASON_PRIVATE_NOTE = "private_note"  # v1.9 BD5b (L69(a))
 KIND_WORDS = {"image": "Pictures", "video": "Videos", "audio": "Sound files", "document": "Documents", "file": "Files"}
 REASON_TEXT = {
     REASON_NO_DRIVE: "Add files from the Zinwe app on your PC.",
     REASON_RULE_PC: "{kind} over {n} MB are sent from a PC.",
     REASON_DIRECT: "Files in a direct chat are sent from the Zinwe app on your PC.",
     REASON_PRIVATE: "Files on a private task stay on your PC.",
+    REASON_PRIVATE_NOTE: "Files on a private note stay on your PC.",
 }
 CHOICE_REQUIRED = "Choose where this file goes."
 TOO_MANY = f"Up to {MAX_RULES} rules."
@@ -162,7 +165,8 @@ def save(owner: Any, by: Any, data: Any) -> Rules:
 @dataclass(frozen=True)
 class Target:
     """Where a file is registered to go. `private` = a `private` personal task (resolved by the caller from the task
-    row); `personal` = a `new_task` the sheet is making as a personal task (D3: new personal tasks are private)."""
+    row), or (v1.9) a note the owner can't read; `personal` = a `new_task` the sheet is making as a personal task (D3:
+    new personal tasks are private)."""
 
     kind: str
     id: int | None = None
@@ -174,6 +178,9 @@ class Target:
 
     def is_private_task(self) -> bool:
         return (self.kind == "task" and self.private) or (self.kind == "new_task" and bool(self.personal))
+
+    def is_private_note(self) -> bool:
+        return self.kind == "note" and self.private
 
 
 @dataclass(frozen=True)
@@ -220,6 +227,8 @@ def decide_with(*, connected: bool, rules: Rules, kind: str, size: int, target: 
         store, reason, row = "pc", REASON_DIRECT, None
     elif target is not None and target.is_private_task():
         store, reason, row = "pc", REASON_PRIVATE, None
+    elif target is not None and target.is_private_note():
+        store, reason, row = "pc", REASON_PRIVATE_NOTE, None
     else:
         row = _first_rule(rules, kind, int(size))
         store = row["then"] if row is not None else rules.mode

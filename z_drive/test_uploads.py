@@ -221,7 +221,9 @@ class RegisterTests(_Case):
         self.assertEqual(self.reg(self.m, MEMBER, {"kind": "admin", "id": self.priya.pk}).status_code, 404)
         self.assertEqual(self.reg(self.m, MEMBER, {"kind": "new_task", "personal": False}).status_code, 404)
         self.assertEqual(self.reg(self.m, MEMBER, {"kind": "group", "id": other_group.pk}).status_code, 404)
-        for bad in ({"kind": "note", "id": 1}, {"kind": "group"}, {"kind": "group", "id": "7"}, "group",
+        # v1.9 BD5b: `note` is a real target now: a note the caller can't add files to is 404 like the rest.
+        self.assertEqual(self.reg(self.o, OWNER, {"kind": "note", "id": 1}).status_code, 404)
+        for bad in ({"kind": "note"}, {"kind": "group"}, {"kind": "group", "id": "7"}, "group",
                     {"kind": "new_task"}, {"kind": "planet", "id": 1}):
             r = self.reg(self.o, OWNER, bad)
             self.assertEqual(r.status_code, 400, bad)

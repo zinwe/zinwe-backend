@@ -191,7 +191,7 @@ class FilesDriveBlockTests(DriveCase):
     def test_the_owner_and_the_pc_get_the_same_rules(self) -> None:
         owner = self.block(self.owner_api(), self.OWNER)
         self.assertEqual(owner, {"connected": False, "mode": "drive", "version": 1, "rules": [VIDEO_RULE],
-                                 "never_drive": ["direct", "private_task"], "can_hold": False})
+                                 "never_drive": ["direct", "private_task", "private_note"], "can_hold": False})
         self.assertTrue(self.block(self.owner_api(), self.OWNER + "?browser_id=tab-1234abcd")["can_hold"])
         for bad in ("short", "has space!", "x" * 65):
             self.assertFalse(self.block(self.owner_api(), f"{self.OWNER}?browser_id={bad}")["can_hold"], bad)

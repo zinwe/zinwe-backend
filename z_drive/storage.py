@@ -698,7 +698,7 @@ def import_drive(owner: Any, data: Any, request: Any) -> list[dict[str, Any]]:
         resolved = targets.resolve(data.get("target"), Actor.for_owner(owner))
     except targets.TargetRefused as exc:
         raise _TargetError(exc) from None
-    if resolved.target.is_direct() or resolved.target.is_private_task():
+    if resolved.target.is_direct() or resolved.target.is_private_task() or resolved.target.is_private_note():
         raise StorageRefused("target", NEVER_DRIVE_TARGET)  # DR7 (the owner can't reach either anyway)
     max_mb = plan.entitlements_for(owner).file_max_mb
     if files.waiting(owner.pk, None) + len(ids) > files.MAX_WAITING:
