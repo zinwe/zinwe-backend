@@ -86,7 +86,7 @@ class CouponSerializer(serializers.ModelSerializer):
     def validate_code(self, value: str) -> str:
         code = rules.normalise(value)
         if not rules.CODE_RE.match(code):
-            raise serializers.ValidationError("Use exactly 11 letters or digits (A to Z, 0 to 9).")
+            raise serializers.ValidationError("Use 6 to 11 letters or digits (A to Z, 0 to 9).")
         if self.instance is not None and code != self.instance.code and self.instance.uses.exists():
             raise serializers.ValidationError("This code has been used, so it can't change.")
         taken = Coupon.objects.filter(code=code)

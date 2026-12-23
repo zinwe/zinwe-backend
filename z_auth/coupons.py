@@ -30,7 +30,10 @@ from .models import Company, Coupon, CouponUse, ManualPayment, Plan, User
 
 State = CouponUse.State
 ACTIVE_STATES = (State.PENDING, State.CONFIRMED)
-CODE_RE = re.compile(r"^[A-Z0-9]{11}$")
+# v2.0 PLAN-03 (specs/v20.md V12): 6 to 11 letters or digits, so the launch code ZINWE2 fits. Codes staff make with
+# the suggester stay 11 long (`suggest_code`); guessing stays capped by the `coupon_check` throttle (60/hour).
+CODE_MIN_LENGTH = 6
+CODE_RE = re.compile(r"^[A-Z0-9]{6,11}$")
 
 MESSAGES = {
     "not_found": "We could not find this code. Check the letters and try again.",

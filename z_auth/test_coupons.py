@@ -417,3 +417,68 @@ class StaffCouponTests(CouponTestCase):
         subs = self.client.get("/api/admin/subscriptions/").json()
         self.assertEqual(subs[0]["coupon_code"], "ZWSTARTUP15")
         self.assertEqual(subs[0]["latest_payment"]["coupon_code"], "ZWSTARTUP15")
+
+
+class LaunchCodeLengthTests(CouponTestCase):
+    """v2.0 PLAN-03 (specs/v20.md V12): codes are 6 to 11 letters or digits, so the launch code ZINWE2 checks and
+    holds; the 6 Nov rules (monthly only, one code per company) are unchanged."""
+
+    def test_a_six_letter_code_checks_and_holds(self) -> None:
+        self.subscribe()
+        make_coupon("ZINWE2", 40)
+        body = self.check_code("zinwe2")
+        self.assertTrue(body["ok"], body)
+        self.assertEqual((body["code"], body["percent_off"]), ("ZINWE2", 40))
+        response = self.submit(coupon="ZINWE2")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.content)
+        use = CouponUse.objects.get()
+        self.assertEqual((use.coupon.code, use.state), ("ZINWE2", "pending"))
+
+    def test_five_and_twelve_letters_are_not_found(self) -> None:
+        self.subscribe()
+        make_coupon("ZINWE2", 40)
+        for code in ("ZINW2", "ZINWE2ZINWE2"):
+            with self.subTest(code=code):
+                body = self.check_code(code)
+                self.assertEqual((body["ok"], body["reason"]), (False, "not_found"))
+        self.assertTrue(coupons.CODE_RE.match("ZINWE2"))
+        self.assertTrue(coupons.CODE_RE.match("ZWSTARTUP15"))
+        self.assertFalse(coupons.CODE_RE.match("ZINW2"))
+        self.assertFalse(coupons.CODE_RE.match("ZWSTARTUP150"))
+
+    def test_an_eleven_letter_code_is_unchanged(self) -> None:
+        self.subscribe()
+        make_coupon()
+        self.assertTrue(self.check_code("ZWSTARTUP15")["ok"])
+
+    def test_the_monthly_only_and_used_before_rules_still_hold(self) -> None:
+        self.subscribe()
+        first = make_coupon("ZWFIRST0001")
+        make_coupon("ZINWE2", 40)
+        body = self.check_code("ZINWE2", cycle="yearly")
+        self.assertEqual((body["ok"], body["reason"], body["message"]),
+                         (False, "monthly_only", coupons.MESSAGES["monthly_only"]))
+        CouponUse.objects.create(
+            coupon=first, company=self.company, owner=self.owner, plan_code="startups", plan_name="Startups",
+            state="confirmed", percent_off=15, amount_inr=Decimal("825.35"), amount_off=Decimal("145.65"),
+        )
+        body = self.check_code("ZINWE2")
+        self.assertEqual((body["ok"], body["reason"], body["message"]),
+                         (False, "used_before", "You have used a code before. One code per company."))
+
+    def test_staff_may_make_6_to_11_letters_and_nothing_else(self) -> None:
+        self.client.force_authenticate(self.staff)
+        for code, ok in (("ZINWE2", True), ("ZWSTARTUP15", True), ("ZINW2", False), ("ZWSTARTUP150", False)):
+            with self.subTest(code=code):
+                r = self.client.post(ADMIN, {"code": code, "percent_off": 40, "channel": "other",
+                                             "campaign": "v2.0 launch"}, format="json")
+                if ok:
+                    self.assertEqual(r.status_code, status.HTTP_201_CREATED, r.content)
+                else:
+                    self.assertEqual(r.status_code, status.HTTP_400_BAD_REQUEST, r.content)
+                    self.assertEqual(r.json()["code"], ["Use 6 to 11 letters or digits (A to Z, 0 to 9)."])
+
+    def test_the_suggester_still_makes_eleven_letters(self) -> None:
+        self.assertEqual(len(coupons.suggest_code()), Coupon.CODE_LENGTH)
+        self.assertEqual(Coupon._meta.get_field("code").max_length, 11)
+        self.assertEqual(Coupon._meta.get_field("code").help_text, "6 to 11 letters or digits, upper case.")

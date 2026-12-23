@@ -616,7 +616,7 @@ class Coupon(models.Model):
         POPUP = "popup", "Pop-up"
         OTHER = "other", "Other"
 
-    code = models.CharField(max_length=CODE_LENGTH, unique=True, help_text="11 letters or digits, upper case.")
+    code = models.CharField(max_length=CODE_LENGTH, unique=True, help_text="6 to 11 letters or digits, upper case.")
     percent_off = models.PositiveSmallIntegerField(
         validators=[MinValueValidator(PERCENT_MIN), MaxValueValidator(PERCENT_MAX)],
     )
