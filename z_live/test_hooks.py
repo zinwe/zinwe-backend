@@ -77,7 +77,9 @@ class TeamChatHookTests(_Case):
         rows = self.by_subject("chat.message.new")
         self.assertEqual(set(rows), {self.o, self.k, self.p})
         for data in rows.values():
-            self.assertEqual((data["client_ref"], data["kind"], data["line"]["id"]), ("c-17", "group", r.json()["id"]))
+            self.assertEqual((data["kind"], data["line"]["id"]), ("group", r.json()["id"]))
+        # core C49 (wave 17 finding 20): echoed to its sender only; the other subjects' rows say null.
+        self.assertEqual({s: d["client_ref"] for s, d in rows.items()}, {self.o: "c-17", self.k: None, self.p: None})
         # v2.0 (core C49): now stored, so a repeat within 10 minutes answers the same line (z_chat test_v20_via).
         self.assertEqual(ChatMessage.objects.get(pk=r.json()["id"]).client_ref, "c-17")
         # Without one, the answer has no key (older clients) and the event says null.
@@ -93,7 +95,10 @@ class TeamChatHookTests(_Case):
                           format="json")
         self.assertEqual(r.status_code, 201, r.content)
         self.assertEqual(r.json()["client_ref"], "u-1")
-        self.assertEqual(set(self.by_subject("chat.message.new")), {self.o, self.k, self.p})
+        rows = self.by_subject("chat.message.new")
+        self.assertEqual(set(rows), {self.o, self.k, self.p})
+        # core C49: only the sender (Karan's subject) sees his `client_ref`.
+        self.assertEqual({s: d["client_ref"] for s, d in rows.items()}, {self.o: None, self.k: "u-1", self.p: None})
         for bad in ("x" * 65, "no spaces", "<b>"):
             r = self.api.post(f"/api/devices/chat/{self.group.pk}/messages/", {"body": "x", "client_ref": bad},
                               format="json")
@@ -346,8 +351,9 @@ class AdminChatHookTests(_Case):
         rows = self.by_subject("admin_chat.message.new")
         self.assertEqual(set(rows), {self.o, self.k})
         for data in rows.values():
-            self.assertEqual((data["member_id"], data["client_ref"], data["message"]["id"]),
-                             (self.c.member.pk, "n-9", r.json()["id"]))
+            self.assertEqual((data["member_id"], data["message"]["id"]), (self.c.member.pk, r.json()["id"]))
+        # core C49 (wave 17 finding 20): the owner sent it, so only the owner's row carries the ref.
+        self.assertEqual({s: d["client_ref"] for s, d in rows.items()}, {self.o: "n-9", self.k: None})
         self.assertEqual(len(self.rows()), 2)  # one row per subject, nothing else
         # v2.0 (core C49): now stored, so a repeat within 10 minutes answers the same line (z_chat test_v20_via).
         self.assertEqual(Message.objects.get(pk=r.json()["id"]).client_ref, "n-9")
@@ -370,6 +376,7 @@ class AdminChatHookTests(_Case):
         self.assertEqual(set(rows), {self.o, self.k})
         self.assertEqual(rows[self.o]["message"]["sender"], "member")
         self.assertEqual(rows[self.k]["client_ref"], "r-2")
+        self.assertIsNone(rows[self.o]["client_ref"])  # core C49: the sender's own subject only
 
     def test_a_line_about_a_task_is_also_a_task_thread_line(self) -> None:
         task = work_tasks.create_team_task(self.c.owner, [self.c.member, self.priya], "Ship v2")

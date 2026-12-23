@@ -1388,13 +1388,17 @@ class TaskChatView(_TaskView):
         from .serializers import TaskChatPostSerializer, task_chat_line
 
         task = _task_for(request, task_id)
-        serializer = TaskChatPostSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
         device = _is_device(request)
+        data = request.data
+        if device and hasattr(data, "get") and "via" in data:
+            # specs/v20.md V8: the Windows routes ignore `via` (a PC caller's value is dropped, never a 400).
+            data = {k: v for k, v in data.items() if k != "via"}
+        serializer = TaskChatPostSerializer(data=data)
+        serializer.is_valid(raise_exception=True)
         try:
             line = work_tasks.post_task_chat(task, serializer.validated_data["body"],
                                              request.auth.member if device else None,
-                                             via=serializer.validated_data["via"])
+                                             via="" if device else serializer.validated_data["via"])
         except work_tasks.TaskRefused as exc:
             return _refused(exc)
         name = request.auth.owner.full_name if device else request.user.full_name

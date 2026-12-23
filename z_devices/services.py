@@ -660,6 +660,10 @@ def enroll_device(data: dict[str, Any], ip: str | None) -> tuple[Device, str, bo
     Device.objects.filter(owner=member.owner, machine_id=data["machine_id"]).exclude(member=member).update(
         work_moved_to=None, work_moved_at=None, work_carry=None
     )
+    # v2.0 (wave 17 finding 15): a PC joining a new member (or a new PC) starts that member's alert history now; the
+    # same member reinstalling keeps it.
+    same_member = existing is not None and existing.member_id == member.pk
+    member_since = (existing.member_since if same_member else now)
     device, created = Device.objects.update_or_create(
         owner=member.owner,
         machine_id=data["machine_id"],
@@ -673,6 +677,7 @@ def enroll_device(data: dict[str, Any], ip: str | None) -> tuple[Device, str, bo
             "is_revoked": False,
             "last_seen_at": now,
             "last_ip": ip,
+            "member_since": member_since,
         },
     )
 
@@ -1824,6 +1829,19 @@ def confirmation_q(field: str = "type") -> Q:
     from .events import CONFIRMATION_TYPES
 
     return Q(**{f"{field}__in": sorted(CONFIRMATION_TYPES)}) | Q(**{f"{field}__endswith": ".policy_applied"})
+
+
+def since_member_q(device: str = "device__", at: str = "occurred_at") -> Q:
+    """PC events from the moment the PC joined its current member (`Device.member_since`, wave 17 finding 15), so a
+    PC re-enrolled to someone else never shows the old member's events as the new member's. A row with no stamp
+    (enrolled before v2.0) is not bounded."""
+    return Q(**{f"{device}member_since__isnull": True}) | Q(**{f"{at}__gte": F(f"{device}member_since")})
+
+
+def is_before_member(event: Any) -> bool:
+    """The event happened before its PC joined its current member (it belongs to nobody we can name now)."""
+    since = getattr(event.device, "member_since", None)
+    return since is not None and event.occurred_at < since
 
 
 def alert_counts(owner: User, since: Any = None) -> dict[str, int]:

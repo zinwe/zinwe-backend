@@ -84,7 +84,7 @@ def ask_json(ask: WorkAsk) -> dict[str, Any]:
 def work_today(member: Member, now: Any = None) -> dict[str, Any]:
     from . import work_rules
     from .events import build_title
-    from .services import confirmation_q, pending_update
+    from .services import confirmation_q, pending_update, since_member_q
     from .work_time import day_start, work_zone
 
     owner = member.owner
@@ -154,6 +154,7 @@ def work_today(member: Member, now: Any = None) -> dict[str, Any]:
         names = {d.pk: d.hostname for d in watched}
         rows = (DeviceEvent.objects.filter(device_id__in=list(names), severity__in=MEMBER_ALERT_SEVERITIES,
                                            occurred_at__gte=floor)
+                .filter(since_member_q())  # never alerts from before this PC was theirs (finding 15)
                 .exclude(plan.locked_kinds_q("type", ent)).exclude(confirmation_q())
                 .order_by("-occurred_at", "-id").only("id", "type", "data", "severity", "occurred_at", "device_id")
                 [:ALERT_MAX])
@@ -218,6 +219,10 @@ def ask(member: Member, kind: str, reason: str = "", note: str = "", session_id:
     if device.work_moved_to_id is not None or state not in allowed:
         raise AskRefused("not_working", "Start your day on your PC first." if kind == WorkAsk.Kind.BREAK
                          else "Your PC is not working right now.")
+    # The day moved to another PC since an ask was made: that PC will never take it (heartbeat_ask), so it expires
+    # now instead of blocking this one for up to 10 minutes (wave 17 finding 10).
+    WorkAsk.objects.filter(member=member, state=WorkAsk.State.PENDING).exclude(device=device).update(
+        state=WorkAsk.State.EXPIRED)
     if WorkAsk.objects.filter(member=member, state=WorkAsk.State.PENDING).exists():
         raise AskRefused("ask_waiting", "Your PC hasn't taken your last ask yet.")
     row = WorkAsk.objects.create(owner_id=member.owner_id, member=member, session_id=session_id, kind=kind,
@@ -229,8 +234,8 @@ def ask(member: Member, kind: str, reason: str = "", note: str = "", session_id:
 
 def heartbeat_ask(device: Device, now: Any) -> dict[str, Any] | None:
     """The heartbeat's `work_ask` for this PC while an ask to it is pending and fresh (old agents ignore the key)."""
-    if not device.member_id:
-        return None
+    if not device.member_id or device.work_moved_to_id is not None:
+        return None  # a PC the day moved away from no longer acts for the member's day
     row = (WorkAsk.objects.filter(device=device, member_id=device.member_id, state=WorkAsk.State.PENDING,
                                   created_at__gte=now - ASK_TTL).order_by("created_at", "id").first())
     if row is None:
@@ -238,14 +243,23 @@ def heartbeat_ask(device: Device, now: Any) -> dict[str, Any] | None:
     return {"id": row.pk, "kind": row.kind, "reason": row.reason, "note": row.note}
 
 
+# The work state a PC must log for each ask kind before the ask counts as done.
+ASK_STATE = {WorkAsk.Kind.BREAK: WorkLog.State.ON_BREAK, WorkAsk.Kind.LOGOUT: WorkLog.State.ENDED}
+
+
 def apply_asks(device: Device, applied: Iterable[tuple[int, WorkLog]], now: Any) -> int:
     """The PC switched for these asks (`work_ask_id` on a `work_events` entry): `applied` + the `WorkLog` linked. An
     ask that expired while the PC was busy still counts once the PC says it did it (the heartbeat only hands out fresh
-    ones). Someone else's ask, or one already applied, is left as it is."""
+    ones). Only a row in the state the ask asked for counts (`on_break` for a break, `ended` for a log-out: wave 17
+    findings 10, 19), so an old or buggy agent can never mark a break done with a `working` row. Someone else's ask,
+    one already applied, or a row in another state is left as it is."""
     n = 0
     for ask_id, log in applied:
+        kinds = [kind for kind, state in ASK_STATE.items() if state == log.state]
+        if not kinds:
+            continue
         n += WorkAsk.objects.filter(
-            pk=ask_id, device=device, member_id=device.member_id,
+            pk=ask_id, device=device, member_id=device.member_id, kind__in=kinds,
             state__in=[WorkAsk.State.PENDING, WorkAsk.State.EXPIRED],
         ).update(state=WorkAsk.State.APPLIED, applied_at=now, work_log=log)
     return n

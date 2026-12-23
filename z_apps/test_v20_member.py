@@ -115,6 +115,10 @@ class WorkTodayTests(_Case):
         self.assertIsNone(data["day"])
         self.assertEqual(data["log"], [])
         me = self.member("get", "/api/member/me/").json()
+        # Alerts still flow (usb_alerts is on the plan): W1 answers and the push links to /work/alerts (finding 5).
+        self.assertEqual(me["work_tab"], {"enabled": False, "alerts": True, "ask": False})
+        Plan.objects.filter(code="businesses").update(modules=["team_chat"])  # no alert module: nothing can flow
+        me = self.member("get", "/api/member/me/").json()
         self.assertEqual(me["work_tab"], {"enabled": False, "alerts": False, "ask": False})
 
     def test_the_log_shows_only_this_member_and_no_pc_details(self) -> None:

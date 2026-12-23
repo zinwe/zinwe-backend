@@ -6,9 +6,10 @@ v2.0 member routes (specs/v20.md V5, V6, V7; member-api §3 rows W1, W2, P4, P5,
 - W2 `POST /api/member/work/ask/ {kind, reason?, note?}` (throttle `member_work_ask` 20/hour): 202 `{ask}`; 409
   `no_pc_online` / `not_working` / `ask_waiting`.
 - P4 `GET /api/member/me/hours/`: the member's work hours (read only), as their PC gets them.
-- P5 `POST /api/member/feedback/ {rating, message?}` (throttle `member_feedback`): 201 `{id}`, page "Zinwe app" or
-  "Zinwe web".
-- C11 `POST /api/member/chat/<id>/report/ {message_id?, note?}`: 201 `{id, ok}` (z_chat `report`, as the PC's route).
+- P5 `POST /api/member/feedback/ {rating, message?}` (throttle `member_feedback`): 201 `{id}`, page "Zinwe app",
+  "Zinwe web" or "Zinwe extension" (the session's platform).
+- C11 `POST /api/member/chat/<id>/report/ {message_id?, note?}` (throttle `device_chat`, member-api §2.3): 201
+  `{id, ok}` (z_chat `report`, as the PC's route).
 """
 from __future__ import annotations
 
@@ -22,6 +23,9 @@ from z_devices import work_phone
 from z_devices.models import WorkAsk
 
 from .views import MemberView
+
+# P5 `Feedback.page` by the session's platform (z_apps.services.PLATFORMS); anything else is the phone app.
+FEEDBACK_PAGE = {"web": "Zinwe web", "chrome": "Zinwe extension"}
 
 
 class WorkTodayView(MemberView):
@@ -105,13 +109,15 @@ class FeedbackView(MemberView):
         row = Feedback.objects.create(
             owner=session.owner, source=Feedback.Source.MEMBER, member=session.member, device=None,
             rating=data.validated_data["rating"], message=data.validated_data.get("message", ""),
-            page="Zinwe web" if session.platform == "web" else "Zinwe app",
+            page=FEEDBACK_PAGE.get(session.platform, "Zinwe app"),
         )
         return Response({"id": row.pk}, status=status.HTTP_201_CREATED)
 
 
 class ChatReportView(MemberView):
     """C11: a member reports a line (or the chat) to the owner; only that line goes to the owner."""
+
+    throttle_scope = "device_chat"  # member-api §2.3: chat routes share the chat bucket (per member)
 
     def post(self, request: Request, conversation_id: int) -> Response:
         from z_chat import services as chat

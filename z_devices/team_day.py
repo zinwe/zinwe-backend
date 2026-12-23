@@ -18,7 +18,7 @@ import binascii
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable
 
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
@@ -78,7 +78,12 @@ def approvals(owner: User, request: Any = None, now: datetime | None = None) -> 
     now = now or timezone.now()
     tz = work_zone(owner)
     start = day_start(timezone.localdate(now, tz), tz)
-    since = entitlements_for(owner).history_since(now)
+    ent = entitlements_for(owner)
+    if not ent.has(plan.WORK_TIME):
+        # The decision route answers 403 without work hours, so nothing is listed to approve (degrades like V2 and the
+        # activity feed; wave 17 finding 21).
+        return {"server_time": _iso(now), "pending": [], "answered_today": []}
+    since = ent.history_since(now)
     base = WorkLog.objects.filter(owner=owner, state__in=APPROVED_STATES).select_related("member", "device")
     pending_qs = base.filter(approval=WorkLog.Approval.PENDING)
     if since is not None:
@@ -86,7 +91,7 @@ def approvals(owner: User, request: Any = None, now: datetime | None = None) -> 
     pending = list(pending_qs.order_by("-at", "-id")[:PENDING_MAX])
     answered = list(base.filter(decided_at__gte=start, approval__in=[WorkLog.Approval.APPROVED,
                                                                       WorkLog.Approval.DENIED])
-                    .order_by("-decided_at", "-id")[:ANSWERED_MAX])
+                    .filter(_one_per_decision()).order_by("-decided_at", "-id")[:ANSWERED_MAX])
     same = _same_requests(owner, pending + answered)
     return {
         "server_time": _iso(now),
@@ -124,6 +129,17 @@ def _same_requests(owner: User, rows: list[WorkLog]) -> dict[int, list[int]]:
             ids.append(pk)
         out[w.pk] = sorted(ids)
     return out
+
+
+def _one_per_decision() -> Q:
+    """One answered row per decision (wave 17 finding 8): `decide_break` stamps the rows of one request with the same
+    `decided_at`, so only the lowest id of each such group is listed (the others are its `same_request_ids`). Done in
+    SQL, so a group never splits across two pages of the activity feed."""
+    sibling = WorkLog.objects.filter(owner_id=OuterRef("owner_id"), state=OuterRef("state"),
+                                     decided_at=OuterRef("decided_at"), pk__lt=OuterRef("pk"))
+    by_member = sibling.filter(member_id=OuterRef("member_id"))  # NULL never equals NULL: bare PCs are below
+    by_pc = sibling.filter(member__isnull=True, device_id=OuterRef("device_id"))
+    return ~Q(Exists(by_member)) & ~(Q(member__isnull=True) & Q(Exists(by_pc)))
 
 
 def _approval_json(w: WorkLog, same: list[int], request: Any) -> dict[str, Any]:
@@ -208,7 +224,7 @@ def activity(owner: User, member_id: int | None = None, kinds: Iterable[str] | N
              hi: datetime | None = None, now: datetime | None = None) -> dict[str, Any]:
     """Newest first. `lo` / `hi` bound the time (the day view); the plan's history always applies."""
     from .events import build_title
-    from .services import confirmation_q
+    from .services import confirmation_q, is_before_member, since_member_q
 
     now = now or timezone.now()
     ent = entitlements_for(owner)
@@ -248,7 +264,7 @@ def activity(owner: User, member_id: int | None = None, kinds: Iterable[str] | N
     if "approval" in wanted and work_on:
         qs = (WorkLog.objects.filter(owner=owner, state__in=APPROVED_STATES, decided_at__isnull=False,
                                      approval__in=[WorkLog.Approval.APPROVED, WorkLog.Approval.DENIED])
-              .select_related("member", "device"))
+              .filter(_one_per_decision()).select_related("member", "device"))
         if member_id is not None:
             qs = qs.filter(member_id=member_id)
         for w in take(qs, "decided_at", "approval"):
@@ -275,11 +291,13 @@ def activity(owner: User, member_id: int | None = None, kinds: Iterable[str] | N
         qs = (DeviceEvent.objects.filter(device__owner=owner).exclude(plan.locked_kinds_q("type", ent))
               .exclude(confirmation_q()).select_related("device__member"))
         if member_id is not None:
-            qs = qs.filter(device__member_id=member_id)
+            # Only from when the PC became theirs (finding 15): a re-enrolled PC's older alerts are not this member's.
+            qs = qs.filter(device__member_id=member_id).filter(since_member_q())
         for e in take(qs, "occurred_at", "alert"):
+            owned = e.device.member if e.device.member_id and not is_before_member(e) else None
             items.append(((e.occurred_at, "alert", e.pk), {
                 "id": f"alert-{e.pk}", "kind": "alert", "at": _iso(e.occurred_at),
-                "member": _who(e.device.member if e.device.member_id else None, e.device, None, picture=False),
+                "member": _who(owned, e.device, None, picture=False),
                 "title": build_title(e.type, e.data, e.device.hostname), "body": "", "link": "/app/alerts",
                 "severity": e.severity}))
 
@@ -297,7 +315,7 @@ def activity(owner: User, member_id: int | None = None, kinds: Iterable[str] | N
 def member_day(owner: User, member: Member, day: date | None = None, request: Any = None,
                now: datetime | None = None) -> dict[str, Any]:
     from .pictures import picture_payload, picture_url
-    from .services import confirmation_q, work_day_totals
+    from .services import confirmation_q, since_member_q, work_day_totals
     from .work_phone import pc_day
     from .work_time import day_bounds, day_start, work_zone
 
@@ -347,6 +365,7 @@ def member_day(owner: User, member: Member, day: date | None = None, request: An
         numbers["tasks_done"] = numbers["tasks_open"] = None
     numbers["alerts"] = (DeviceEvent.objects.filter(device__owner=owner, device__member=member, occurred_at__gte=lo,
                                                     occurred_at__lt=hi)
+                         .filter(since_member_q())
                          .exclude(plan.locked_kinds_q("type", ent)).exclude(confirmation_q()).count())
 
     bar = []
@@ -356,7 +375,10 @@ def member_day(owner: User, member: Member, day: date | None = None, request: An
         nxt = logs[i + 1].at if i + 1 < len(logs) else (None if day == today else hi)
         bar.append({"state": w.state, "from": _iso(w.at), "to": _iso(nxt)})
 
-    timeline = activity(owner, member_id=member.pk, limit=ACTIVITY_MAX, lo=lo, hi=hi, now=now)["results"][::-1]
+    # The day's newest 100 items, oldest first. A busier day drops its earliest items: `timeline_truncated` says so
+    # (wave 17 finding 9), and the client pages the rest from the activity feed (`before` = the first item's place).
+    page = activity(owner, member_id=member.pk, limit=ACTIVITY_MAX, lo=lo, hi=hi, now=now)
+    timeline = page["results"][::-1]
     payload = picture_payload(member, request)
     return {
         "date": day.isoformat(), "server_time": _iso(now),
@@ -367,4 +389,5 @@ def member_day(owner: User, member: Member, day: date | None = None, request: An
         "pc": None if device is None else {"id": device.pk, "name": device.hostname, "online": device.is_online,
                                            "last_seen_at": _iso(device.last_seen_at)},
         "numbers": numbers, "bar": bar, "timeline": timeline,
+        "timeline_truncated": page["next_before"] is not None, "timeline_before": page["next_before"],
     }

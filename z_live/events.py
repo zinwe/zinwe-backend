@@ -99,13 +99,17 @@ def _line(line: Any, conv: Any, member: Any) -> dict[str, Any]:
     return data
 
 
-def _line_event(type: str, line: Any, extra: dict[str, Any]) -> int:
+def _line_event(type: str, line: Any, extra: dict[str, Any], sender_only: Iterable[str] = ()) -> int:
+    """`sender_only`: keys of `extra` that only the line's sender sees (core C49: `client_ref`); null for the rest."""
     conv = line.conversation
     subjects, rows = _chat_audience(conv)
+    sender = (owner_subject(conv.owner_id) if line.sender_member_id is None
+              else member_subject(line.sender_member_id))
 
     def render(subject: str) -> dict[str, Any]:
         row = rows.get(subject)
-        return {"conversation_id": conv.pk, **extra, "line": _line(line, conv, row.member if row else None)}
+        mine = {k: (extra[k] if subject == sender else None) for k in sender_only}
+        return {"conversation_id": conv.pk, **extra, **mine, "line": _line(line, conv, row.member if row else None)}
 
     return emit(conv.owner_id, type, subjects, render, ref=f"chat:{line.pk}",
                 ids={"conversation_id": conv.pk, "line_id": line.pk}, guard=_chat_guard(conv))
@@ -114,7 +118,9 @@ def _line_event(type: str, line: Any, extra: dict[str, Any]) -> int:
 def chat_line_new(line: Any, client_ref: str | None = None) -> int:
     conv = line.conversation
     _push("chat_line", line)
-    return _line_event("chat.message.new", line, {"kind": conv.kind, "client_ref": client_ref or None})
+    # core C49: `client_ref` is echoed to its sender only (null in every other subject's row).
+    return _line_event("chat.message.new", line, {"kind": conv.kind, "client_ref": client_ref or None},
+                       sender_only=("client_ref",))
 
 
 def chat_line_edited(line: Any) -> int:
@@ -289,10 +295,17 @@ def _admin_guard(message: Any) -> str:
     return GUARD_PRIVATE_TASK_LINE if _is_private_task(message.about_task) else ""
 
 
-def _admin_line(type: str, message: Any, extra: dict[str, Any]) -> int:
+def _admin_line(type: str, message: Any, extra: dict[str, Any], sender_only: Iterable[str] = ()) -> int:
+    """`sender_only`: keys of `extra` that only the line's sender sees (core C49: `client_ref`); null for the rest."""
+    from z_devices.models import Message
+
+    sender = (owner_subject(message.owner_id) if message.sender == Message.Sender.OWNER
+              else member_subject(message.member_id) if message.member_id else "")
+
     def render(subject: str) -> dict[str, Any] | None:
         msg = _message_json(message, subject)
-        return None if msg is None else {"member_id": message.member_id, "message": msg, **extra}
+        mine = {k: (extra[k] if subject == sender else None) for k in sender_only}
+        return None if msg is None else {"member_id": message.member_id, "message": msg, **extra, **mine}
 
     return emit(message.owner_id, type, _admin_audience(message), render, ref=f"admin:{message.pk}",
                 ids={"member_id": message.member_id, "message_id": message.pk}, guard=_admin_guard(message))
@@ -300,7 +313,9 @@ def _admin_line(type: str, message: Any, extra: dict[str, Any]) -> int:
 
 def admin_line_new(message: Any, client_ref: str | None = None) -> int:
     _push("admin_line", message)
-    return _admin_line("admin_chat.message.new", message, {"client_ref": client_ref or None})
+    # core C49: `client_ref` is echoed to its sender only (null in the other side's row).
+    return _admin_line("admin_chat.message.new", message, {"client_ref": client_ref or None},
+                       sender_only=("client_ref",))
 
 
 def admin_line_updated(message: Any) -> int:

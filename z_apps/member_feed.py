@@ -193,13 +193,14 @@ def alert_items(owner_id: int, event_ids: Iterable[int]) -> Iterator[tuple[int, 
     from z_auth.models import User
     from z_devices.events import build_title
     from z_devices.models import DeviceEvent
-    from z_devices.services import _locked_kinds, confirmation_q
+    from z_devices.services import _locked_kinds, confirmation_q, since_member_q
 
     owner = User.objects.filter(pk=owner_id).first()
     if owner is None:
         return
     rows = (DeviceEvent.objects.filter(pk__in=list(event_ids), device__owner_id=owner_id, severity="critical",
                                        device__member__isnull=False, device__is_revoked=False)
+            .filter(since_member_q())  # an event from before the PC joined this member is not theirs (finding 15)
             .exclude(_locked_kinds("type", entitlements_for(owner))).exclude(confirmation_q())
             .select_related("device").order_by("received_at"))
     for event in rows:

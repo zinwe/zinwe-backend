@@ -155,6 +155,11 @@ class Device(models.Model):
     token_hash = models.CharField(max_length=64, unique=True)
     is_revoked = models.BooleanField(default=False)
     enrolled_at = models.DateTimeField(default=timezone.now)
+    # v2.0 (wave 17 finding 15): when this PC joined its current member. `enroll_device` reuses the row when a PC is
+    # re-enrolled to someone else, so a member's own alerts (W1, push) and the owner's per-member reads (V4) count only
+    # events from this moment on: the new member never sees the old one's alerts. Null = a row from before v2.0 (no
+    # bound, as before) or a PC without a member.
+    member_since = models.DateTimeField(null=True, blank=True)
     last_seen_at = models.DateTimeField(null=True, blank=True)
     last_ip = models.GenericIPAddressField(null=True, blank=True)
 

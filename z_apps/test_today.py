@@ -35,6 +35,8 @@ from .models import AppVersionRule
 MEMBER_TODAY = "/api/member/today/"
 OWNER_TODAY = "/api/owner/today/"
 CEILING = 15  # specs/v18.md §3.11: assertNumQueries(<= 15) for 50 members, 200 tasks and 30 chats
+# H1 only: v2.0 V1 per-top-task `unread` adds one grouped query (DECISIONS L76(2): H1 may go to 16, said in the report).
+H1_CEILING = 16
 APP_HEADER = "zinwe/1.8.0 (android; 18)"
 BIZ_HEADER = "zinwe_business/1.8.0 (android; 18)"
 
@@ -207,11 +209,12 @@ class MemberTodayTests(_Case):
             "tasks": {"open": 1, "due_today": 0, "late": 0, "waiting_ok": 0, "personal_open": 0, "top": [{
                 "id": task.pk, "rev": task.rev, "kind": "assigned", "visibility": "team",
                 "title": "Update the BluePeak pitch deck cover", "due": {"date": tomorrow.isoformat(), "time": "15:30"},
-                "priority": "normal", "status": "progress", "from": "owner", "late": False}]},
+                "priority": "normal", "status": "progress", "from": "owner", "late": False, "unread": 0}]},
             "chats": {"unread_chats": 1, "unread_lines": 1, "top": [{
-                "kind": "group", "id": group.pk, "name": "Design", "unread": 1, "last": {
+                "key": f"g{group.pk}", "kind": "group", "id": group.pk, "name": "Design", "unread": 1, "last": {
                     "by": {"kind": "member", "member_id": self.priya.pk, "first_name": "Priya"},
-                    "text": "Hero v3 is up. Can you check the spacing?", "at": "<time>", "has_file": False}}]},
+                    "text": "Hero v3 is up. Can you check the spacing?", "at": "<time>", "has_file": False,
+                    "kind": "text"}}]},
             "files_send": "none",
             "work": {"pc_linked": True, "pc_online": True, "state": "working", "since": "<time>",
                      "worked_seconds": "<n>", "break_seconds": "<n>"},
@@ -271,7 +274,7 @@ class MemberTodayTests(_Case):
         self.assertEqual([t["id"] for t in tasks["top"]], [late.pk, tomorrow.pk, mine.pk])
         first = tasks["top"][0]
         self.assertEqual(list(first), ["id", "rev", "kind", "visibility", "title", "due", "priority", "status", "from",
-                                       "late"])
+                                       "late", "unread"])
         self.assertEqual((first["from"], tasks["top"][2]["from"]), ("owner", "self"))
         self.assertEqual([t["late"] for t in tasks["top"]], [True, False, False])  # v2.0 V1
         self.assertEqual(tasks["top"][1]["status"], "progress")
@@ -310,9 +313,11 @@ class MemberTodayTests(_Case):
         self.assertEqual(direct_row["name"], "Priya Nair")
         self.assertEqual(len(direct_row["last"]["text"]), 120)
         self.assertEqual(direct_row["last"]["by"], {"kind": "member", "member_id": self.priya.pk, "first_name": "Priya"})
-        self.assertEqual(admin, {"kind": "admin", "id": None, "name": "Ananya Acme", "unread": 1, "last": {
-            "by": {"kind": "owner", "member_id": None, "first_name": "Ananya"}, "text": "Please send the deck",
-            "at": admin["last"]["at"], "has_file": False}})
+        self.assertEqual(admin, {"key": "admin", "kind": "admin", "id": None, "name": "Ananya Acme", "unread": 1,
+                                 "last": {"by": {"kind": "owner", "member_id": None, "first_name": "Ananya"},
+                                          "text": "Please send the deck", "at": admin["last"]["at"],
+                                          "has_file": False, "kind": "text"}})
+        self.assertEqual(direct_row["key"], f"d{direct.pk}")  # v2.0 V1
         # Reading the direct chat drops it; the group's `last` is its newest unread line.
         direct.people.filter(member=self.karan).update(last_read_at=_now() + timedelta(seconds=10))  # its line is +5 s
         chats = self.ok(self.member_get())["chats"]
@@ -443,7 +448,8 @@ class MemberTodayCeilingTests(_Case):
         versions.clear_cache()
         with CaptureQueriesContext(connection) as ctx:
             data = self.ok(self.member_get(HTTP_X_ZINWE_APP=APP_HEADER))
-        self.assertLessEqual(len(ctx.captured_queries), CEILING, "\n".join(q["sql"] for q in ctx.captured_queries))
+        self.assertLessEqual(len(ctx.captured_queries), H1_CEILING,
+                             "\n".join(q["sql"] for q in ctx.captured_queries))
         self.assertEqual(data["chats"]["unread_chats"], 31)
         self.assertEqual(len(data["tasks"]["top"]), 3)
 

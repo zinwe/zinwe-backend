@@ -37,7 +37,8 @@ from django.utils import timezone
 from z_auth import entitlements as plan
 from z_auth.entitlements import Entitlements, entitlements_for
 from z_auth.models import User
-from z_devices.models import Device, DeviceEvent, Holiday, Leave, Member, Message, Task, WorkLog, WorkSchedule
+from z_devices.models import (Device, DeviceEvent, Holiday, Leave, Member, Message, Task, TaskChatRead, WorkLog,
+                               WorkSchedule)
 
 TOP_TASKS = 3
 TOP_CHATS = 2
@@ -130,6 +131,20 @@ def _file_text(f: Any, fallback: str) -> str:
     if f.kind == ChatFile.Kind.AUDIO and f.duration_s is not None:
         return VOICE_NOTE
     return f.name or fallback
+
+
+def _line_kind(f: Any, task: bool = False, system: bool = False) -> str:
+    """v2.0 V1 `last.kind`: `text`, `file`, `voice`, `task` or `system` (no Secret card lines exist on chat routes in
+    this release; a Secret card lives in notes, core C29)."""
+    from z_chat.models import ChatFile
+
+    if system:
+        return "system"
+    if task:
+        return "task"
+    if f is not None:
+        return "voice" if f.kind == ChatFile.Kind.AUDIO and f.duration_s is not None else "file"
+    return "text"
 
 
 def _admin_text(msg: Message) -> str:
@@ -285,13 +300,17 @@ def _member_tasks(member: Member, ent: Entitlements, now: datetime, today: date)
     # the same day its `due` says. No query (the work zone is the server's).
     dues = [due_of(SimpleNamespace(due_at=r["due_at"], due_date=r["due_date"], due_time=r["due_time"],
                                    owner=member.owner)) for r in open_rows]
+    shown = list(zip(open_rows, dues))[:TOP_TASKS]
+    unread = _task_unread(member, [r["pk"] for r, _due in shown])
     top = []
-    for r, due in list(zip(open_rows, dues))[:TOP_TASKS]:
+    for r, due in shown:
         top.append({"id": r["pk"], "rev": r["rev"], "kind": r["kind"], "visibility": r["visibility"],
                     "title": r["title"], "due": due, "priority": r["priority"], "status": r["status"],
                     "from": "owner" if r["kind"] == Task.Kind.ASSIGNED else "self",
                     # v2.0 V1: open with its due time before now (the `late` count's rule).
-                    "late": r["due_at"] is not None and r["due_at"] < now})
+                    "late": r["due_at"] is not None and r["due_at"] < now,
+                    # v2.0 V1: the task thread's unread count for this member (T1 `chat.unread`'s rule).
+                    "unread": unread.get(r["pk"], 0)})
     return {
         "open": len(open_rows),
         "due_today": sum(1 for due in dues if due is not None and due["date"] == today.isoformat()),
@@ -301,6 +320,20 @@ def _member_tasks(member: Member, ent: Entitlements, now: datetime, today: date)
         "personal_open": sum(1 for r in open_rows if r["kind"] == Task.Kind.PERSONAL),
         "top": top,
     }
+
+
+def _task_unread(member: Member, task_ids: list[int]) -> dict[int, int]:
+    """Unread task-thread lines of the top tasks for this member, in ONE grouped query (none when no task is shown):
+    `work_tasks.chat_summaries`' rule (every line about the task except the member's own, newer than their
+    `TaskChatRead` mark). L76(2): H1's ceiling goes from 15 to 16 for it."""
+    if not task_ids:
+        return {}
+    read = TaskChatRead.objects.filter(task_id=OuterRef("about_task_id"), member=member).values("last_read_at")[:1]
+    rows = (Message.objects.filter(about_task_id__in=task_ids)
+            .exclude(sender=Message.Sender.MEMBER, member_id=member.pk)
+            .filter(created_at__gt=Coalesce(Subquery(read), _EPOCH))
+            .order_by().values("about_task_id").annotate(n=Count("id")).values_list("about_task_id", "n"))
+    return dict(rows)
 
 
 def _member_chats(member: Member, owner: User, ent: Entitlements, now: datetime) -> dict[str, Any]:
@@ -379,6 +412,7 @@ def _member_chats(member: Member, owner: User, ent: Entitlements, now: datetime)
                 "by": {"kind": "owner", "member_id": None, "first_name": owner_first},
                 "text": _short(_file_text(f, _admin_text(msg))),
                 "at": _iso(msg.created_at), "has_file": f is not None,
+                "kind": _line_kind(f, task=msg.kind == Message.Kind.TASK),  # v2.0 V1
             }
         else:
             line = newest.get(e["id"])
@@ -389,8 +423,12 @@ def _member_chats(member: Member, owner: User, ent: Entitlements, now: datetime)
                              "first_name": _first(line.sender_member.name if line.sender_member else "")}),
                 "text": _short(_file_text(f, line.body)),
                 "at": _iso(line.created_at), "has_file": f is not None,
+                "kind": _line_kind(f, task=line.task_id is not None, system=line.system),  # v2.0 V1
             }
-        out.append({"kind": e["kind"], "id": e["id"], "name": e["name"], "unread": e["unread"], "last": last})
+        # v2.0 V1 `key`: "admin", "g<id>" (group) or "d<id>" (direct), the share-target / chat-list key.
+        key = "admin" if e["kind"] == "admin" else f"{'g' if e['kind'] == 'group' else 'd'}{e['id']}"
+        out.append({"key": key, "kind": e["kind"], "id": e["id"], "name": e["name"], "unread": e["unread"],
+                    "last": last})
     return {"unread_chats": len(found), "unread_lines": sum(e["unread"] for e in found), "top": out}
 
 
@@ -541,9 +579,12 @@ def _alerts(owner: User, ent: Entitlements, start: datetime) -> tuple[list[dict[
     if not ent.modules & ALERT_MODULES:
         return None, None
     qs = _alert_rows(owner, ent, start)
+    from z_devices.services import is_before_member
+
     newest = list(qs.select_related("device__member").order_by("-occurred_at", "-id")[:TOP_ALERTS])
     return [{"id": f"alert-{e.pk}", "title": build_title(e.type, e.data, e.device.hostname),
-             "member_name": e.device.member.name if e.device.member_id else None,
+             # An alert from before the PC joined its current member is not theirs (wave 17 finding 15).
+             "member_name": e.device.member.name if e.device.member_id and not is_before_member(e) else None,
              "device_name": e.device.hostname, "at": _iso(e.occurred_at)} for e in newest], qs
 
 

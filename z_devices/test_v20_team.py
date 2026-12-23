@@ -232,7 +232,7 @@ class MemberDayTests(_Case):
             self.skipTest("too close to midnight in the work zone")
         data = self.ok(self.get(self.path(self.karan)))
         self.assertEqual(list(data), ["date", "server_time", "member", "state", "since", "pc", "numbers", "bar",
-                                      "timeline"])
+                                      "timeline", "timeline_truncated", "timeline_before"])
         self.assertEqual(data["state"], "working")
         self.assertEqual(data["pc"]["id"], self.pc.pk)
         totals = services.work_day_totals(self.owner, timezone.localdate(now, work_zone(self.owner)), self.karan.pk)

@@ -604,13 +604,18 @@ def _clean_body(body: str) -> str:
     return body
 
 
-def repeated_line(conv: Conversation, member: Member | None, client_ref: str | None) -> ChatMessage | None:
+def repeated_line(conv: Conversation, member: Member | None, client_ref: str | None,
+                  row: ConversationMember | None = None) -> ChatMessage | None:
     """core C49: the line this sender already made with `client_ref` in the last 10 minutes, or None. Call inside the
-    posting transaction: the conversation row is locked first, so two POSTs racing with one ref make one line (the
-    second waits, then finds the first)."""
+    posting transaction. The dedupe is per sender, so only the sender's own row is locked: a member's
+    `ConversationMember` row, or the conversation row for the owner (who has no member row). Two POSTs racing with one
+    ref make one line (the second waits, then finds the first), and other people's posts never queue behind it."""
     if not client_ref:
         return None
-    Conversation.objects.select_for_update().filter(pk=conv.pk).values_list("pk", flat=True).first()
+    if member is not None and row is not None:
+        ConversationMember.objects.select_for_update().filter(pk=row.pk).values_list("pk", flat=True).first()
+    else:
+        Conversation.objects.select_for_update().filter(pk=conv.pk).values_list("pk", flat=True).first()
     rows = ChatMessage.objects.filter(conversation=conv, client_ref=client_ref,
                                       created_at__gte=timezone.now() - CLIENT_REF_WINDOW, system=False)
     rows = rows.filter(sender_member__isnull=True) if member is None else rows.filter(sender_member=member)
@@ -640,7 +645,7 @@ def post(conv: Conversation, body: str, member: Member | None, row: Conversation
         raise ChatRefused("You can't post in this chat.", forbidden=True)
     if via not in VIA_VALUES:
         raise ChatRefused('Use "whatsapp" or leave it out.', field="via")
-    again = repeated_line(conv, member, client_ref)
+    again = repeated_line(conv, member, client_ref, row)
     if again is not None:
         return again
     chat_file = caption = None

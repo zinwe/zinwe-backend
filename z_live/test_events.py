@@ -47,11 +47,13 @@ class ChatEventTests(_Case):
         rows = self.by_subject("chat.message.new")
         self.assertEqual(set(rows), {self.o, self.k, self.p})
         for data in rows.values():
-            self.assertEqual((data["conversation_id"], data["kind"], data["client_ref"]), (self.group.pk, "group", "c-1"))
+            self.assertEqual((data["conversation_id"], data["kind"]), (self.group.pk, "group"))
             self.assertEqual(data["line"]["id"], line.pk)
             self.assertIn("edited_at", data["line"])
             self.assertIsNone(data["line"]["edited_at"])
         self.assertEqual({r.ref for r in self.rows()}, {f"chat:{line.pk}"})
+        # core C49: `client_ref` is echoed to its sender only (the owner wrote this line).
+        self.assertEqual({s: d["client_ref"] for s, d in rows.items()}, {self.o: "c-1", self.k: None, self.p: None})
 
     def test_a_member_who_left_gets_nothing(self) -> None:
         self.group.people.filter(member=self.priya).update(left_at=timezone.now())
@@ -127,9 +129,10 @@ class AdminChatEventTests(_Case):
         rows = self.by_subject("admin_chat.message.new")
         self.assertEqual(set(rows), {self.o, self.k})
         for data in rows.values():
-            self.assertEqual((data["member_id"], data["client_ref"], data["message"]["id"]),
-                             (self.c.member.pk, "r-1", msg.pk))
+            self.assertEqual((data["member_id"], data["message"]["id"]), (self.c.member.pk, msg.pk))
             self.assertIn("edited_at", data["message"])
+        # core C49: `client_ref` is echoed to its sender only (the owner wrote this line).
+        self.assertEqual({s: d["client_ref"] for s, d in rows.items()}, {self.o: "r-1", self.k: None})
         self.assertEqual({r.ref for r in self.rows()}, {f"admin:{msg.pk}"})
 
     def test_an_email_only_line_stays_with_the_owner(self) -> None:

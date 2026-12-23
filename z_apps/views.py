@@ -227,20 +227,25 @@ class MeView(MemberView):
     def get(self, request: Request) -> Response:
         session = self.session
         owner = session.owner
-        work = entitlements.entitlements_for(owner).has(entitlements.WORK_TIME)
+        from .today import ALERT_MODULES
+
+        ent = entitlements.entitlements_for(owner)
+        work = ent.has(entitlements.WORK_TIME)
         return Response({
             "member": services.member_json(session.member, request),
             "company": services.company_json(owner),
             "session": services.session_json(session, session),
-            "features": sorted(entitlements.entitlements_for(owner).modules),
+            "features": sorted(ent.modules),
             # Phone push (BE-04, core §5.1): false until Firebase is configured on this server.
             "push": {"enabled": push.enabled()},
             "consent": consent.consent_json(session),
             # core §4.3 (R4: no member-token files before Drive, "drive" once it is connected, C47 A2; W1 is v2.0).
             "files_send": services.files_send(owner),
-            # v2.0 V5 / V6 (APP-06): the Work tab (W1, critical alerts of their own PC per L40, the W2 ask) is on
-            # when the plan has work hours.
-            "work_tab": {"enabled": work, "alerts": work, "ask": work},
+            # v2.0 V5 / V6 (APP-06, LN4): the Work tab (W1, the W2 ask) follows work hours. `alerts` says whether
+            # critical alerts of their own PC (L40) can reach them at all: any alert module on the plan, with or
+            # without work hours, because the W1 `alerts` list and the `/work/alerts` push flow either way (wave 17
+            # finding 5). A client shows the alerts section even when `enabled` is false.
+            "work_tab": {"enabled": work, "alerts": bool(ent.modules & ALERT_MODULES), "ask": work},
         })
 
 
