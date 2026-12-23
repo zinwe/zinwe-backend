@@ -492,12 +492,18 @@ class ReviewFixEventTests(EventCase):
         with transaction.atomic():
             files.stop(ChatFile.objects.get(pk=stopped.pk))
         ChatFile.objects.filter(task=task).update(expires_at=timezone.now() - timedelta(minutes=1))
+        stopped_state_at = ChatFile.objects.get(pk=stopped.pk).state_at
         rev = Task.objects.get(pk=task.pk).rev
         self.clear()
+        before = timezone.now()
         result = files.prune_chat_files()
         self.assertEqual((result.expired, result.failed), (2, []))
         self.assertEqual(Task.objects.get(pk=task.pk).rev, rev + 1)
-        self.assertEqual(self.reasons(), {(self.o, "edited"), (self.a, "edited")})
+        # DECISIONS L79 be-drive (1): a task file turning old sends reason `file_state`, and prune sets its `state_at`
+        # (a stopped file keeps showing `stopped` and keeps its own `state_at`).
+        self.assertEqual(self.reasons(), {(self.o, "file_state"), (self.a, "file_state")})
+        self.assertGreaterEqual(ChatFile.objects.get(pk=live.pk).state_at, before)
+        self.assertEqual(ChatFile.objects.get(pk=stopped.pk).state_at, stopped_state_at)
         states = {a["name"]: a["state"] for a in self.rows("task.upsert")[0].data["task"]["attachments"]}
         self.assertEqual(states, {"live.pdf": "old", "stop.pdf": "stopped"})
         self.clear()

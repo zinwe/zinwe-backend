@@ -531,7 +531,9 @@ class FileStateHookTests(_Case):
         self.assertIsNone(Message.objects.get(pk=message_id).edited_at)
         self.assertEqual(self.rows(), [])
 
-    def test_a_team_chat_file_stop_keeps_the_edited_label_and_sends_nothing(self) -> None:
+    def test_a_team_chat_file_stop_sends_g3_file_state_and_keeps_edited_at(self) -> None:
+        """v1.8 Z5 (L12 G3, spec v18 §3.10): a stop is a `chat.message.edited` with reason `file_state` to the line's
+        audience; `edited_at` stays untouched (never shown as "edited")."""
         group = chat.create_group(self.c.owner, "Design", "", [self.c.member.pk])
         self.as_owner()
         reg = self.api.post("/api/chat/files/", {"name": "Plan.pdf", "size": 1024, "mime": "application/pdf",
@@ -543,13 +545,23 @@ class FileStateHookTests(_Case):
         self.clear()
         self.assertEqual(self.api.post(f"/api/chat/files/{reg.json()['id']}/stop/").status_code, 200)
         self.assertIsNone(ChatMessage.objects.get(pk=posted.json()["id"]).edited_at)
-        self.assertEqual(self.rows(), [])
+        rows = self.rows()
+        self.assertEqual(sorted(r.recipient for r in rows), sorted([self.o, self.k]))
+        for row in rows:
+            self.assertEqual((row.type, row.data["reason"]), ("chat.message.edited", "file_state"))
+            self.assertEqual(row.data["line"]["file"]["state"], "stopped")
+            self.assertEqual(row.data["line"]["file"]["stopped_by"], "sender")
+            self.assertIsNotNone(row.data["line"]["file"]["state_at"])
+            self.assertIsNone(row.data["line"]["edited_at"])
 
     def test_the_line_changed_helper_skips_a_file_with_no_admin_line(self) -> None:
-        f = mock.Mock(member_message_id=None)
-        with mock.patch("z_live.events.admin_line_updated") as updated:
+        # Not attached anywhere (v1.9: an attached file with no line, message or task is a note's file, BD5a).
+        f = mock.Mock(member_message_id=None, chat_line_id=None, task_id=None, attached_at=None)
+        with mock.patch("z_live.events.admin_line_updated") as updated, \
+                mock.patch("z_notes.events.note_file_changed") as note_changed:
             chat_files._line_changed(f)
         updated.assert_not_called()
+        note_changed.assert_not_called()
 
 
 # --- v1.8 G2: pin / mute / unread live sync (specs/v18.md §3.10, core C47 A1) ----------------------------------------

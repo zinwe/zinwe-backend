@@ -121,6 +121,13 @@ def chat_line_edited(line: Any) -> int:
     return _line_event("chat.message.edited", line, {})
 
 
+def chat_line_file_state(line: Any) -> int:
+    """v1.8 G3 (spec v18 §3.10, core C47): the line's file changed state (stop, gone, Drive ready / failed / missing).
+    Same audience and guard as an edit (never the owner for a direct chat); `reason: "file_state"` tells clients to
+    apply only `line.file`, by its `state_at`, and never to show "edited"."""
+    return _line_event("chat.message.edited", line, {"reason": "file_state"})
+
+
 def chat_line_deleted(line: Any) -> int:
     """Deleted for everyone: the event, then the text scrubbed from earlier rows (line, reply quotes, previews)."""
     from z_chat.models import ChatMessage

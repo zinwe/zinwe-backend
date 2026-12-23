@@ -187,7 +187,7 @@ def member_today(session: Any, request: Any = None) -> dict[str, Any]:
                                            "last_seen_at": _iso(device.last_seen_at)},
         "tasks": _member_tasks(member, ent, now, today),
         "chats": _member_chats(member, owner, ent, now),
-        "files_send": services.files_send(owner),
+        "files_send": services.files_send(owner, one["drive_state"]),
     }
 
 
@@ -201,8 +201,13 @@ def _member_scalars(owner: User, member: Member, ent: Entitlements, today: date,
     """The one-value reads of H1 in a single query: the company's name and, with the work hours module, today's
     holiday, the member's approved leave, their first start today and their breaks today (WorkLog rows)."""
     from z_auth.models import Company
+    from z_drive.models import DriveConnection
 
-    ann: dict[str, Any] = {"company_name": Subquery(Company.objects.filter(owner_id=owner.pk).values("name")[:1])}
+    ann: dict[str, Any] = {
+        "company_name": Subquery(Company.objects.filter(owner_id=owner.pk).values("name")[:1]),
+        # v1.8 `files_send` (z_apps.services.files_send): the Drive connection's state, inside this one statement.
+        "drive_state": Subquery(DriveConnection.objects.filter(owner_id=owner.pk).values("state")[:1]),
+    }
     if ent.has(plan.WORK_TIME):
         logs = WorkLog.objects.filter(member=OuterRef("pk"), at__gte=start, at__lte=now)
         ann.update(

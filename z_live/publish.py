@@ -47,11 +47,15 @@ EVENT_TYPES = frozenset({
     "admin_chat.message.new", "admin_chat.message.updated", "admin_chat.message.deleted", "admin_chat.read",
     "task.upsert", "task.removed", "task.placed", "task.chat.message.new", "task.chat.read",
     "feed.changed",
+    # v1.8 (core C47, spec v18 §3.10): Drive connect / finish / disconnect / broken / rules change (z_drive.events).
+    "drive.changed",
     # v1.8 (specs/v18.md §3.10, core C47 A1): G2 owner side. (G2 member side is `chat.conversation.upsert` with
     # `reason: "flags"`; be-data adds G3 and `drive.changed` / `file.drive_job` with its Drive items.)
     "chat.prefs",
     # v1.9 notes (specs/v19.md §7, §18): no plan module (notes are in every plan).
     "note.upsert", "note.removed", "note.state",
+    # v1.8 (spec v18 §3.10, core C47): the owner asked a holder to move a file to Drive (z_drive.storage).
+    "file.drive_job",
 }) | CONTROL_TYPES
 # Names reserved for later releases (core §3.7 "Later", R1): no v1.7 code writes them.
 RESERVED_TYPES = frozenset({"todo.upsert", "todo.removed", "work.changed"})

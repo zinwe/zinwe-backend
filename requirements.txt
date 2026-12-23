@@ -27,6 +27,11 @@ defusedxml>=0.7,<1
 anthropic>=2.3,<3
 # Phone push (z_apps/fcm.py, v1.7 BE-04): the OAuth2 bearer for Firebase Cloud Messaging HTTP v1 (core §9)
 google-auth>=2.30,<3
-# Secret cards (z_notes/crypto.py, v1.9 NOTE-03): AES-256-GCM envelope encryption. Listed on its own (it used to come
-# only through pywebpush); the ceiling allows the 50.x the test run uses.
-cryptography>=43,<51
+# AES-256-GCM: Google Drive tokens at rest (z_drive/crypto.py, v1.8 BE-05) and Secret cards (z_notes/crypto.py, v1.9
+# NOTE-03) envelope encryption. Already installed through pywebpush; the pin stops a pywebpush change from dropping it;
+# the ceiling allows the 50.x the test run uses.
+cryptography>=44,<51
+# The relay's Drive downloads (z_relay/drive.py, v1.8 FILE-04): async HTTPS to the loopback broker and to Google, streamed
+# with backpressure. Already installed through pywebpush; the pin stops a pywebpush change from dropping it. Floor 3.12.14:
+# older releases carry published advisories (request smuggling, CVE-2025-53643); tested on 3.14.5.
+aiohttp>=3.12.14,<4

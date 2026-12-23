@@ -37,8 +37,16 @@ GB = 1024 ** 3
 FILE_KEYS = {
     "id", "name", "size", "mime", "kind", "caption", "risky", "batch_id", "width", "height", "duration_s", "thumb_url",
     "sender", "mine", "available", "state", "created_at", "expires_at", "expired",
+    # v1.8 (spec v18 §3.7.4): additive FileJSON keys.
+    "store", "drive", "opens", "state_at", "stopped_by",
 }
 NOT_SHARED = {"detail": "This file isn't shared any more."}
+
+
+def v17_keys(config: dict) -> dict:
+    """`GET {P}` without the v1.8 `drive` block (additive; its own tests are in z_drive.test_rules)."""
+    assert "drive" in config, config
+    return {k: v for k, v in config.items() if k != "drive"}
 
 
 def b64(data: bytes) -> str:
@@ -104,7 +112,7 @@ class PlanLimitTests(FileCase):
             self.assertEqual(r.json(), {"size": [f"Files can be up to {text} on your plan."]})
             self.assertEqual(self.register("x.zip", mb * 1024 * 1024).status_code, 201)
             self.device(self.karan_token)
-            self.assertEqual(self.client.get(DEVICE_FILES).json(),
+            self.assertEqual(v17_keys(self.client.get(DEVICE_FILES).json()),
                              {"allowed": True, "max_bytes": mb * 1024 * 1024, "keep_days": 30})
 
     def test_seeded_plan_sizes_and_entitlements(self) -> None:
@@ -128,7 +136,8 @@ class PlanLimitTests(FileCase):
             "allow_member_dm": True, "allow_files": True, "file_max_bytes": 5 * GB, "file_keep_days": 30,
             "allowed": True, "max_bytes": 5 * GB, "keep_days": 30,
         })
-        self.assertEqual(self.client.get(OWNER_FILES).json(), {"allowed": True, "max_bytes": 5 * GB, "keep_days": 30})
+        self.assertEqual(v17_keys(self.client.get(OWNER_FILES).json()), {"allowed": True, "max_bytes": 5 * GB,
+                                                                          "keep_days": 30})
         r = self.client.patch("/api/chat/settings/", {"allow_files": False}, format="json")
         self.assertEqual((r.json()["allow_files"], r.json()["allowed"]), (False, False))
         r = self.client.patch("/api/chat/settings/", {"allow_files": "no"}, format="json")
@@ -218,7 +227,8 @@ class RegisterTests(FileCase):
         off = {"detail": "Your admin has turned off file sharing."}
         self.assertEqual((self.register().status_code, self.register().json()), (403, off))
         self.assertEqual(self.register(token=self.karan_token).json(), off)
-        self.assertEqual(self.client.get(DEVICE_FILES).json(), {"allowed": False, "max_bytes": 5 * GB, "keep_days": 30})
+        self.assertEqual(v17_keys(self.client.get(DEVICE_FILES).json()), {"allowed": False, "max_bytes": 5 * GB,
+                                                                           "keep_days": 30})
         # Files already sent can still be fetched.
         self.as_owner()
         self.assertEqual(self.ticket(OWNER_FILES, line["file"]["id"]).status_code, 200)

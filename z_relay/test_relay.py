@@ -203,7 +203,9 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         relay = self.relay(sender_timeout=0.05)
         start = time.monotonic()
         api = await Call(relay, "GET", f"/relay/file/{FILE_ID}", get_ticket()).result()
-        self.assertGreaterEqual(time.monotonic() - start, 0.05)
+        # asyncio runs a timer up to one clock tick early (`_clock_resolution`; 15.6 ms on Windows), so the wait is
+        # at least the timeout minus one tick (it failed about 1 run in 5 on Windows with a plain 0.05).
+        self.assertGreaterEqual(time.monotonic() - start, 0.05 - time.get_clock_info("monotonic").resolution)
         self.assertEqual((api.status, api.json()),
                          (503, {"detail": "Priya's PC is offline. The download starts when it's back."}))
         browser = await Call(relay, "GET", f"/relay/file/{FILE_ID}", get_ticket(),

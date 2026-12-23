@@ -653,24 +653,30 @@ def _resolve_people(actor: Actor, who: Any) -> tuple[list[Member], Any]:
     return [found[i] for i in ids], group
 
 
-def create(actor: Actor, *, legacy: bool = False, attachment_ids: Any = None, **fields: Any) -> tuple[Task, bool]:
+def create(actor: Actor, *, legacy: bool = False, attachment_ids: Any = None, attachment_refs: Any = None,
+           **fields: Any) -> tuple[Task, bool]:
     """
     POST tasks (contract 6.5); `_create` below has the rules. One transaction holds the task, its files
     (`attachment_ids`, D5: each claimed from the caller's own unattached registrations; any refusal leaves no task) and
-    its `task.upsert` (reason `created`, D7). A `client_id` retry claims nothing and emits nothing.
+    its `task.upsert` (reason `created`, D7). A `client_id` retry claims nothing and emits nothing. v1.8
+    `attachment_refs` (spec v18 §3.8, tasks C36): ready Drive files the caller may already open, each attached as a
+    copy row (same all-or-nothing rule, same 20-file cap).
     """
     ids = list(attachment_ids or [])
+    refs = list(attachment_refs or [])
     with transaction.atomic():
-        if ids:
+        if ids or refs:
             _files_allowed(actor)  # R4: a member session gets 403 files_need_pc before anything is made
         task, created = _create(actor, legacy=legacy, **fields)
         if not created:
             return task, False
         stamp = lww_stamp(actor, fields.get("client_updated_at"))  # tasks C37: the files keep the PC's clock too
         for file_id in ids:
-            _attach(actor, task, file_id, stamp=stamp)
+            _attach(actor, task, file_id, new=True, stamp=stamp)
+        for file_ref in refs:
+            _attach(actor, task, file_ref, new=True, ref=True, stamp=stamp)
         task_events.upsert(task.pk, "created", actor)
-    if ids:
+    if ids or refs:
         task = get_task(actor, task.pk, legacy) or task
     return task, True
 
@@ -1202,9 +1208,14 @@ FILE_TYPE_REFUSED = "This type of file can't go on a task."
 
 
 def _files_allowed(actor: Actor) -> None:
-    """R4: a member session (a phone, the member web) can't hold a file in v1.7."""
+    """R4: a member session (a phone, the member web) can't hold a file. v1.8 (core C47 A4, tasks C36): with the
+    company's Google Drive connected it may attach files it registered for Drive (z_chat.files.bind checks each one);
+    without Drive it gets 403 files_need_pc as in v1.7."""
     if not actor.is_owner and actor.device is None:
-        raise TaskForbidden(FILES_NEED_PC, code="files_need_pc")
+        from z_drive.status import is_connected
+
+        if not is_connected(actor.owner.pk):
+            raise TaskForbidden(FILES_NEED_PC, code="files_need_pc")
 
 
 def _file_task(actor: Actor, task_id: int) -> Task:
@@ -1221,34 +1232,72 @@ def _usable_files(qs: QuerySet, now: datetime) -> QuerySet:
     towards FILES_PER_TASK (L38): a task whose files ran out after 30 days takes new ones (review finding 4)."""
     from z_chat import files
 
-    return qs.filter(stopped_at__isnull=True, gone_at__isnull=True, deleted_at__isnull=True).filter(
+    ready = Q(store=files.STORE_DRIVE, drive_state=files.DRIVE_READY)  # v1.8: ready in Drive, no end date
+    return qs.filter(stopped_at__isnull=True, deleted_at__isnull=True).exclude(drive_state=files.DRIVE_MISSING).filter(
+        Q(gone_at__isnull=True) | ready).filter(
         Q(expires_at__gt=now)
         | Q(expires_at__isnull=True, created_at__gt=now - timedelta(days=files.FILE_KEEP_DAYS))
+        | ready
     )
 
 
-def _attach(actor: Actor, task: Task, file_id: Any, stamp: datetime | None = None) -> Any:
-    """Claim the caller's own unattached registration and put it on the task (inside the caller's transaction)."""
+def _copy_ref(actor: Actor, task: Task, file_ref: Any, *, new: bool) -> Any:
+    """v1.8 (spec v18 §3.8, tasks C36): a copy row of a ready Drive file the caller may already open, made for this
+    task (or the task being created). Same refusals as a chat line's `file_ref` (z_chat.files.copy_ref)."""
     from z_chat import files
 
+    if actor.is_owner:
+        def may_open(f: Any) -> bool:
+            return files.owner_may_get(actor.owner, f)
+    else:
+        def may_open(f: Any) -> bool:
+            return files.member_may_get(actor.member, f)
+    personal = task.kind == K.PERSONAL
+    try:
+        return files.copy_ref(file_ref, owner_id=actor.owner.pk, by_member=actor.member_id, may_open=may_open,
+                              target_kind="new_task" if new else "task", target_id=None if new else task.pk,
+                              target_personal=personal if new else None)
+    except files.FileRefused as exc:
+        if exc.code:
+            raise files.FileBindError(exc.message, field="file_ref", code=exc.code, status=exc.status) from None
+        raise TaskRefused(exc.message, field="file_ref") from None
+
+
+def _attach(actor: Actor, task: Task, file_id: Any, *, new: bool = False, ref: bool = False,
+            stamp: datetime | None = None) -> Any:
+    """Claim the caller's own unattached registration and put it on the task (inside the caller's transaction).
+    v1.8 (tasks C36): the file must have been registered for this task (`task`), or for a new task of this kind
+    (`new_task`, `new` = the create call); a holder-less file must be ready in Drive. `files.FileBindError` goes up
+    untouched (400 wrong_target / 409 upload_not_done). `ref` (v18 §3.8): `file_id` is a `file_ref` -> a copy row of
+    that Drive file is made for this task first (same 20-file cap, no video). `stamp` (tasks C37): a PC's own clock
+    for a personal task's `client_updated_at`."""
+    from z_chat import files
+
+    field = "file_ref" if ref else "file_id"
+    if ref:
+        file_id = _copy_ref(actor, task, file_id, new=new).pk
     try:
         f = files.claim(actor.owner.pk, actor.member_id, file_id)
     except files.FileRefused as exc:
-        raise TaskRefused(exc.message, field="file_id") from None
+        raise TaskRefused(exc.message, field=field) from None
+    if new:
+        files.bind(f, "new_task", personal=task.kind == K.PERSONAL)
+    else:
+        files.bind(f, "task", task.pk)
     if files.is_risky(f.name) or f.kind not in FILE_KINDS:
-        raise TaskRefused(FILE_TYPE_REFUSED, field="file_id")
+        raise TaskRefused(FILE_TYPE_REFUSED, field=field)
     locked = Task.objects.select_for_update().get(pk=task.pk)
     from z_chat.models import ChatFile
 
     now = timezone.now()
     if _usable_files(ChatFile.objects.filter(task=locked), now).count() >= FILES_PER_TASK:
-        raise TaskRefused(f"A task holds at most {FILES_PER_TASK} files.", field="file_id")
+        raise TaskRefused(f"A task holds at most {FILES_PER_TASK} files.", field=field)
     updated = ChatFile.objects.filter(pk=f.pk, attached_at__isnull=True).update(
         task=locked, task_added_by=actor.by, attached_at=now,
-        expires_at=f.expires_at or f.created_at + timedelta(days=files.FILE_KEEP_DAYS),
+        expires_at=files.keep_until(f),  # v1.8: none for a file that is ready in Drive (tasks C36)
     )
     if updated != 1:  # a second attach of the same file (a race the row lock doesn't cover on SQLite)
-        raise TaskRefused(files.NOT_FOUND, field="file_id")
+        raise TaskRefused(files.NOT_FOUND, field=field)
     work_tasks._log(locked, actor.by, "file_added", f.name, at=now, member=actor.member)
     if locked.kind == K.PERSONAL:
         # X-18: an old agent sees the change at its next to-do sync; a PC's own clock when it sent one (C37).
@@ -1257,12 +1306,19 @@ def _attach(actor: Actor, task: Task, file_id: Any, stamp: datetime | None = Non
     return f
 
 
-def attach(actor: Actor, task_id: int, file_id: Any, client_updated_at: datetime | None = None) -> Task:
-    """POST tasks/<id>/attachments/ {file_id} -> the task (D7: `task.upsert` reason `file_added`)."""
+def attach(actor: Actor, task_id: int, file_id: Any = None, *, file_ref: Any = None,
+           client_updated_at: datetime | None = None) -> Task:
+    """POST tasks/<id>/attachments/ {file_id} | {file_ref} -> the task (D7: `task.upsert` reason `file_added`).
+    v1.8 `file_ref` (spec v18 §3.8): a copy of a ready Drive file the caller may already open. tasks C37: a PC's
+    `client_updated_at` dates the change on the PC's own clock."""
     _files_allowed(actor)
     with transaction.atomic():
         task = _file_task(actor, task_id)
-        _attach(actor, task, file_id, stamp=lww_stamp(actor, client_updated_at))
+        stamp = lww_stamp(actor, client_updated_at)
+        if file_ref is not None:
+            _attach(actor, task, file_ref, ref=True, stamp=stamp)
+        else:
+            _attach(actor, task, file_id, stamp=stamp)
         task_events.upsert(task.pk, "file_added", actor)
     return _require(actor, task_id, legacy=False)
 
@@ -1295,7 +1351,10 @@ def detach(actor: Actor, task_id: int, file_id: Any, client_updated_at: datetime
         locked = Task.objects.select_for_update().get(pk=task.pk)
         ChatFile.objects.filter(pk=f.pk).update(task=None)
         f.task_id = None
-        files.stop(f)  # nobody downloads it any more (no task left on it: no second event)
+        # Nobody downloads it any more (no task left on it: no second event). v1.8 `stopped_by`: "owner" when the
+        # owner removed someone else's file, else "sender".
+        files.stop(f, by=files.STOPPED_BY_OWNER if actor.is_owner and f.by_member_id is not None
+                   else files.STOPPED_BY_SENDER)
         now = timezone.now()
         work_tasks._log(locked, actor.by, "file_removed", f.name, at=now, member=actor.member)
         if locked.kind == K.PERSONAL:
@@ -1311,7 +1370,8 @@ def _stop_files(task: Task, deleted_at: datetime) -> None:
     (`todo_move.apply_save`, review finding 10)."""
     from z_chat.models import ChatFile
 
-    ChatFile.objects.filter(task=task, stopped_at__isnull=True).update(stopped_at=deleted_at, thumb=None)
+    ChatFile.objects.filter(task=task, stopped_at__isnull=True).update(stopped_at=deleted_at, thumb=None,
+                                                                       state_at=deleted_at, stopped_by="sender")
 
 
 # --- Day board (D6: contract 6.3, TD6, DECISIONS L37) ------------------------------------------------------------

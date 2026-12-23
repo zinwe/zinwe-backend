@@ -237,14 +237,22 @@ def company_json(owner: User) -> dict[str, str]:
     return {"name": company_name(owner), "owner_first_name": owner_first_name(owner)}
 
 
-def files_send(owner: User) -> str:
+_UNREAD = object()
+
+
+def files_send(owner: User, drive_state: Any = _UNREAD) -> str:
     """How a member's phone or browser may send files (core §4.3 `files_send`, member-api Q-M1 B): "none" until the
     company's Google Drive is connected, then "drive" (v1.8 A2). One place for `GET /api/member/me/` and
-    `GET /api/member/today/`; the Drive lane (be-data Z3b) makes it answer "drive" when Drive is connected.
+    `GET /api/member/today/`.
     Query budget: H1 is at 14 queries (15 for an owner on the free plan) against the §3.11 ceiling of 15, so the Drive
-    lookup must cost H1 no query of its own: read it inside `z_apps.today._member_scalars` (one more scalar subquery in
-    that statement) and pass it in, or the lead raises the ceiling."""
-    return "none"
+    lookup costs H1 no query of its own: `z_apps.today._member_scalars` reads the connection's state as one more
+    scalar subquery of its one statement and passes it in here as `drive_state` (None = never connected). Without it
+    (`GET /api/member/me/`) this reads the state itself (one query)."""
+    from z_drive import status as drive_status
+
+    if drive_state is _UNREAD:
+        return drive_status.files_send(owner.pk)
+    return drive_status.files_send_for(drive_state)
 
 
 def signed_in_json(session: MemberSession, token: str, request: Any = None) -> dict[str, Any]:

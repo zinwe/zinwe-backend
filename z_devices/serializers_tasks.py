@@ -188,6 +188,9 @@ class TaskCreateV2Serializer(serializers.Serializer):
                                       max_length=50)
     attachment_ids = serializers.ListField(child=serializers.CharField(max_length=64), required=False, default=list,
                                            max_length=20)
+    # v1.8 (spec v18 §3.8, tasks C36): ready Drive files the caller may already open, attached as copies.
+    attachment_refs = serializers.ListField(child=serializers.CharField(max_length=64), required=False, default=list,
+                                            max_length=20)
     mode = serializers.ChoiceField(choices=Task.Mode.choices, required=False, allow_null=True, allow_blank=True,
                                    default=None)
     in_order = serializers.BooleanField(required=False, default=False)
@@ -233,10 +236,20 @@ class TaskPlaceSerializer(serializers.Serializer):
 
 
 class TaskAttachSerializer(serializers.Serializer):
-    """POST /api/tasks/<id>/attachments/ (contract 6.6): a file the caller registered and hasn't attached yet."""
+    """POST /api/tasks/<id>/attachments/ (contract 6.6): a file the caller registered and hasn't attached yet, or
+    (v1.8, spec v18 §3.8) `file_ref`: a ready Drive file the caller may already open (a copy row goes on the task).
+    Exactly one of the two."""
 
-    file_id = serializers.CharField(max_length=64)
+    file_id = serializers.CharField(max_length=64, required=False)
+    file_ref = serializers.CharField(max_length=64, required=False)
     client_updated_at = serializers.DateTimeField(required=False, allow_null=True, default=None)  # C37, PCs only
+
+    def validate(self, attrs: dict) -> dict:
+        if bool(attrs.get("file_id")) == bool(attrs.get("file_ref")):
+            if attrs.get("file_id"):
+                raise serializers.ValidationError({"file_ref": ["Send file_id or file_ref, not both."]})
+            raise serializers.ValidationError({"file_id": ["This field is required."]})
+        return attrs
 
 
 class TaskActionV2Serializer(serializers.Serializer):

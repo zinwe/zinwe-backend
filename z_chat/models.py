@@ -198,6 +198,30 @@ class ChatFile(models.Model):
     stopped_at = models.DateTimeField(null=True, blank=True)
     # Round 2: the sender's device found the local file changed, moved or deleted.
     gone_at = models.DateTimeField(null=True, blank=True)
+    # v1.8 Google Drive (spec v18 §3.1, z_chat 0006; every field db_default / null so the v1.7 code can still insert
+    # while a deploy rolls). `store`: "pc" (bytes on the holder) or "drive" (sent or being sent to the company Drive).
+    store = models.CharField(max_length=6, default="pc", db_default="pc")
+    # "" | requested (owner asked to move it) | uploading | ready | failed | missing (gone from Drive)
+    drive_state = models.CharField(max_length=10, blank=True, default="", db_default="")
+    drive_file_id = models.CharField(max_length=128, blank=True, default="", db_default="")
+    drive_sub = models.CharField(max_length=64, blank=True, default="", db_default="")  # the Google account holding it
+    drive_md5 = models.CharField(max_length=32, blank=True, default="", db_default="")
+    drive_uploaded_at = models.DateTimeField(null=True, blank=True)
+    drive_sessions = models.PositiveSmallIntegerField(default=0, db_default=0)  # upload sessions opened (cap 5)
+    # When the newest upload session was opened (register or drive/session): the hourly reconcile judges a stuck
+    # upload by it, never by `created_at` (a retry or a move job of an old file is not stuck).
+    drive_started_at = models.DateTimeField(null=True, blank=True)
+    # Last change of the file's state (stop, gone, Drive ready / failed / missing): orders G3 (v18 §3.10).
+    state_at = models.DateTimeField(null=True, blank=True)
+    stopped_by = models.CharField(max_length=8, blank=True, default="", db_default="")  # "" | sender | owner
+    # Where it was registered to go (bound at register, checked at attach): group | direct | admin | task | new_task.
+    target_kind = models.CharField(max_length=8, blank=True, default="", db_default="")
+    target_id = models.BigIntegerField(null=True, blank=True)
+    target_personal = models.BooleanField(null=True, blank=True)  # new_task only: the sheet makes a personal task
+    # A copy row made from an existing Drive file (v18 §3.8): always the original (root).
+    reuse_of = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.SET_NULL, related_name="copies"
+    )
 
     class Meta:
         ordering = ["-created_at"]
@@ -205,6 +229,9 @@ class ChatFile(models.Model):
             models.Index(fields=["owner", "by_member", "attached_at"]),
             models.Index(fields=["expires_at", "deleted_at"]),
             models.Index(fields=["attached_at", "created_at"]),
+            # v1.8 (v18 §3.1): the Storage page and the Drive jobs. `reuse_of` has its foreign key index.
+            models.Index(fields=["owner", "store", "drive_state"], name="z_chat_file_owner_store_idx"),
+            models.Index(fields=["owner", "attached_at", "id"], name="z_chat_file_owner_attach_idx"),
         ]
 
     def __str__(self) -> str:

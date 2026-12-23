@@ -131,7 +131,9 @@ class KeysFileTests(NotesCase):
             text = path.read_text(encoding="utf-8", errors="ignore")
             if re.search(r"^\s*(from|import)\s+[\w.]*aead|import\s+AESGCM|\bAESGCM\b\s*(,|\)|$)", text, re.M):
                 offenders.append(str(path.relative_to(root)))
-        self.assertEqual(offenders, [os.path.join("z_notes", "crypto.py")])
+        # v1.8 + v1.9 join (INT-19): two key domains, each its own reviewed module and keys: Secret cards here, the
+        # Google Drive tokens at rest in z_drive (v18 BE-05). Nothing else may touch AES-GCM.
+        self.assertEqual(sorted(offenders), [os.path.join("z_drive", "crypto.py"), os.path.join("z_notes", "crypto.py")])
 
     def test_nonces_come_from_os_urandom(self) -> None:
         source = Path(crypto.__file__).read_text(encoding="utf-8")

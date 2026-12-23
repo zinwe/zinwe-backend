@@ -28,11 +28,16 @@ urlpatterns = [
     # v1.7 BE-07: minimum app version rules (core §6), before the catch-all admin API.
     path("api/admin/app-versions/", include("z_apps.staff_urls")),
     path("api/admin/ai-voice/", include("z_voice.staff_urls")),  # v1.9 BD10: staff AI minutes (specs/v19.md §11)
+    # v1.8 BE-05 (spec v18 §3.13, console CN1): a customer's Drive pill (state only: no names, no email, no ids).
+    path("api/admin/customers/", include("z_drive.staff_urls")),
     path("api/admin/", include("z_adminapi.urls")),
     path("api/member/", include("z_apps.urls")),  # v1.7 BE-03: member apps (member-api.md §3)
     path("api/live/", include("z_live.urls")),  # v1.7 BE-01: live ticket + config (core §3.1, member-api X3)
     path("api/push/", include("z_apps.push_urls")),  # v1.7 BE-04: phone push (core §5.1, member-api X1-X2)
     path("api/app/version/", AppVersionView.as_view(), name="app-version"),  # v1.7 BE-07 (core §6, member-api X5)
+    path("api/drive/", include("z_drive.urls")),  # v1.8 BE-05 Google Drive (owner Token only; spec v18 §3.3)
+    path("api/storage/", include("z_drive.storage_urls")),  # v1.8 FILE-03 the owner's Storage page (spec v18 §3.9)
+    path("api/internal/", include("z_drive.internal_urls")),  # v1.8 FILE-04 relay broker (internal key; nginx 404)
     path("api/owner/", include("z_apps.owner_urls")),  # v1.8 BE-06: owner-only Business app routes (v18 §3.11.2)
     path("api/notes/", include("z_notes.urls")),  # v1.9 BE-08: notes and Secret cards (T·D·M, specs/v19.md §3.4)
     path("api/voice/", include("z_voice.urls")),  # v1.9 BE-09: voice to text, commands, usage, settings (v19 §8)

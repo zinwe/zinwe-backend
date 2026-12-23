@@ -231,21 +231,25 @@ def _stop_files(M: Models, task: Any, deleted_at: datetime, was_deleted: datetim
     task's `deleted_at`), so an edit that brings the task back (an old agent's Undo sends a newer PUT) shares exactly
     those files again (`_restore_files`, review finding 10). A newer delete of an already deleted task moves the stamp
     of the files the earlier delete stopped along with `deleted_at`. The preview goes (as `files.stop`).
+    v1.8 Z5 (as `task_service._stop_files`): `state_at` = the delete's time and `stopped_by` = "sender".
     """
     if M.ChatFile is None:
         return
     files = M.ChatFile.objects.filter(task_id=task.pk)
     if was_deleted is not None:
-        files.filter(stopped_at=was_deleted).update(stopped_at=deleted_at)
-    files.filter(stopped_at__isnull=True).update(stopped_at=deleted_at, thumb=None)
+        files.filter(stopped_at=was_deleted).update(stopped_at=deleted_at, state_at=deleted_at)
+    files.filter(stopped_at__isnull=True).update(stopped_at=deleted_at, thumb=None, state_at=deleted_at,
+                                                 stopped_by="sender")
 
 
-def _restore_files(M: Models, task: Any, deleted_at: datetime | None) -> None:
+def _restore_files(M: Models, task: Any, deleted_at: datetime | None, now: datetime) -> None:
     """The task came back after a delete: the files that delete stopped (stamped with its `deleted_at`) are shared
-    again. Their previews are gone (the delete dropped them); a file stopped by its sender stays stopped."""
+    again. Their previews are gone (the delete dropped them); a file stopped by its sender stays stopped.
+    v1.8 Z5: shared again is a state change, so `state_at` = now and `stopped_by` is cleared."""
     if M.ChatFile is None or deleted_at is None:
         return
-    M.ChatFile.objects.filter(task_id=task.pk, stopped_at=deleted_at).update(stopped_at=None)
+    M.ChatFile.objects.filter(task_id=task.pk, stopped_at=deleted_at).update(stopped_at=None, state_at=now,
+                                                                            stopped_by="")
 
 
 def _save_task(M: Models, task: Any, fields: dict[str, Any], now: datetime) -> None:
@@ -281,7 +285,7 @@ def apply_save(M: Models, task: Any, content: Content, at: datetime, now: dateti
     if status != was:
         fields.update(status=status, status_changed_at=now, status_changed_by=BY_MEMBER)
     _save_task(M, task, fields, now)
-    _restore_files(M, task, was_deleted)
+    _restore_files(M, task, was_deleted, now)
     new_done_at = (done_at or at) if done else None
     if person.done_at != new_done_at:
         M.TaskPerson.objects.filter(pk=person.pk).update(done_at=new_done_at, seen_at=person.seen_at or now)
