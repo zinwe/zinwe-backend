@@ -41,6 +41,7 @@ from z_apps.actor import Actor, actor
 from z_apps.authentication import IsMemberActor, MemberScopedThrottle, MemberTokenAuthentication
 from z_apps.consent import ConsentGate
 from z_devices.authentication import DeviceTokenAuthentication, IsOwner
+from z_drive.views import IsNotStaff
 
 from . import ledger, providers
 from .models import AiUsageEvent
@@ -321,10 +322,11 @@ class SettingsSerializer(serializers.Serializer):
 
 
 class SettingsView(APIView):
-    """`GET` / `PATCH /api/voice/settings/`: the owner's Token only (no cookie, no PC, no member)."""
+    """`GET` / `PATCH /api/voice/settings/`: the owner's Token only (no cookie, no PC, no member, never a staff
+    account: it has no company; INT-19 auth sweep, same as the v1.8 owner routes)."""
 
     authentication_classes = [TokenAuthentication]
-    permission_classes = [IsOwner]
+    permission_classes = [IsOwner, IsNotStaff]
 
     def get(self, request: Request) -> Response:
         return Response({"members_enabled": ledger.members_enabled(request.user)})
