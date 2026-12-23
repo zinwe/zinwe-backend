@@ -805,18 +805,20 @@ def copy_ref(file_ref: Any, *, owner_id: int, by_member: Any, may_open: Any, tar
     `holder = ""`, `store = drive`, `ready`, no end date; `by_member` = the caller; `reuse_of` = the original (root);
     `target_*` = this place (so `bind` passes). Nothing is read from or written to Google.
 
-    Refused: an id that isn't a file the caller can open -> 400 on `file_ref` (nothing leaks); a file that isn't
-    shared any more -> 400 on `file_ref`; a file kept on a PC (or still uploading) -> 400 `file_ref_not_drive`; a
-    ready Drive file in a Drive that isn't reachable now (disconnected, broken, another Google account) -> 409
-    `drive_disconnected`. A copy into a direct chat or a private task is allowed: its bytes are already in the
-    company's Drive and the owner already saw the original (§2 rule 2: that place is still never listed to the owner)."""
+    Refused: an id that isn't a file the caller can open, or one never attached anywhere -> 400 on `file_ref` (nothing
+    leaks); a file that isn't shared any more -> 400 on `file_ref`; a file kept on a PC (or still uploading) -> 400
+    `file_ref_not_drive`; a ready Drive file in a Drive that isn't reachable now (disconnected, broken, another
+    Google account) -> 409 `drive_disconnected`. A copy into a direct chat or a private task is allowed: its bytes
+    are already in the company's Drive and the owner already saw the original (§2 rule 2: that place is still never listed to the owner)."""
     try:
         pk = file_ref if isinstance(file_ref, uuid.UUID) else uuid.UUID(str(file_ref))
     except (TypeError, ValueError):
         raise FileRefused(NOT_FOUND, field="file_ref") from None
     ref = (ChatFile.objects.select_related("chat_line__conversation__owner", "member_message", "owner", "by_member")
            .filter(pk=pk, owner_id=owner_id).first())
-    if ref is None or not may_open(ref):
+    # Never an unattached registration: it isn't shared anywhere yet, and the clean-up deletes it (and trashes its
+    # Drive upload) after 24 h, which would leave every copy pointing at a trashed file. Same answer as not found.
+    if ref is None or ref.attached_at is None or not may_open(ref):
         raise FileRefused(NOT_FOUND, field="file_ref")
     st = state(ref)
     if st != STATE_OK:

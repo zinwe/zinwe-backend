@@ -48,7 +48,9 @@ class BrokerTests(_Case):
         self.assertEqual(r.status_code, 200, r.content)
         body = r.json()
         row = self.row(self.file["id"])
-        self.assertEqual(set(body), {"access_token", "drive_file_id", "size", "name", "inline_type", "first_name"})
+        self.assertEqual(set(body), {"access_token", "drive_file_id", "size", "name", "inline_type", "first_name",
+                                     "owner_id"})
+        self.assertEqual(body["owner_id"], self.owner.pk)  # the relay's per-company cap key
         self.assertTrue(body["access_token"].startswith("ya29."))
         self.assertEqual((body["drive_file_id"], body["size"], body["name"]), (row.drive_file_id, 81234,
                                                                               "invoice-1142.pdf"))

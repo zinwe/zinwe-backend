@@ -82,7 +82,8 @@ class StopView(_StorageView):
 
 class TrashView(_StorageView):
     """POST /api/storage/files/<uuid>/trash-in-drive/ -> 200 row; 409 drive_not_connected / drive_not_ready /
-    drive_disconnected; 503 drive_unreachable (nothing changed)."""
+    drive_disconnected / not_ours (Zinwe didn't upload it: an imported file) / drive_file_shared (another file in
+    Zinwe uses that Drive file); 503 drive_unreachable (nothing changed)."""
 
     def post(self, request: Request, file_id: Any) -> Response:
         f = storage.trash_in_drive(request.user, self.listed(request, file_id))

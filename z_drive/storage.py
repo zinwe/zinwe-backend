@@ -6,6 +6,9 @@ holders (§3.9.5). Items Z7a (list, summary), Z7b (move to Drive, drive jobs, ow
 What the owner sees (§2 rule 2, §3.9.3): attached files the owner may open, one row per ORIGINAL (`reuse_of` null),
 newest first. Never a direct chat's file, never a file on a `private` personal task, never an admin chat line about
 one, never an unattached registration. `also_in` lists the places of an original's copies under the same rules.
+A copy whose original the owner can't see (it sits in a direct chat, on a deleted or private task, or before the
+plan's chat history) is listed as its own row, so every Drive file the owner's search shows is on this page too; the
+owner's Stop on such a row stops only that copy (never the hidden original).
 `owner_files(owner)` is that set as one queryset (it matches `z_chat.files.owner_may_get` for attached files, plus
 the admin-line rule; a test holds both to the same fixtures).
 
@@ -53,6 +56,8 @@ NOT_PICKED = "Zinwe can't open that file. Pick it in Google Drive again."
 NOT_ON_DRIVE = "This file isn't in Google Drive."
 BAD_CURSOR = "Start the list again."
 NEVER_DRIVE_TARGET = "Files from Google Drive can't go there."
+NOT_OURS = "Zinwe didn't put this file in your Google Drive, so it stays there. Stop sharing it instead."
+DRIVE_FILE_SHARED = "Another file in Zinwe uses this Google Drive file. Stop sharing it instead."
 
 
 class StorageRefused(Exception):
@@ -94,6 +99,13 @@ def owner_files(owner: Any) -> QuerySet:
               member_message__owner=owner) & ~private_line
     on_task = Q(task__in=owner_visible(owner).values("pk"))
     return ChatFile.objects.filter(owner=owner, attached_at__isnull=False).filter(group | admin | on_task)
+
+
+def listed_files(owner: Any) -> QuerySet:
+    """The Storage rows: owner-visible originals, plus owner-visible copies whose original is NOT owner-visible."""
+    visible = owner_files(owner)
+    roots = visible.filter(reuse_of__isnull=True).values("pk")
+    return visible.filter(Q(reuse_of__isnull=True) | ~Q(reuse_of_id__in=roots))
 
 
 def state_q(word: str, now: datetime | None = None) -> Q:
@@ -223,8 +235,8 @@ def _int(raw: str, field: str, low: int = 1, high: int = 2 ** 62) -> int:
 
 
 def filtered(owner: Any, params: Any) -> QuerySet:
-    """The list's rows (originals only), every filter of v18 §3.9.3 applied (400 on a bad one)."""
-    qs = owner_files(owner).filter(reuse_of__isnull=True)
+    """The list's rows (`listed_files`), every filter of v18 §3.9.3 applied (400 on a bad one)."""
+    qs = listed_files(owner)
     q = (params.get("q") or "").strip()
     if q:
         qs = qs.filter(name__icontains=q[:200])
@@ -332,7 +344,7 @@ def find_listed(owner: Any, file_id: Any) -> Any:
         pk = file_id if isinstance(file_id, uuid.UUID) else uuid.UUID(str(file_id))
     except (TypeError, ValueError):
         return None
-    return _related(owner_files(owner).filter(reuse_of__isnull=True, pk=pk)).first()
+    return _related(listed_files(owner).filter(pk=pk)).first()
 
 
 def one_row(owner: Any, f: Any, request: Any) -> dict[str, Any]:
@@ -384,10 +396,10 @@ def google_quota(owner_id: int) -> dict[str, int | None] | None:
 
 
 def summary(owner: Any) -> dict[str, Any]:
-    """GET /api/storage/summary/ (v18 §3.9.2): owner-visible originals that still open (`state` ok)."""
+    """GET /api/storage/summary/ (v18 §3.9.2): the listed rows that still open (`state` ok)."""
     from z_chat import files
 
-    live = owner_files(owner).filter(reuse_of__isnull=True).filter(state_q("ok"))
+    live = listed_files(owner).filter(state_q("ok"))
     ready = Q(store=files.STORE_DRIVE, drive_state=files.DRIVE_READY)
     on_pcs = live.exclude(ready)
     pcs = _numbers(on_pcs)
@@ -501,8 +513,8 @@ def move_many(owner: Any, ids: Any) -> dict[str, Any]:
         if code:
             skipped.append({"id": str(f.pk), "code": code})
             continue
-        _request_move(f)
-        requested += 1
+        if _request_move(f):  # already waiting for its holder or being sent: nothing new, not counted
+            requested += 1
     return {"requested": requested, "skipped": skipped}
 
 
@@ -523,19 +535,55 @@ def jobs_for(owner_id: int, holder: str) -> list[str]:
 
 
 def stop(owner: Any, f: Any) -> Any:
-    """POST /api/storage/files/<uuid>/stop/: the original and every copy, `stopped_by = owner` (G3 per line)."""
+    """POST /api/storage/files/<uuid>/stop/: the original and every copy, `stopped_by = owner` (G3 per line). A
+    listed COPY (its original is hidden from the owner) stops alone."""
     from z_chat import files
 
-    files.stop_family(f, by=files.STOPPED_BY_OWNER)
+    if f.reuse_of_id is None:
+        files.stop_family(f, by=files.STOPPED_BY_OWNER)
+    else:
+        files.stop(f, by=files.STOPPED_BY_OWNER)
     f.refresh_from_db()
     return f
 
 
+def _family_root(f: Any) -> Any:
+    from z_chat.models import ChatFile
+
+    return f if f.reuse_of_id is None else ChatFile.objects.filter(pk=f.reuse_of_id).first()
+
+
+def _zinwe_upload_of(meta: dict[str, Any], root: Any) -> bool:
+    """Did Zinwe upload this Drive file for this family? `appProperties` name this company AND either the family's
+    original or a row that no longer exists (an original whose line was deleted: `files.drop` removes the row and
+    its copies become originals, the Drive file still names the old id). Never a live row of another family."""
+    from z_chat.models import ChatFile
+
+    props = meta.get("appProperties") if isinstance(meta.get("appProperties"), dict) else {}
+    if props.get("zinwe_owner") != str(root.owner_id):
+        return False
+    named = str(props.get("zinwe_file") or "")
+    if named == str(root.pk):
+        return True
+    try:
+        named_pk = uuid.UUID(named)
+    except ValueError:
+        return False
+    return not ChatFile.objects.filter(pk=named_pk).exists()
+
+
 def trash_in_drive(owner: Any, f: Any) -> Any:
     """POST /api/storage/files/<uuid>/trash-in-drive/: trash it in the company's Drive (Google keeps it in the bin 30
-    days), then stop it and every copy (they share the Drive file). Google is asked first, so a Google failure
-    changes nothing (503 drive_unreachable; the owner tries again)."""
+    days), then stop its original and every copy (they share the Drive file). Google is asked first, so a Google
+    failure changes nothing (503 drive_unreachable; the owner tries again).
+
+    Narrow trash (wave-7 rule, as `uploads._trash_ours`): only a Drive file Zinwe itself uploaded for THIS family
+    (`appProperties` name this company and its original, or a deleted original: `_zinwe_upload_of`) is ever
+    trashed. A file the owner imported from the Picker (their own Drive file, often outside the Zinwe folder) -> 409
+    `not_ours`; a Drive file another family in Zinwe still uses (an import of a Zinwe upload) -> 409
+    `drive_file_shared`. Both: nothing changes, Stop is the way."""
     from z_chat import files
+    from z_chat.models import ChatFile
 
     from .models import DriveConnection
     from .tokens import access_token, google_down
@@ -546,10 +594,18 @@ def trash_in_drive(owner: Any, f: Any) -> Any:
     conn = DriveConnection.objects.filter(owner_id=owner.pk).values_list("google_sub", flat=True).first()
     if not f.drive_sub or f.drive_sub != conn:
         raise _refused(409, "drive_disconnected", files.DRIVE_DISCONNECTED)
+    root = _family_root(f)
+    if root is None:
+        raise _refused(409, "not_ours", NOT_OURS)
+    shared = (ChatFile.objects.filter(owner_id=owner.pk, drive_file_id=f.drive_file_id, stopped_at__isnull=True)
+              .exclude(pk=root.pk).exclude(reuse_of_id=root.pk).exists())
+    if shared:
+        raise _refused(409, "drive_file_shared", DRIVE_FILE_SHARED)
     access = access_token(owner.pk)  # outside any transaction
+    meta: dict[str, Any] | None = None
     for attempt in (1, 2):
         try:
-            client().trash_file(access, f.drive_file_id)
+            meta = client().get_file(access, f.drive_file_id, "id,trashed,appProperties")
             break
         except GoogleError as exc:
             if exc.code == "not_found":
@@ -557,9 +613,26 @@ def trash_in_drive(owner: Any, f: Any) -> Any:
             if exc.code == "unauthorized" and attempt == 1:
                 access = access_token(owner.pk, force_refresh=True)
                 continue
-            logger.warning("drive: trash of a file of owner %s failed (%s)", owner.pk, exc.code)
+            logger.warning("drive: a file of owner %s was not checked before trash (%s)", owner.pk, exc.code)
             raise google_down() from None
-    return stop(owner, f)
+    if meta is not None and not meta.get("trashed"):
+        if not _zinwe_upload_of(meta, root):
+            raise _refused(409, "not_ours", NOT_OURS)
+        for attempt in (1, 2):
+            try:
+                client().trash_file(access, f.drive_file_id)
+                break
+            except GoogleError as exc:
+                if exc.code == "not_found":
+                    break  # gone meanwhile: stopping is all that is left
+                if exc.code == "unauthorized" and attempt == 1:
+                    access = access_token(owner.pk, force_refresh=True)
+                    continue
+                logger.warning("drive: trash of a file of owner %s failed (%s)", owner.pk, exc.code)
+                raise google_down() from None
+    files.stop_family(root, by=files.STOPPED_BY_OWNER)
+    f.refresh_from_db()
+    return f
 
 
 # --- import from the Google Picker (Z9, v18 §3.9.4) ---------------------------------------------------------------

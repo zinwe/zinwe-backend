@@ -58,17 +58,22 @@ class FakeDrive:
         self.answers: list[BrokerAnswer] = []
         self.media_answers: list[FakeMedia] = []
         self.made: list[FakeMedia] = []
+        self.report_answer = BrokerAnswer(410, {"detail": "gone"})
+        self.owner_id: int | None = 7
 
     def ok(self, token: str = "ya29.relay-1", drive_id: str = DRIVE_ID) -> BrokerAnswer:
-        return BrokerAnswer(200, {"access_token": token, "drive_file_id": drive_id, "size": len(DATA),
-                                  "name": "Brief Lumen.pdf", "inline_type": "", "first_name": "Priya"})
+        body = {"access_token": token, "drive_file_id": drive_id, "size": len(DATA), "name": "Brief Lumen.pdf",
+                "inline_type": "", "first_name": "Priya"}
+        if self.owner_id is not None:
+            body["owner_id"] = self.owner_id
+        return BrokerAnswer(200, body)
 
     async def open(self, file_id: str, ticket: str, *, force_refresh: bool = False, length: int = 0,
                    report: str = "") -> BrokerAnswer:
         self.opens.append({"file_id": file_id, "ticket": ticket, "force_refresh": force_refresh, "length": length,
                            "report": report})
         if report:
-            return BrokerAnswer(410, {"detail": "gone"})
+            return self.report_answer
         return self.answers.pop(0) if self.answers else self.ok()
 
     async def media(self, access_token: str, drive_file_id: str, range_header: str | None) -> Media:
@@ -219,6 +224,19 @@ class RelayDriveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.opens[-1]["report"], "missing")
         self.assertTrue(fake.made[0].closed)
 
+    async def test_google_404_the_broker_does_not_confirm_is_not_gone(self) -> None:
+        # Wave-12 finding 3: only the broker's 410 tells the receiver the file is gone.
+        for answer in (BrokerAnswer(200, {"missing": False}), BrokerAnswer(503, {"detail": "x"}),
+                       BrokerAnswer(409, {"code": "drive_disconnected"})):
+            relay, fake = self.relay()
+            fake.report_answer = answer
+            fake.media_answers = [FakeMedia(404)]
+            r = await self.get(relay)
+            self.assertEqual((r.status, r.json()), (502, {"detail": "We couldn't reach Google Drive. Try again in a "
+                                                                    "minute."}), answer)
+            self.assertEqual(fake.opens[-1]["report"], "missing")
+            self.assertTrue(fake.made[0].closed)
+
     async def test_abuse_and_other_google_errors(self) -> None:
         relay, fake = self.relay()
         fake.media_answers = [FakeMedia(403, reason="cannotDownloadAbusiveFile"), FakeMedia(403, reason="other"),
@@ -270,6 +288,58 @@ class RelayDriveTests(unittest.IsolatedAsyncioTestCase):
         await first.result()
         self.assertEqual(bytes(first.body), DATA)
 
+    async def test_one_ticket_opens_at_most_n_parallel_downloads(self) -> None:
+        # Wave-12 finding 9: N+1 parallel downloads on one ticket -> the last one is 429, nothing is asked of Google.
+        relay, fake = self.relay()
+        self.assertEqual(relay.drive_per_ticket, 4)
+        ticket = drive_ticket()
+        fake.media_answers = [FakeMedia(200, DATA, chunk=64 * 1024) for _ in range(4)]
+        held = []
+        for _ in range(4):
+            call = Call(relay, "GET", f"/relay/drive/{FILE_ID}", ticket)
+            call.gate = asyncio.Event()
+            await call.started.wait()
+            held.append(call)
+        extra = await self.get(relay, ticket)
+        self.assertEqual((extra.status, extra.headers.get("retry-after")), (429, "30"))
+        self.assertEqual(extra.json(), {"detail": "Too many downloads at once. Try again in a minute."})
+        self.assertEqual(len(fake.opens), 4)  # no broker call, no Google call for the refused one
+        other = await self.get(relay, drive_ticket(inline_type="application/pdf"))  # another receiver's ticket
+        self.assertEqual(other.status, 200)
+        for call in held:
+            call.gate.set()
+            await call.result()
+            self.assertEqual(bytes(call.body), DATA)
+        self.assertEqual((relay.drive_by_ticket, relay.drive_by_company, relay.drive_active), ({}, {}, 0))
+        self.assertEqual((await self.get(relay, ticket)).status, 200)  # free again
+
+    async def test_one_company_opens_at_most_n_parallel_downloads(self) -> None:
+        relay, fake = self.relay(drive_per_company=1)
+        fake.media_answers = [FakeMedia(200, DATA, chunk=64 * 1024)]
+        first = Call(relay, "GET", f"/relay/drive/{FILE_ID}", drive_ticket())
+        first.gate = asyncio.Event()
+        await first.started.wait()
+        second = await self.get(relay, drive_ticket(inline_type="application/pdf"))
+        self.assertEqual((second.status, second.headers.get("retry-after")), (429, "30"))
+        self.assertEqual(len(fake.medias), 1)  # Google was never asked for the refused one
+        fake.owner_id = 8  # another company is not held back
+        self.assertEqual((await self.get(relay, drive_ticket(inline_type="image/png"))).status, 200)
+        first.gate.set()
+        await first.result()
+        self.assertEqual((relay.drive_by_ticket, relay.drive_by_company, relay.drive_active), ({}, {}, 0))
+        fake.owner_id = 7
+        self.assertEqual((await self.get(relay, drive_ticket(inline_type="application/pdf"))).status, 200)
+
+    async def test_a_refusal_releases_its_slots(self) -> None:
+        relay, fake = self.relay(drive_per_ticket=1, drive_per_company=1)
+        fake.media_answers = [FakeMedia(500), FakeMedia(404)]
+        self.assertEqual((await self.get(relay)).status, 502)
+        self.assertEqual((await self.get(relay)).status, 410)
+        fake.answers = [BrokerAnswer(410, {"detail": "This file isn't shared any more."})]
+        self.assertEqual((await self.get(relay)).status, 410)
+        self.assertEqual((relay.drive_by_ticket, relay.drive_by_company), ({}, {}))
+        self.assertEqual((await self.get(relay)).status, 200)
+
     async def test_an_empty_file(self) -> None:
         relay, fake = self.relay()
         r = await self.get(relay, drive_ticket(size=0))
@@ -296,6 +366,98 @@ class RelayDriveTests(unittest.IsolatedAsyncioTestCase):
         await relay({"type": "lifespan"}, receive, send)
         self.assertEqual(closed, [True])
         self.assertEqual([m["type"] for m in sent], ["lifespan.startup.complete", "lifespan.shutdown.complete"])
+
+
+class RedirectTests(unittest.IsolatedAsyncioTestCase):
+    """Wave-12 finding 12 (§9): the media GET follows a redirect only to https Google hosts, and the token goes only
+    to www.googleapis.com."""
+
+    def test_redirect_target(self) -> None:
+        from .drive import redirect_target, sends_token
+
+        base = "https://www.googleapis.com/drive/v3/files/1DriveFile000001abc?alt=media"
+        ok = "https://doc-0s-1c-docs.googleusercontent.com/docs/securesc/abc?e=download"
+        self.assertEqual(redirect_target(base, ok), ok)
+        self.assertEqual(redirect_target(base, "/drive/v3/files/x?alt=media"),
+                         "https://www.googleapis.com/drive/v3/files/x?alt=media")
+        for bad in ("http://doc.googleusercontent.com/x", "https://evil.example.com/x",
+                    "https://googleusercontent.com.evil.com/x", "https://user:pw@www.googleapis.com/x",
+                    "https://www.googleapis.com:8443/x", "ftp://www.googleapis.com/x", "", "//evil.example.com/x",
+                    "https://evilgoogleapis.com/x", "https://www.googleapis.com:99999/x"):
+            self.assertIsNone(redirect_target(base, bad), bad)
+        self.assertTrue(sends_token(base))
+        self.assertFalse(sends_token(ok))
+        self.assertFalse(sends_token("http://www.googleapis.com/x"))
+
+    async def serve(self, routes: Any) -> tuple[Any, str, list[tuple[str, str | None]]]:
+        from aiohttp import web
+
+        seen: list[tuple[str, str | None]] = []
+        app = web.Application()
+
+        def handler(name: str, answer: Any) -> Any:
+            async def handle(request: Any) -> Any:
+                seen.append((name, request.headers.get("Authorization")))
+                return answer(request)
+            return handle
+
+        for path, name, answer in routes:
+            app.router.add_get(path, handler(name, answer))
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+        self.addAsyncCleanup(runner.cleanup)
+        return runner, f"http://127.0.0.1:{port}", seen
+
+    async def test_a_redirect_off_google_is_never_followed(self) -> None:
+        from aiohttp import web
+
+        _, base, seen = await self.serve([
+            ("/files/{id}", "media", lambda r: web.Response(status=302, headers={"Location": "/evil"})),
+            ("/evil", "evil", lambda r: web.Response(body=b"stolen")),
+        ])
+        client = HttpDriveClient(api_base="http://127.0.0.1:1", key="k", google_media=base + "/files/{id}")
+        self.addAsyncCleanup(client.aclose)
+        media = await client.media("ya29.secret", DRIVE_ID, None)
+        await media.close()
+        self.assertEqual(media.status, 302)  # the relay answers it as 502
+        self.assertEqual(seen, [("media", "Bearer ya29.secret")])
+
+    async def test_an_allowed_redirect_drops_the_token_and_stops_after_three_hops(self) -> None:
+        from unittest import mock
+
+        from aiohttp import web
+
+        from . import drive as drive_module
+
+        _, base, seen = await self.serve([
+            ("/files/{id}", "media", lambda r: web.Response(status=302, headers={"Location": "/content"})),
+            ("/content", "content", lambda r: web.Response(body=b"bytes")),
+            ("/loop", "loop", lambda r: web.Response(status=302, headers={"Location": "/loop"})),
+        ])
+
+        def loopback(current: str, location: str) -> str:
+            from urllib.parse import urljoin
+
+            return urljoin(current, location)
+
+        client = HttpDriveClient(api_base="http://127.0.0.1:1", key="k", google_media=base + "/files/{id}")
+        self.addAsyncCleanup(client.aclose)
+        with mock.patch.object(drive_module, "redirect_target", loopback):
+            media = await client.media("ya29.secret", DRIVE_ID, None)
+            body = b"".join([chunk async for chunk in media.chunks()])
+            await media.close()
+            self.assertEqual((media.status, body), (200, b"bytes"))
+            self.assertEqual(seen, [("media", "Bearer ya29.secret"), ("content", None)])
+            seen.clear()
+            looping = HttpDriveClient(api_base="http://127.0.0.1:1", key="k", google_media=base + "/loop?{id}")
+            self.addAsyncCleanup(looping.aclose)
+            media = await looping.media("ya29.secret", DRIVE_ID, None)
+            await media.close()
+            self.assertEqual(media.status, 302)
+            self.assertEqual(len(seen), 1 + drive_module.MAX_REDIRECTS)
 
 
 class HttpClientPieceTests(unittest.IsolatedAsyncioTestCase):

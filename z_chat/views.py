@@ -25,6 +25,7 @@ from z_auth import entitlements as plan
 from z_devices.authentication import DeviceScopedThrottle, DeviceTokenAuthentication, IsDevice, IsOwner
 from z_drive import status as drive_status
 from z_drive.config import DriveRefused
+from z_drive.views import IsNotStaff
 from z_relay import tickets
 
 from . import files, preview, services
@@ -622,8 +623,11 @@ def _search(owner: Any, member: Any, request: Request, route: str) -> Response:
 
 class FilesSearchView(_OwnerView):
     """GET /api/chat/files/search/?q=&kind=&limit= (v1.8 CHAT-05, spec v18 §3.8): Drive files the owner may open,
-    one row per Drive file, never a direct chat's or a private task's place. `files_search` 120/min."""
+    one row per Drive file, never a direct chat's or a private task's place. `files_search` 120/min. The owner's
+    `Token` only (v18 §3.13 "T": never a cookie, never staff)."""
 
+    authentication_classes = [TokenAuthentication]
+    permission_classes = [IsOwner, IsNotStaff]
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "files_search"
 
@@ -633,9 +637,10 @@ class FilesSearchView(_OwnerView):
 
 class DriveJobsView(_OwnerView):
     """GET /api/chat/files/drive-jobs/?browser_id= (v1.8, spec v18 §3.9.5) -> {"jobs": [uuid]}: files this browser
-    holds that the owner asked to move to Google Drive. The owner's `Token` only (never a cookie)."""
+    holds that the owner asked to move to Google Drive. The owner's `Token` only (never a cookie, never staff)."""
 
     authentication_classes = [TokenAuthentication]
+    permission_classes = [IsOwner, IsNotStaff]
 
     def get(self, request: Request) -> Response:
         from z_drive.storage import jobs_for

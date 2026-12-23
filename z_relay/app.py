@@ -19,7 +19,8 @@ Endpoints (all under /relay/):
                                       v1.8 (spec v18 §3.7.3): a file in the company's Google Drive. The relay asks Django
                                       (loopback broker) for a token, then streams Google's bytes in 256 KiB chunks with
                                       backpressure: 200 / 206 / 416, 410 (gone from Drive, or no longer shared), 403
-                                      (Google blocked it as harmful), 409 (Drive not reachable), 502 (Google failed).
+                                      (Google blocked it as harmful), 409 (Drive not reachable), 502 (Google failed),
+                                      429 (too many downloads at once on one ticket, or for one company).
                                       A drive ticket opens nothing else, and a get ticket doesn't open this route.
 - PUT  push/<job>?t=<serve ticket>    streams the body to the waiting receiver. 200 {"ok": true, "sent": n} when the
                                       receiver has it all; 410 when the receiver went away (stop sending); 404 when
@@ -29,7 +30,10 @@ Endpoints (all under /relay/):
 Memory: each transfer holds at most BUFFER_BYTES (64 MB) in memory, and all transfers together about TOTAL_BYTES
 (512 MB; each transfer may always hold one chunk); past that the relay stops reading push bodies, so TCP pushes back
 on the senders. Settings (env): ZINWE_RELAY_WAIT_SECONDS (25), ZINWE_RELAY_SENDER_TIMEOUT (20),
-ZINWE_RELAY_ONLINE_SECONDS (40), ZINWE_RELAY_BUFFER_MB (64), ZINWE_RELAY_TOTAL_MB (512), ZINWE_RELAY_MAX_JOBS (2000).
+ZINWE_RELAY_ONLINE_SECONDS (40), ZINWE_RELAY_BUFFER_MB (64), ZINWE_RELAY_TOTAL_MB (512), ZINWE_RELAY_MAX_JOBS (2000),
+ZINWE_RELAY_DRIVE_PER_TICKET (4: parallel Drive downloads on one ticket, e.g. a video player's Range reads),
+ZINWE_RELAY_DRIVE_PER_COMPANY (100: parallel Drive downloads of one company, so one company can't take every slot or
+burn its Drive API quota).
 
 Run: `uvicorn z_relay.app:app --workers 1 --host 127.0.0.1 --port <port>` with DJANGO_SETTINGS_MODULE set (for
 SECRET_KEY only). One process only: pairing state lives in this process's memory.
@@ -64,6 +68,7 @@ BUSY = "The relay is busy. Try again in a minute."
 GONE_FROM_DRIVE = "This file isn't in Google Drive any more."
 HARMFUL = "Google Drive blocked this file as harmful."
 GOOGLE_DOWN = "We couldn't reach Google Drive. Try again in a minute."
+TOO_MANY = "Too many downloads at once. Try again in a minute."
 
 _FILE_ID = re.compile(r"^[0-9a-fA-F-]{32,36}$")
 _JOB_ID = re.compile(r"^[0-9a-f]{32}$")
@@ -116,7 +121,8 @@ class Job:
 class Relay:
     def __init__(self, *, wait_seconds: float | None = None, sender_timeout: float | None = None,
                  online_seconds: float | None = None, buffer_bytes: int | None = None,
-                 total_bytes: int | None = None, max_jobs: int | None = None, drive_client: Any = None) -> None:
+                 total_bytes: int | None = None, max_jobs: int | None = None, drive_client: Any = None,
+                 drive_per_ticket: int | None = None, drive_per_company: int | None = None) -> None:
         self.wait_seconds = wait_seconds if wait_seconds is not None else _env_float("ZINWE_RELAY_WAIT_SECONDS", 25)
         self.sender_timeout = (sender_timeout if sender_timeout is not None
                                else _env_float("ZINWE_RELAY_SENDER_TIMEOUT", 20))
@@ -136,6 +142,12 @@ class Relay:
         self.seen: dict[str, float] = {}  # holder -> monotonic time of its last wait
         self._drive_client = drive_client  # None = the real one (z_relay.drive), made on the first Drive download
         self.drive_active = 0  # Drive downloads streaming now (they count against max_jobs too)
+        self.drive_per_ticket = (drive_per_ticket if drive_per_ticket is not None
+                                 else int(_env_float("ZINWE_RELAY_DRIVE_PER_TICKET", 4)))
+        self.drive_per_company = (drive_per_company if drive_per_company is not None
+                                  else int(_env_float("ZINWE_RELAY_DRIVE_PER_COMPANY", 100)))
+        self.drive_by_ticket: dict[str, int] = {}  # ticket -> Drive downloads open on it now
+        self.drive_by_company: dict[int, int] = {}  # owner id (from the broker) -> Drive downloads open now
 
     @property
     def drive_client(self) -> Any:
@@ -456,15 +468,21 @@ class Relay:
         if len(self.jobs) + self.drive_active >= self.max_jobs:
             await _json(send, 503, {"detail": BUSY})
             return
+        # One ticket is one receiver: a few parallel Range reads (a video player), never hundreds of slow streams.
+        if self.drive_by_ticket.get(ticket, 0) >= self.drive_per_ticket:
+            await _json(send, 429, {"detail": TOO_MANY}, [(b"retry-after", b"30")])
+            return
         self.drive_active += 1
+        self.drive_by_ticket[ticket] = self.drive_by_ticket.get(ticket, 0) + 1
         media = None
+        company: list[int] = []  # the owner id this download counts against, once the broker named it
         gone = asyncio.ensure_future(_disconnected(receive))
         try:
             media, refusal = await self._drive_media(file_id, ticket, length, f"bytes={start}-{end}" if partial else None,
-                                                     partial)
+                                                     partial, company)
             if refusal is not None:
                 code, payload = refusal
-                await _json(send, code, payload)
+                await _json(send, code, payload, [(b"retry-after", b"30")] if code == 429 else None)
                 return
             await send({"type": "http.response.start", "status": status, "headers": out})
             remaining = length
@@ -484,12 +502,17 @@ class Relay:
         finally:
             gone.cancel()
             self.drive_active -= 1
+            _release(self.drive_by_ticket, ticket)
+            for owner_id in company:
+                _release(self.drive_by_company, owner_id)
             if media is not None:
                 await media.close()
 
     async def _drive_media(self, file_id: str, ticket: str, length: int, range_header: str | None,
-                           partial: bool) -> tuple[Any, tuple[int, dict[str, Any]] | None]:
-        """(Google's media answer, None) ready to stream, or (media or None, (status, body)) for the receiver."""
+                           partial: bool, company: list[int]) -> tuple[Any, tuple[int, dict[str, Any]] | None]:
+        """(Google's media answer, None) ready to stream, or (media or None, (status, body)) for the receiver.
+        The company cap is checked after the broker named the owner and before Google is called; the owner id this
+        download counts against is appended to `company` (the caller releases it)."""
         client = self.drive_client
         force = False
         media = None
@@ -508,6 +531,12 @@ class Relay:
             if not isinstance(access, str) or not access or not isinstance(drive_file_id, str) \
                     or not _DRIVE_ID.match(drive_file_id):
                 return media, (502, {"detail": GOOGLE_DOWN})
+            owner_id = opened.body.get("owner_id")
+            if not company and isinstance(owner_id, int) and not isinstance(owner_id, bool):
+                if self.drive_by_company.get(owner_id, 0) >= self.drive_per_company:
+                    return media, (429, {"detail": TOO_MANY})
+                self.drive_by_company[owner_id] = self.drive_by_company.get(owner_id, 0) + 1
+                company.append(owner_id)
             media = await client.media(access, drive_file_id, range_header)
             if media.status == 401 and attempt == 1:
                 await media.close()
@@ -519,8 +548,12 @@ class Relay:
         if media.status == (206 if partial else 200):
             return media, None
         if media.status == 404:
-            await client.open(file_id, ticket, report="missing")
-            return media, (410, {"detail": GONE_FROM_DRIVE})
+            # Only the broker's confirmation (Google's own files.get) makes it "gone"; a 404 it can't confirm (the
+            # file is still there, or Google was busy) is a failed download the receiver may retry.
+            reported = await client.open(file_id, ticket, report="missing")
+            if reported.status == 410:
+                return media, (410, {"detail": GONE_FROM_DRIVE})
+            return media, (502, {"detail": GOOGLE_DOWN})
         if media.status == 403 and media.reason == "cannotDownloadAbusiveFile":
             return media, (403, {"detail": HARMFUL})
         if media.status == 416:
@@ -566,6 +599,14 @@ async def _disconnected(receive: Receive) -> None:
 
 def _headers(scope: Scope) -> dict[str, str]:
     return {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+
+
+def _release(counts: dict[Any, int], key: Any) -> None:
+    left = counts.get(key, 0) - 1
+    if left > 0:
+        counts[key] = left
+    else:
+        counts.pop(key, None)
 
 
 async def _json(send: Send, status: int, payload: dict[str, Any], extra: list[tuple[bytes, bytes]] | None = None) -> None:

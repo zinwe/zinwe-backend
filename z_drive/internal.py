@@ -10,13 +10,15 @@ every call is refused. It never relies on `REMOTE_ADDR`; nginx also answers 404 
 server block. No authentication class (no cookie or token is ever read), no throttle, no version gate.
 
 Body `{"file_id", "ticket", "force_refresh"?, "length"?, "report"?}`:
-- open (default) -> 200 `{"access_token", "drive_file_id", "size", "name", "inline_type", "first_name"}`; 410 when the
+- open (default) -> 200 `{"access_token", "drive_file_id", "size", "name", "inline_type", "first_name", "owner_id"}`
+  (`owner_id` keys the relay's per-company cap on parallel downloads); 410 when the
   file no longer opens; 409 `drive_not_ready` / `drive_disconnected`; the Drive refusals of `tokens.access_token`
   (409 `drive_not_connected` / `drive_broken`, 503 `drive_unreachable` / `drive_off`). `length` (the bytes this
   download asks for) is added to the company's daily relay total (an alert line above 50 GB a day, no cap).
 - `"report": "missing"` (Google answered 404 to the download) -> the broker asks Google itself (`files.get`); a file
-  gone or in the bin is marked `drive_state = missing` (G3: its line / task hears it) -> 410. Still there -> 200
-  `{"missing": false}`.
+  gone (404, or a 403 meaning no access) or in the bin is marked `drive_state = missing` on every row that shares its
+  Drive id (G3: each line / task hears it) -> 410. Still there, or Google busy (a rate-limit 403, any other error)
+  -> 200 `{"missing": false}`.
 
 The access token is read BEFORE any transaction (`tokens.access_token` commits a broken connection on its own). The
 answer carries a token, so it is never cached and never logged.
@@ -77,9 +79,28 @@ def count_bytes(owner_id: int, length: Any) -> int:
     return total
 
 
+# Google 403 reasons that mean "this token can no longer reach the file" (gone for us). Every other 403
+# (`userRateLimitExceeded`, `rateLimitExceeded`, `dailyLimitExceeded`, `quotaExceeded`, an unknown reason) is a busy
+# or refused moment, never proof the file is gone.
+NO_ACCESS_REASONS = frozenset({"insufficientFilePermissions", "appNotAuthorizedToFile"})
+
+
+def confirmed_gone(exc: GoogleError) -> bool:
+    """Does this `files.get` error prove the Drive file is gone for us? 404, or a 403 that means no access."""
+    if exc.code == "not_found":
+        return True
+    return exc.code == "forbidden" and getattr(exc, "reason", "") in NO_ACCESS_REASONS
+
+
 def _missing(f: Any) -> Response:
-    """Google said 404 to the download: confirm with `files.get`, then mark the file `missing` (G3)."""
+    """Google said 404 to the download: confirm with `files.get`, then mark the file `missing` (G3).
+
+    Only a 404, `trashed: true` or a 403 that means no access (`NO_ACCESS_REASONS`) confirms it; a rate limit or any
+    other error answers `{"missing": false}` and changes nothing. A confirmed loss marks EVERY row of this company
+    that uses the same Drive file (the original and all its copies, and any other family on that Drive id), each
+    with its own G3, so Storage, search and `file_ref` stop offering a gone file."""
     from z_chat import files
+    from z_chat.models import ChatFile
 
     from .tokens import access_token
     from .uploads import _mark
@@ -89,15 +110,21 @@ def _missing(f: Any) -> Response:
         meta = client().get_file(access, f.drive_file_id, "id,trashed")
         gone = bool(meta.get("trashed"))
     except GoogleError as exc:
-        if exc.code not in ("not_found", "forbidden"):
-            logger.info("drive: a missing report was not confirmed (%s)", exc.code)
+        if not confirmed_gone(exc):
+            logger.info("drive: a missing report was not confirmed (%s %s)", exc.code, getattr(exc, "reason", ""))
             return Response({"missing": False})
         gone = True
     if not gone:
         return Response({"missing": False})
+    marked = 0
     with transaction.atomic():
-        _mark(f, files.DRIVE_MISSING)
-    logger.info("drive: a file of owner %s is gone from Drive", f.owner_id)
+        rows = (ChatFile.objects.filter(owner_id=f.owner_id, drive_file_id=f.drive_file_id,
+                                        store=files.STORE_DRIVE, drive_state=files.DRIVE_READY)
+                .select_related("owner", "by_member").order_by("created_at", "id"))
+        for row in rows:
+            if _mark(row, files.DRIVE_MISSING):
+                marked += 1
+    logger.info("drive: a file of owner %s is gone from Drive (%s row(s) marked)", f.owner_id, marked)
     return Response({"detail": GONE_FROM_DRIVE}, status=410)
 
 
@@ -142,6 +169,7 @@ class DriveOpenView(APIView):
         response = Response({
             "access_token": access, "drive_file_id": f.drive_file_id, "size": f.size, "name": f.name,
             "inline_type": files.inline_type(f), "first_name": files.first_name(name),
+            "owner_id": f.owner_id,  # relay-only: its per-company cap on parallel Drive downloads
         })
         response["Cache-Control"] = "no-store"
         return response

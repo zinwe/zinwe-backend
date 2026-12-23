@@ -4,7 +4,10 @@ The relay's Drive client (v1.8 FILE-04, spec v18 §3.7.3; item Z4b): two HTTPS c
 1. `open()`: `POST {ZINWE_API_INTERNAL_URL}/api/internal/drive/open/` with `X-Zinwe-Internal: <ZINWE_INTERNAL_KEY>`
    -> Django re-checks the ticket and the file and answers the company's access token + the Drive file id.
 2. `media()`: `GET https://www.googleapis.com/drive/v3/files/<id>?alt=media` with `Authorization: Bearer`, forwarding
-   only a valid Range. No other Google URL is ever built; never `acknowledgeAbuse=true`.
+   only a valid Range. No other Google URL is ever built; never `acknowledgeAbuse=true`. Redirects are never followed
+   blindly (§9: only that URL on www.googleapis.com): at most `MAX_REDIRECTS` hops, each to an `https` host under
+   googleapis.com or googleusercontent.com on port 443; `Authorization` goes only to www.googleapis.com. Any other
+   redirect is answered as Google's 3xx, which the relay turns into a 502.
 
 The token lives in memory for this one transfer and is never logged. `aiohttp` is pinned in requirements.txt (it
 came in through pywebpush only). Tests swap the whole client (`Relay(drive_client=...)`): no test reaches Google.
@@ -16,12 +19,45 @@ import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
+from urllib.parse import urljoin, urlsplit
 
 GOOGLE_MEDIA = "https://www.googleapis.com/drive/v3/files/{id}?alt=media"
 DRIVE_ID = re.compile(r"^[A-Za-z0-9_-]{10,128}$")
 CHUNK = 256 * 1024
 BROKER_PATH = "/api/internal/drive/open/"
 ERROR_BODY_MAX = 64 * 1024
+MAX_REDIRECTS = 3
+REDIRECTS = (301, 302, 303, 307, 308)
+GOOGLE_API_HOST = "www.googleapis.com"
+REDIRECT_HOSTS = (".googleapis.com", ".googleusercontent.com")
+
+
+def redirect_target(current: str, location: str) -> str | None:
+    """The absolute URL a Google redirect may lead to, or None: only `https` on port 443 to a host under
+    googleapis.com / googleusercontent.com, with no user info. A relative `Location` is resolved against `current`."""
+    if not location or len(location) > 4096:
+        return None
+    target = urljoin(current, location.strip())
+    try:
+        parts = urlsplit(target)
+        port = parts.port
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower().rstrip(".")
+    if parts.scheme != "https" or parts.username is not None or parts.password is not None:
+        return None
+    if port not in (None, 443) or not host.endswith(REDIRECT_HOSTS):
+        return None
+    return target
+
+
+def sends_token(url: str) -> bool:
+    """The bearer token goes only to Google's API host over https (never to a content host a redirect named)."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme == "https" and (parts.hostname or "").lower() == GOOGLE_API_HOST
 
 
 @dataclass
@@ -143,16 +179,29 @@ class HttpDriveClient:
 
         if not DRIVE_ID.match(drive_file_id or ""):
             raise ValueError("not a Drive file id")
-        headers = {"Authorization": f"Bearer {access_token}", "Accept-Encoding": "identity"}
+        base = {"Accept-Encoding": "identity"}
         if range_header:
-            headers["Range"] = range_header
-        try:
-            response = await self._client().get(self.google_media.format(id=drive_file_id), headers=headers,
-                                                allow_redirects=True)
-        except (aiohttp.ClientError, TimeoutError, OSError):
-            failed = Media()
-            failed.status = 599
-            return failed
+            base["Range"] = range_header
+        url = self.google_media.format(id=drive_file_id)
+        first = True
+        hops = 0
+        while True:
+            headers = dict(base)
+            if first or sends_token(url):  # the configured media URL always gets it (tests point it at loopback)
+                headers["Authorization"] = f"Bearer {access_token}"
+            try:
+                response = await self._client().get(url, headers=headers, allow_redirects=False)
+            except (aiohttp.ClientError, TimeoutError, OSError):
+                failed = Media()
+                failed.status = 599
+                return failed
+            if response.status not in REDIRECTS or hops >= MAX_REDIRECTS:
+                break
+            target = redirect_target(url, response.headers.get("Location", ""))
+            if target is None:
+                break  # a redirect we don't follow: answered as Google's 3xx (the relay says 502)
+            response.release()
+            url, first, hops = target, False, hops + 1
         media = _AiohttpMedia(response)
         if response.status not in (200, 206):
             await media.read_reason()

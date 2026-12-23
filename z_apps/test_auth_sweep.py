@@ -229,6 +229,9 @@ STAFF_PREFIXES = ("api/admin/",)
 STAFF_PATHS: set[str] = {"api/analytics/summary/"}
 # v18 §3.13 "T": owner `Token` only (Drive, Storage, owner Today); the public OAuth callback is the one exception.
 TOKEN_ONLY_PREFIXES = ("api/drive/", "api/storage/", "api/owner/")
+# v18 §3.13 "T" routes that sit under a prefix shared with cookie routes: the owner's Drive file search and the
+# browser's move jobs (wave-12 review: neither may take a cookie or a staff token).
+TOKEN_ONLY_PATHS: set[str] = {"api/chat/files/search/", "api/chat/files/drive-jobs/"}
 # v1.8 (spec v18 §3.7.3, §3.13 "internal key only"): the relay's loopback broker reads no credential at all (its
 # own key header, constant time; nginx 404s `/api/internal/` publicly). Every `api/internal/` route must be here.
 PUBLIC_PATHS: set[str] = {"api/drive/callback/", "api/internal/drive/open/"}
@@ -302,16 +305,20 @@ class Classes:
     staff_paths: set[str]
     token_only_prefixes: tuple[str, ...] = ()
     public_paths: set[str] = field(default_factory=set)
+    token_only_paths: set[str] = field(default_factory=set)
 
     def is_staff(self, path: str) -> bool:
         return path.startswith(self.staff_prefixes) or path in self.staff_paths
 
     def is_token_only(self, path: str) -> bool:
+        if path in self.token_only_paths:
+            return True
         return bool(self.token_only_prefixes) and path.startswith(self.token_only_prefixes) \
             and path not in self.public_paths
 
 
-REAL_CLASSES = Classes(DEVICE_ONLY, DEVICE_OR_OWNER, STAFF_PREFIXES, STAFF_PATHS, TOKEN_ONLY_PREFIXES, PUBLIC_PATHS)
+REAL_CLASSES = Classes(DEVICE_ONLY, DEVICE_OR_OWNER, STAFF_PREFIXES, STAFF_PATHS, TOKEN_ONLY_PREFIXES, PUBLIC_PATHS,
+                       TOKEN_ONLY_PATHS)
 
 
 @dataclass
@@ -541,7 +548,7 @@ class Sweep:
             if route.path in c.public_paths and view.get_authenticators():
                 self.problems.append(f"{route.path}: a public path with authentication classes (it would read a "
                                      f"cookie or a token)")
-        for path in sorted(device_listed | c.staff_paths | c.public_paths):
+        for path in sorted(device_listed | c.staff_paths | c.public_paths | c.token_only_paths):
             if path not in seen:
                 self.problems.append(f"{path}: listed as a PC or staff route, but it is not a route")
 
@@ -1022,6 +1029,46 @@ class SweepConsentAndClassTests(_SweepCase):
         problems = self.run_classes([path("api/owner/pc/", view([TokenAuthentication, DeviceTokenAuthentication],
                                                                 [IsOwner | IsDevice]))], classes)
         self.assertTrue(any(p.startswith("device: GET api/owner/pc/ admitted") for p in problems), problems)
+
+
+class TokenOnlyPathTests(_SweepCase):
+    """Wave-12 review: `GET /api/chat/files/search/` and `GET /api/chat/files/drive-jobs/` are v18 §3.13 "T" routes
+    under `/api/chat/`, where other owner routes still take a cookie. TOKEN_ONLY_PATHS holds them to the T rule."""
+
+    def run_classes(self, patterns: list[Any], classes: Classes) -> list[str]:
+        return self.sweep(walk(patterns), {}, {}, classes=classes).run()
+
+    def test_the_real_paths_are_listed_and_routes(self) -> None:
+        paths = {r.path for r in walk(get_resolver().url_patterns)}
+        self.assertTrue(TOKEN_ONLY_PATHS <= paths, TOKEN_ONLY_PATHS - paths)
+        self.assertTrue(all(REAL_CLASSES.is_token_only(p) for p in TOKEN_ONLY_PATHS))
+        self.assertFalse(REAL_CLASSES.is_token_only("api/chat/files/"))  # the rest of /api/chat/ is not T-only
+
+    def test_a_cookie_or_staff_on_a_listed_path_is_flagged(self) -> None:
+        from django.urls import path
+        from rest_framework.authentication import TokenAuthentication
+
+        from z_devices.authentication import IsOwner
+        from z_drive.views import IsNotStaff
+
+        def view(auth: list, perms: list) -> Any:
+            from rest_framework.response import Response as R
+
+            return type("V", (APIView,), {"authentication_classes": auth, "permission_classes": perms,
+                                          "get": lambda self, request: R({})}).as_view()
+
+        classes = Classes(set(), set(), (), set(), (), set(), {"api/chat/files/search/"})
+        ok = self.run_classes([path("api/chat/files/search/", view([TokenAuthentication], [IsOwner, IsNotStaff]))],
+                              classes)
+        self.assertEqual(ok, [], ok)
+        cookie = self.run_classes([path("api/chat/files/search/", view([TokenAuthentication, SessionAuthentication],
+                                                                       [IsOwner, IsNotStaff]))], classes)
+        self.assertIn("api/chat/files/search/: a token-only owner route with SessionAuthentication (a cookie would "
+                      "be enough)", cookie)
+        staff = self.run_classes([path("api/chat/files/search/", view([TokenAuthentication], [IsOwner]))], classes)
+        self.assertTrue(any(p.startswith("staff_token: GET api/chat/files/search/ admitted") for p in staff), staff)
+        stale = self.run_classes([], Classes(set(), set(), (), set(), (), set(), {"api/chat/files/gone/"}))
+        self.assertIn("api/chat/files/gone/: listed as a PC or staff route, but it is not a route", stale)
 
 
 class MemberThrottleHazardTests(TestCase):
